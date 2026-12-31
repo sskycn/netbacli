@@ -18,7 +18,7 @@ async function session(args, inspect) {
   const cwd = mkdtempSync(join(tmpdir(), 'netba-cli-'));
   try {
     execFileSync(bin, ['ui', 'init'], {cwd, env});
-    if (args.includes('dev')) {
+    if (args.includes('dev') || args.includes('run')) {
       const port = createServer().listen(0, '127.0.0.1');
       await once(port, 'listening');
       args.push('--host', '127.0.0.1', '--port', String(port.address().port));
@@ -91,5 +91,16 @@ test('Studio projects launches the project manager', {skip: !studio}, async () =
   await session(['studio', 'projects', '.'], async ({waitFor}) => {
     const url = await waitFor(/Netba Studio Projects: (http:\/\/127\.0\.0\.1:\d+\/)/);
     assert.match(await page(url), /projects\.js/);
+  });
+});
+
+test('run streams structured preview and build events', async () => {
+  await session(['run', '--json'], async ({waitFor, output}) => {
+    await waitFor(/"event":"built"/);
+    await waitFor(/"event":"preview"/);
+    const events = output().trim().split('\n').map(line => JSON.parse(line));
+    const address = events.find(line => line.event === 'preview').url;
+    assert.match(await page(address), /<html/i);
+    assert.equal(events.find(line => line.event === 'built').report.manifest.pages.length, 1);
   });
 });

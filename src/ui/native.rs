@@ -30,13 +30,17 @@ fn takes_value(flag: &str) -> bool {
 
 /// Locate the verb without mistaking an option's value for a command.
 pub fn command(args: &[String]) -> Option<&str> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+    command_index(args).map(|i| args[i].as_str())
+}
+
+pub fn command_index(args: &[String]) -> Option<usize> {
+    let mut args = args.iter().enumerate();
+    while let Some((i, arg)) = args.next() {
         if arg == "--" {
-            return args.next().map(String::as_str);
+            return args.next().map(|(i, _)| i);
         }
         if !arg.starts_with('-') {
-            return Some(arg);
+            return Some(i);
         }
         if takes_value(arg) {
             args.next()?;
@@ -90,11 +94,11 @@ pub fn run(name: &str, args: &[String], legacy_ui: bool) -> Result<ExitCode, Str
     let request = cli::parse(flags, true).map_err(|e| e.replace(cli::HELP, UI_HELP))?;
     match request.action {
         Action::Help => {
-            println!("{}", if serving { serve::HELP } else { UI_HELP });
+            outln!("{}", if serving { serve::HELP } else { UI_HELP });
             return Ok(ExitCode::SUCCESS);
         }
         Action::Version => {
-            println!("{UI_VERSION}");
+            outln!("{UI_VERSION}");
             return Ok(ExitCode::SUCCESS);
         }
         Action::Tool(Command::Build) => {}
@@ -113,10 +117,13 @@ pub fn run(name: &str, args: &[String], legacy_ui: bool) -> Result<ExitCode, Str
     let settings = &options.overrides;
     match words.as_slice() {
         ["dist"] if options.config.is_none() && settings.keys().all(|k| k == "manifest") => {
-            netbaui_compiler::build_distribution(
+            for line in netbaui_compiler::build_distribution(
                 settings.get("manifest").and_then(|v| v.as_bool()) == Some(true),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            {
+                outln!("{line}");
+            }
         }
         ["embed"] => {
             netba_tools::check_ui(&mut options)?;

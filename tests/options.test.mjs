@@ -42,7 +42,7 @@ test('the launcher rejects duplicate aliases, conflicting switches and empty val
 
 test('a kit includes one CLI and the matching Node bridge',t=>{
   const manifest=JSON.parse(readFileSync(join(kit,'manifest.json')));
-  assert.deepEqual(readdirSync(kit).sort(),['manifest.json',basename(binary),'ui'].sort());
+  assert.deepEqual(readdirSync(kit).sort(),['manifest.json',basename(binary),'ui',...manifest.studio?['netba-studio-host'+(process.platform==='win32'?'.exe':'')]:[]].sort());
   assert.equal(createHash('sha256').update(readFileSync(binary)).digest('hex'),manifest.binarySha256);
   const cwd=mkdtempSync(join(tmpdir(),'netba-kit-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));

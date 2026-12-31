@@ -34,7 +34,8 @@ impl Kit {
         let output = Command::new(self.root.path().join(exe(name)))
             .args(args)
             .env("PATH", "")
-            .env("NETBASTUDIO_BIN", "unused")
+            .env_remove("NETBA_STUDIO_BIN")
+            .env("NETBA_HOME", self.file(".test-products"))
             .env("NETBAUI_RS", "unused")
             .current_dir(self.file(""))
             .output()
@@ -221,7 +222,6 @@ fn prefixes_aliases_and_project_flags() {
     kit.invoke("netba", &["__bridge", "old"], 1);
 }
 
-#[cfg(not(feature = "studio"))]
 #[test]
 fn headless_build_rejects_interactive_sessions() {
     let kit = Kit::new();
@@ -269,4 +269,109 @@ fn content_review_protects_user_edits() {
     fs::write(&news, "my changes").unwrap();
     kit.invoke("netba", &["ui", "content", "--write"], 1);
     assert_eq!(fs::read_to_string(news).unwrap(), "my changes");
+}
+
+#[test]
+fn aliases_flags_and_managed_cleanup_protect_user_edits() {
+    let kit = Kit::new();
+    assert_eq!(
+        kit.json(&["--json", "version"], 0)["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(kit.json(&["doctor", "--json"], 0)["project"], false);
+    assert_eq!(kit.json(&["new", "--json"], 0)["template"], "minimal");
+    assert_eq!(kit.json(&["doctor", "--json"], 0)["project"], true);
+    assert!(
+        kit.run(&["generate", "openapi", "--help"])
+            .contains("openapi")
+    );
+    assert!(kit.run(&["run", "--help"]).contains("--reload"));
+    assert!(kit.run(&["--quiet", "build", "--manifest"]).is_empty());
+    let verbose = kit.invoke("netba", &["--verbose", "build", "--manifest", "--json"], 0);
+    assert!(!verbose.stderr.is_empty());
+    assert!(
+        serde_json::from_slice::<Value>(&verbose.stdout).unwrap()["rebuilt"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    kit.json(&["package", "release", "--json"], 0);
+    let index = kit.file("dist/index.html");
+    let before = fs::read(&index).unwrap();
+    let extra = kit.file("dist/notes.txt");
+    fs::write(&extra, "owned by user").unwrap();
+    let plan = kit.json(&["clean", "--check", "--json"], 0);
+    assert!(
+        plan["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "index.html")
+    );
+    assert_eq!(fs::read(&index).unwrap(), before);
+    fs::write(&index, "edited").unwrap();
+    kit.json(&["clean", "--json"], 1);
+    assert_eq!(fs::read_to_string(&index).unwrap(), "edited");
+    fs::write(&index, &before).unwrap();
+    let cleaned = kit.json(&["clean", "--json"], 0);
+    assert_eq!(cleaned["files"], plan["files"]);
+    assert!(!index.exists());
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "owned by user");
+    assert_eq!(
+        kit.json(&["clean", "--json"], 0)["files"],
+        serde_json::json!([])
+    );
+    kit.run(&["build"]);
+    assert_eq!(fs::read(&index).unwrap(), before);
+    kit.json(&["build", "--verbose", "--quiet", "--json"], 1);
+}
+
+#[test]
+fn local_product_lifecycle_only_manages_the_registration() {
+    let kit = Kit::new();
+    assert_eq!(
+        kit.json(&["list", "--json"], 0)["products"],
+        serde_json::json!([])
+    );
+    let file = kit.file("db.json");
+    let program = kit.root.path().join(exe("netba"));
+    let mut item = serde_json::json!({"schema":1,"name":"db","version":"1.0","executable":program,
+        "actions":{"status":["version"]}});
+    fs::write(&file, item.to_string()).unwrap();
+    kit.json(&["update", "db.json", "--json"], 1);
+    assert_eq!(
+        kit.json(&["install", "db.json", "--json"], 0)["product"],
+        item
+    );
+    kit.json(&["install", "db.json", "--json"], 1);
+    assert_eq!(kit.json(&["info", "db", "--json"], 0)["product"], item);
+    assert_eq!(
+        kit.json(&["status", "db", "--json"], 0)["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    kit.json(&["stop", "db", "--json"], 1);
+    kit.json(&["uninstall", "../db", "--json"], 1);
+    item["version"] = "2.0".into();
+    fs::write(&file, item.to_string()).unwrap();
+    assert_eq!(
+        kit.json(&["update", "db.json", "--json"], 0)["product"],
+        item
+    );
+    for (key, value) in [
+        ("schema", "2"),
+        ("name", "../bad"),
+        ("executable", "local-bin"),
+    ] {
+        let mut bad = item.clone();
+        bad[key] = value.into();
+        fs::write(&file, bad.to_string()).unwrap();
+        kit.json(&["update", "db.json", "--json"], 1);
+    }
+    assert_eq!(kit.json(&["list", "--json"], 0)["products"][0], item);
+    kit.run(&["uninstall", "db"]);
+    assert!(file.is_file() && program.is_file());
+    assert_eq!(
+        kit.json(&["list", "--json"], 0)["products"],
+        serde_json::json!([])
+    );
 }

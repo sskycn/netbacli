@@ -239,8 +239,26 @@ pub fn parse(
             json,
         });
     }
+    if matches!(mode, Some("clean" | "doctor"))
+        && positional.len() == 1
+        && template.is_none()
+        && options.output.is_none()
+    {
+        let task = if mode == Some("clean") {
+            Command::Clean { dry_run: check }
+        } else if !check {
+            Command::Doctor
+        } else {
+            return Err("NB5002 Unsupported doctor options".into());
+        };
+        return Ok(Invocation {
+            options,
+            action: Action::Tool(task),
+            json,
+        });
+    }
     if check {
-        return Err("NB5002 --check requires upgrade or openapi".into());
+        return Err("NB5002 --check requires clean, upgrade or openapi".into());
     }
     if template.is_some() && positional.first().map(String::as_str) != Some("init") {
         return Err("NB5002 --template is only valid with init".into());
@@ -255,7 +273,12 @@ pub fn parse(
             json: false,
         });
     };
-    if json && !matches!(command, "build" | "check" | "test") {
+    if json
+        && !matches!(
+            command,
+            "build" | "check" | "test" | "init" | "dev" | "watch"
+        )
+    {
         return Err("NB5002 Invalid --json command".into());
     }
     let request = match command {

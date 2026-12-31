@@ -1,0 +1,64 @@
+# Netba CLI command reference
+
+[简体中文](commands.zh-CN.md) · [Installation](../README.md)
+
+## Project operations
+
+Use `netba COMMAND` or `netba ui COMMAND`. Existing `netba studio` project commands use the same operations. Only explicit editor sessions need a separate installation.
+
+| Command | Purpose |
+| --- | --- |
+| `new [DIR]`, `init [DIR]` | Scaffold minimal (default), shell, admin or workshop with `--template`. |
+| `dev`, `run` | Start the application preview. Add `--reload` for live refresh. |
+| `watch` | Rebuild on changes without opening a listener. Stop with Ctrl+C. |
+| `build [--manifest]` | Compile production pages and assets. Use `--analyze` for optimization details. |
+| `check [--deep]` | Validate without publishing. Deep checks compare a previous production build. |
+| `test` | Check the rendered pages for accessibility and deprecated markup. |
+| `clean [--check]` | Preview with `--check`. Otherwise remove unchanged managed outputs. Preserve other files and the ownership ledger. Modified managed files block cleanup. |
+| `compile FILE -o FILE`, `analyze` | Compile one page or inspect the site without publishing. |
+| `generate [openapi]`, `openapi` | Discover, preview or synchronize OpenAPI and Swagger pages. See `netba openapi --help`. |
+| `content [--write]` | Review or apply site content updates. |
+| `upgrade [--rollback ID]` | Review changes to generated files. Use `--write --expect HASH` with a reviewed plan. |
+| `publish` | Apply managed content, build and verify the application. |
+| `package DIR`, `release DIR` | Create a verified release in a new directory under an existing parent. Optional `--ssr FILE`. |
+| `serve`, `preview` | Read the published site. Use `--check` to verify or `--ssr FILE` for a private route configuration. |
+| `deploy HOST:/ROOT --check`, `rollback HOST:/ROOT ID` | Plan a static deployment or activate an earlier release. Removing `--check` from deploy uses SSH and tar to switch a dedicated Linux release store. |
+| `dist`, `embed` | Build a NetbaUI distribution from source or generate bindings under Cargo OUT_DIR. |
+| `doctor` | Check the installed runtime and any explicit or local configuration. |
+| `studio`, `studio dev`, `studio projects DIR` | Open the editor or a project directory. Host priority is the absolute NETBA_STUDIO_BIN override, a sibling netba-studio-host, then the studio registration. |
+| `help [COMMAND]`, `version` | Also available as `--help` and `--version`. Use `netba ui --version` for the embedded UI version. |
+
+## Configuration and automation
+
+Explicit options override the selected configuration, followed by SDK defaults. Use `--config FILE` in place of netbaui.config.json. Project paths are relative to that file. Use `--ui-root DIR` only with a matching version, export table and runtime files.
+
+```sh
+netba openapi api.yaml --menu --json
+netba openapi api.yaml --menu --write --expect REVIEWED_HASH
+netba openapi api.yaml --menu --check --json
+netba upgrade --check --json
+```
+
+Inspect the plan and replace REVIEWED_HASH with its planHash before writing. Review again if the inputs change. Status 0 indicates success, 1 failure and 2 pending OpenAPI or upgrade changes. Diagnostics retain their NB codes, one-based positions and UTF-16 columns. `--json` preserves command-specific payloads. Development and watch sessions emit one JSON object per event, with an event name and applicable url, report, message or error fields. Editor sessions, Cargo directives and long-running release servers use their own text protocols. `--quiet` suppresses normal text, preserving errors and requested JSON. `--verbose` adds command and working directory details to stderr. The two switches conflict.
+
+## Local product management
+
+Use a trusted installed executable. Save a descriptor such as the following in product.json, adjusting the path, version and arguments to the actual program. Use an absolute executable path on Windows too.
+
+```json
+{"schema":1,"name":"db","version":"1.0","executable":"/opt/netba/db","actions":{"status":["status"],"logs":["logs"]}}
+```
+
+```sh
+netba install product.json
+netba list --json
+netba info db
+netba status db
+netba logs db -- --tail 30
+netba update product.json
+netba uninstall db
+```
+
+Install creates a registration and update replaces an existing one. Uninstall removes only the descriptor. The registry uses the products directory under an absolute NETBA_HOME or the user's .netba directory. Names start with a lowercase letter and allow lowercase ASCII letters, digits and hyphens up to 64 bytes. Register the Studio host under studio with an empty actions object.
+
+Only declared start, stop, restart, status and logs actions can run. Literal arguments after `--` go directly to the program without a shell. The program controls output and exit status and must implement `--json` if requested. Download, package signing and system service installation remain future product-specific work.

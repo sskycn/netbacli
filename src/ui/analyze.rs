@@ -68,7 +68,7 @@ pub fn run(options: ProjectOptions, explain: bool, json: bool) -> Result<ExitCod
     let (result, analysis) = match result {
         Ok(pair) => pair,
         Err(error) if json => {
-            println!("{}", serde_json::json!({"error":error}));
+            outln!("{}", serde_json::json!({"error":error}));
             return Ok(ExitCode::FAILURE);
         }
         Err(error) => return Err(error.to_string()),
@@ -79,34 +79,40 @@ pub fn run(options: ProjectOptions, explain: bool, json: bool) -> Result<ExitCod
         if let Some(details) = analysis {
             data["analysis"] = details;
         }
-        println!("{data}");
+        outln!("{data}");
         return Ok(ExitCode::SUCCESS);
     }
     super::report(&result);
-    println!("Page graph bytes including lazy assets (identity / Brotli / Gzip)");
+    outln!("Page graph bytes including lazy assets (identity / Brotli / Gzip)");
     for row in transfer(&result) {
-        println!(
+        outln!(
             "  {} ({} files)  {} / {} / {}",
-            row.html, row.files, row.identity, row.brotli, row.gzip
+            row.html,
+            row.files,
+            row.identity,
+            row.brotli,
+            row.gzip
         );
     }
-    println!("{}", result.manifest.analyze());
+    outln!("{}", result.manifest.analyze());
     if let Some(a) = analysis {
-        println!(
+        outln!(
             "JS savings {} bytes, {} constants, {} private names",
-            a["scriptBytesSaved"], a["constants"], a["privateNames"]
+            a["scriptBytesSaved"],
+            a["constants"],
+            a["privateNames"]
         );
-        println!(
+        outln!(
             "Resource cache {}/{} hits, {} encoded pairs restored",
             a["cache"]["resourceHits"],
             a["cache"]["resourceRequests"],
             a["cache"]["restoredEncodings"]
         );
         for (stage, ms) in a["stagesMs"].as_object().unwrap() {
-            println!("  {stage} {:.2} ms", ms.as_f64().unwrap());
+            outln!("  {stage} {:.2} ms", ms.as_f64().unwrap());
         }
         for decision in a["decisions"].as_array().unwrap() {
-            println!(
+            outln!(
                 "  {} {} — {}",
                 decision["action"].as_str().unwrap(),
                 decision["subject"].as_str().unwrap(),

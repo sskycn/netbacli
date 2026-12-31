@@ -1,0 +1,71 @@
+# Netba CLI 命令手册
+
+| 任务 | 命令 | 要点 |
+| --- | --- | --- |
+| 创建项目 | `netba ui init [目录] --template shell` | 模板有 minimal、shell、admin、workshop，默认 minimal |
+| 监听、预览 | `netba ui watch`、`netba ui dev --reload` | watch 只构建，dev 增加应用预览 |
+| 可视化开发 | `netba studio dev --reload` | 安装 Studio 宿主后同时启动编辑器和预览，`--no-studio` 仅预览 |
+| 多项目管理 | `netba studio projects 目录` | 指定已存在的工作目录 |
+| 编译单页 | `netba ui compile src/pages/index.html -o single/index.html` | 输入和输出相对项目配置文件 |
+| 分析 | `netba ui analyze --json`、`netba ui build --analyze --json` | 前者只分析，后者输出构建结果和优化决策 |
+| 校验 | `netba ui check`、`netba ui check --deep`、`netba ui test` | 深度校验需要已有构建产物 |
+| 同步接口页面 | `netba ui openapi --help` | 支持 OpenAPI、Swagger 和批次清单 |
+| 更新内容 | `netba ui content [--write]` | 适用于 Studio 生成的内容站点，默认预览 |
+| 升级或恢复生成代码 | `netba ui upgrade [--rollback ID]` | 写入需要 `--write --expect HASH` |
+| 构建并校验应用 | `netba ui publish --json` | 可写入受管内容并深度校验 |
+| 创建独立发布目录 | `netba ui release releases/v1` | 父目录需存在，目标目录必须是新的 |
+| 验证或启动站点 | `netba ui serve`、`netba ui preview` | 两者等价，`--check` 只校验 |
+| 计划静态部署 | `netba ui deploy user@host:/srv/site --check --json` | 只计算清单，无 SSH 连接。去掉 `--check` 才会执行远端切换 |
+| 切回静态版本 | `netba ui rollback user@host:/srv/site RELEASE_ID` | 重新验证指定版本并切换远端 current 链接 |
+| 框架维护、Rust 嵌入 | `netba ui dist --manifest`、`netba ui embed` | 分别在 NetbaUI 源码根目录、设置了 OUT_DIR 的 Cargo 构建脚本中运行 |
+
+静态部署使用本机 SSH 和 tar，远端为 Linux 专用目录，首次安装时应为空。使用非交互式 SSH 登录，提前核实主机密钥。该操作仅发布清单中的公开静态文件。应用 API、SSR 服务和编辑器不随之部署。
+
+### 审阅和自动化
+
+在 shell 项目中，使用自己的 `api.yaml` 或项目内的 `netbaui.openapi.json`。预览后检查返回的 `planHash` 及文件列表，再按同一组参数写入。若计划已变化，重新预览。
+
+```sh
+netba ui openapi api.yaml --menu --json
+netba ui openapi api.yaml --menu --write --expect REVIEWED_HASH
+netba ui openapi api.yaml --menu --check --json
+netba ui upgrade --check --json
+```
+
+短任务在指定 `--json` 时向 stdout 输出一个 JSON 文档，开发服务器和监听任务则每行输出一个事件。退出码 0 表示成功，1 表示失败，2 表示 OpenAPI 或升级检查发现待处理变更。工具不自动确认写入或清理草稿。配置文件默认为 `netbaui.config.json`。可用 `--config FILE` 指定其他项目配置，`--ui-root DIR` 指定匹配的运行库。
+
+### 从旧脚本迁移
+
+- NetbaUI 和 Studio 已移除独立命令。把 `pnpm exec netbaui`、`netbaui` 或 `netbaui-rs` 换成 `netba ui`，把 `netbastudio` 换成 `netba studio`。原 `netbaui-rs studio DIRECTORY` 可换成 `netba studio projects DIRECTORY`。
+- `netba build`、`netba check`、`netba openapi` 等短命令也可用。短命令 `netba dev` 始终只预览。需要编辑器时显式用 `netba studio dev`。
+- 若旧脚本必须使用原文件名，在独立安装目录内为 `netba` 创建名为 `netbaui-rs` 或 `netbastudio` 的硬链接或副本。名称决定兼容模式。替换安装包后需重新创建链接。旧版使用的 `NETBASTUDIO_BIN` 不再触发外部程序。NetbaUI 的 Node 接口和 Studio 集成测试改用 `NETBA_BIN` 或 PATH 查找 `netba`。直接使用 `@netba/ui` 的 CSS、ESM 不需要 CLI。
+- `netba --version` 显示 CLI 版本，`netba ui --version` 显示 NetbaUI SDK 版本。编辑器和多项目管理需要额外安装宿主。
+
+
+## 统一入口和参数
+
+在项目根目录执行 `netba new` 或 `netba init`。已有项目可以直接执行 `netba build`。上表中的 UI 命令都可省略 `ui`。其他等价入口如下。
+
+| 命令 | 行为 |
+| --- | --- |
+| `netba run --reload` | 等同于 `dev --reload`，启动应用预览 |
+| `netba generate openapi api.yaml` | 等同于 `openapi api.yaml`，默认预览计划 |
+| `netba package releases/v1` | 等同于 `release releases/v1`，生成可验证的新目录 |
+| `netba clean --check --json` | 预览受管文件。去掉 `--check` 执行清理。保留未登记文件和状态账本，发现修改则拒绝清理 |
+| `netba doctor --json` | 检查运行库版本、导出和文件摘要，并检查显式指定或当前目录中的配置 |
+| `netba studio` | 等同于 `studio dev`，宿主查找顺序为绝对路径 NETBA_STUDIO_BIN、同目录程序、studio 产品登记 |
+| `netba help`、`netba help build`、`netba version` | 也支持 `--help`、`--version` 和 JSON |
+
+显式选项覆盖所选配置文件，缺省项使用 SDK 默认值。项目路径相对于配置文件解析。运行库默认使用可执行文件旁的 ui/。`--quiet` 抑制普通输出，保留请求的 JSON 和诊断。`--verbose` 将命令及工作目录写入 stderr。两者互斥。错误保留 NB 诊断码与原有字段。监听事件含 event，可能包含 url、report、message 或 error。可视化会话、Cargo 构建指令和长驻的发布站点使用各自的文本协议。
+
+## 本地产品登记
+
+只登记已安装且可信的可执行文件。将下列示例的路径、版本和参数改成实际产品提供的值，保存为 product.json。
+
+```json
+{"schema":1,"name":"db","version":"1.0","executable":"/opt/netba/db","actions":{"status":["status"],"logs":["logs"]}}
+```
+
+执行 `netba install product.json` 新增，`netba update product.json` 更新已登记项。`netba list --json` 和 `netba info db` 查看登记。`netba uninstall db` 只删除登记文件。默认保存到用户目录的 .netba/products，可用绝对路径 NETBA_HOME 覆盖 .netba。名称以小写字母开头，后续允许小写字母、数字和连字符，最长 64 字节。Windows 使用绝对 exe 路径。
+
+`start`、`stop`、`restart`、`status` 和 `logs` 只执行已声明动作。例如 `netba logs db -- --tail 30` 按参数数组直接调用程序，输出和退出状态由产品提供。若指定 `--json`，产品也必须支持它。此版本不下载软件、不管理系统服务配置、不删除产品文件。Studio 可以用名称 studio 和空 actions 登记。

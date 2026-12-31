@@ -1,0 +1,27 @@
+# Architecture
+
+[简体中文](design.zh-CN.md) · [Source mapping](migration.md) · [Commands](commands.md)
+
+The Cargo workspace uses five packages. Related stages that exchange a mutable project graph stay in one crate. This keeps incremental invalidation, output ownership and diagnostic locations consistent across the CLI and editor.
+
+| Package | Responsibilities | Dependencies inside the workspace |
+| --- | --- | --- |
+| netba-cli | netba process, options, output, signals, release server, deployment and editor launch | netba-tools, netba-compiler, netba-manager |
+| netba-tools | Shared commands, project metadata, OpenAPI, templates, review, upgrades, history, publishing and runtime verification | netba-compiler |
+| netba-compiler | HTML components, SWC transforms, project configuration, dependency graph, cache, assets, CSS, JS, SSR plans, watch and preview | optional netbaui-encoding |
+| netbaui-encoding | Compression and wire encoding | none |
+| netba-manager | Product descriptor validation and local registration | none |
+
+## Hosts and results
+
+The compiler preserves the Rust library name `netbaui_compiler`. Default features support HTML compilation alone. The project feature adds the site SDK. [SDK tests](../compiler/rust/tests/sdk.rs) and [tool tests](../crates/netba-tools/tests/tools.rs) are executable consumer examples. Set ProjectOptions.cwd and ui_root explicitly for embedding. execute accepts a typed Command. ToolReport separates data, messages, diagnostics and Status. The host owns streams and exit codes.
+
+Development owns a project, an optional preview and a request channel. The host receives Ready, Preview, Built, Warning and Request events in the build loop. Send Message::Stop through sender() to stop. Synchronous commands return when the current operation finishes. Transactions retain validation, conflict checks and rollback. No shared library installs signal handlers or exits the process.
+
+Studio pins netba-tools with editor-api. It owns its HTTP host, interactive editing, drafts and browser assets. The launcher validates the runtime and passes an EditorSession JSON argument with `--netba-session-v1`. Unix replaces the process. On Windows a private pipe tells the host to shut down if the launcher terminates. The product registry never resolves executables from a project's configuration.
+
+## Inputs and releases
+
+NetbaUI owns its sources. To refresh a CLI release run `node scripts/snapshot-ui.mjs /path/to/netbaui` against a reviewed commit. The script reads tracked files at HEAD, records the revision in compiler/runtime.json, exports the assets and regenerates crates/netba-tools/runtime.json. Review both changes and repeat the integration suite. Normal builds use the snapshot and validate version, package exports and CSS/JS hashes. They require no sibling directory, editor checkout or Git dependency.
+
+The public output is ordinary HTML, CSS, ES modules and assets. Keep private routes, project state and editor journals outside it. Static sites do not need a Netba process. SSR and API features require their corresponding servers.

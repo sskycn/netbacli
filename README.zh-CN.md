@@ -1,0 +1,45 @@
+# Netba CLI
+
+[English](README.md) · [命令手册](docs/commands.zh-CN.md) · [架构](docs/design.zh-CN.md) · [审核清单与迁移](docs/migration.zh-CN.md)
+
+一个 `netba` 命令提供前端开发工具和本地产品管理。Rust Workspace 独立构建，无需 NetbaUI 或 NetbaStudio 源码。安装包包含 netba、ui/ 和 manifest.json。运行时无需 Node.js、Rust 或网络连接。访问外部 API 和远程部署需要相应连接。
+
+## 快速开始
+
+校验压缩包旁的 `.sha256`，解压到独立目录，将该目录加入 PATH，保持 `netba` 与 `ui/` 同级。Windows 文件名为 `netba.exe`。在源码仓库完成构建后，也可用 `export PATH="$PWD/kit:$PATH"` 试用。
+
+```sh
+netba ui init demo --template shell
+cd demo
+netba dev --reload
+```
+
+打开打印的本机地址预览应用。按 Ctrl+C 退出。已有项目可直接进入项目目录执行最后一行，无需转换。安装 Studio 后可改用 `netba studio dev --reload` 进行可视化编辑。只打开可信项目。
+
+```sh
+netba ui build --manifest
+netba ui check --deep
+netba ui test --json
+netba ui serve --check
+netba ui serve
+```
+
+`dev` 监听源码，`serve` 使用已发布的产物。服务端渲染使用 `netba ui serve --ssr netbaui.ssr.json`，详细参数见 `netba ui serve --help`。使用静态服务器部署时，只提供公开应用文件，保留 SSR 配置和私有构建信息在站点目录之外。
+
+
+## 构建和验证
+
+使用 Rust 1.100.0、Node.js 22 或 24 和 tar。首次构建需下载 Cargo.lock 中的依赖。Node 仅用于打包和测试。单独使用 `cargo build` 生成的程序时，通过 `--ui-root` 指定匹配的运行库。
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --release --workspace --all-features --all-targets -- -D warnings
+cargo test --locked --release --workspace --all-features
+node scripts/build.mjs --pack
+node scripts/check-package.mjs
+node --test tests/*.test.mjs
+```
+
+构建脚本先验证一个临时项目，成功后替换生成的 kit/。归档与 SHA-256 文件位于 artifacts/。兼容参数 `--headless` 生成 kit-headless/。安装可视化编辑器时，将独立发布的 netba-studio-host 放在 netba 旁边，或设置绝对路径 NETBA_STUDIO_BIN。打包时设置该变量可生成组合包。
+
+产品管理第一版登记已安装的本地软件，支持查询、版本登记更新和转发服务命令。[命令手册](docs/commands.zh-CN.md)给出了描述文件格式和限制。

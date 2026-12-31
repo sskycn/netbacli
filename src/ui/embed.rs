@@ -69,7 +69,7 @@ fn watch(path: &Path) -> Result<(), String> {
         .to_str()
         .filter(|s| !s.contains(['\r', '\n']))
         .ok_or_else(|| "NB5002 Invalid Cargo input path".to_owned())?;
-    println!("cargo::rerun-if-changed={name}");
+    outln!("cargo::rerun-if-changed={name}");
     Ok(())
 }
 

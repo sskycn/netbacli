@@ -218,9 +218,9 @@ pub fn publish(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     std::fs::rename(&site, &target).map_err(|e| format!("NB5001 Cannot install release: {e}"))?;
     if json {
-        println!("{}", serde_json::to_string(&report).unwrap());
+        outln!("{}", serde_json::to_string(&report).unwrap());
     } else {
-        println!("Verified release at {}", target.display());
+        outln!("Verified release at {}", target.display());
     }
     Ok(())
 }
@@ -234,12 +234,12 @@ pub fn run(
     let site = Arc::new(Site::load(options, routes, check)?);
     if check {
         if json {
-            println!(
+            outln!(
                 "{}",
                 serde_json::json!({"verified":true,"base":site.base,"files":site.files.len()})
             );
         } else {
-            println!("Verified release at {}", site.base);
+            outln!("Verified release at {}", site.base);
         }
         return Ok(());
     }
@@ -300,7 +300,7 @@ pub fn run(
         );
     }
     drop(jobs);
-    println!("http://{}{}", server.server_addr(), site.base);
+    outln!("http://{}{}", server.server_addr(), site.base);
     let result = rx.recv().map_err(|e| e.to_string())?;
     running.store(false, Ordering::Release);
     for _ in 0..STATIC_WORKERS {

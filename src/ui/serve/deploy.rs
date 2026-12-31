@@ -73,12 +73,12 @@ fn activate((host, root): (&str, &str), id: &str, archive: Option<File>) -> Resu
 pub fn rollback(target: &str, id: &str, json: bool) -> Result<(), String> {
     let previous = activate(destination(target)?, id, None)?;
     if json {
-        println!(
+        outln!(
             "{}",
             json!({"release":id,"previous":previous,"activated":true})
         );
     } else {
-        println!("Activated {id} on {target} (previous {previous})");
+        outln!("Activated {id} on {target} (previous {previous})");
     }
     Ok(())
 }
@@ -128,12 +128,12 @@ pub fn upload(
         Some(activate(remote, &id, Some(archive))?)
     };
     if json {
-        println!(
+        outln!(
             "{}",
             json!({"release":id,"previous":previous,"activated":!check,"files":files.keys().collect::<Vec<_>>()})
         );
     } else {
-        println!(
+        outln!(
             "{} static release {id} ({} files) for {target}",
             if check { "Verified" } else { "Activated" },
             files.len()
@@ -141,7 +141,7 @@ pub fn upload(
         if let Some(old) = previous
             && !old.is_empty()
         {
-            println!("Previous release {old}");
+            outln!("Previous release {old}");
         }
     }
     Ok(())

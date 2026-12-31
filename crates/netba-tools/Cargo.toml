@@ -1,0 +1,25 @@
+[package]
+name = "netba-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+editor-api = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+swc_common = "=28.0.0"
+swc_html_ast = "=28.0.0"
+swc_html_parser = "=28.0.0"
+base64 = { version = "0.23" }
+saphyr-parser = { version = "0.5" }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "socks-proxy"] }
+url = { version = "2" }
+getrandom = { version = "0.4" }
+indexmap = { version = "2", features = ["serde"] }
+percent-encoding = { version = "2" }
+serde_json = { version = "1", features=["preserve_order"] }
+sha2 = { version = "0.11" }
+tempfile = { version = "3" }
+netbaui-compiler = { package = "netba-compiler", path = "../../compiler/rust", features = ["project"] }

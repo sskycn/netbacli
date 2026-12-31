@@ -1,5 +1,9 @@
+[workspace]
+members = ["compiler/rust", "compiler/rust/encoding", "crates/netba-tools", "crates/netba-manager"]
+resolver = "3"
+
 [package]
-name = "netbacli"
+name = "netba-cli"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -10,14 +14,11 @@ repository = "https://github.com/sskycn/netbacli"
 name = "netba"
 path = "src/main.rs"
 
-[features]
-default = ["studio"]
-studio = ["netba_tools/studio"]
-
 [dependencies]
 ctrlc = { version = "3.5", features = ["termination"] }
-netba_tools = { package = "netbastudio", git = "https://github.com/sskycn/NetbaStudio.git", rev = "9bd90857e7b89a64ee9beb362bc56929316e77de", default-features = false }
-netbaui-compiler = { git = "https://github.com/sskycn/netbaui.git", rev = "9e668bb47b21f2b71fec909b59d0bacd5036e9fc", features = ["project"] }
+netba-tools = { path = "crates/netba-tools" }
+netba-manager = { path = "crates/netba-manager" }
+netbaui-compiler = { package = "netba-compiler", path = "compiler/rust", features = ["project"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"

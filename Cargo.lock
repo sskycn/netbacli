@@ -936,12 +936,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "netbacli"
+name = "netba-cli"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
- "netbastudio",
- "netbaui-compiler",
+ "netba-compiler",
+ "netba-manager",
+ "netba-tools",
  "rustix",
  "serde",
  "serde_json",
@@ -953,40 +954,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "netbastudio"
+name = "netba-compiler"
 version = "0.1.0"
-source = "git+https://github.com/sskycn/NetbaStudio.git?rev=9bd90857e7b89a64ee9beb362bc56929316e77de#9bd90857e7b89a64ee9beb362bc56929316e77de"
-dependencies = [
- "base64",
- "ctrlc",
- "getrandom 0.4.4",
- "indexmap",
- "netbaui-compiler",
- "percent-encoding",
- "saphyr-parser",
- "serde",
- "serde_json",
- "sha2",
- "swc_common",
- "swc_css_ast",
- "swc_css_parser",
- "swc_css_visit",
- "swc_ecma_ast",
- "swc_ecma_parser",
- "swc_ecma_transforms_base",
- "swc_ecma_visit",
- "swc_html_ast",
- "swc_html_parser",
- "tempfile",
- "tiny_http",
- "ureq",
- "url",
-]
-
-[[package]]
-name = "netbaui-compiler"
-version = "0.1.0"
-source = "git+https://github.com/sskycn/netbaui.git?rev=9e668bb47b21f2b71fec909b59d0bacd5036e9fc#9e668bb47b21f2b71fec909b59d0bacd5036e9fc"
 dependencies = [
  "base64",
  "indexmap",
@@ -1023,9 +992,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "netba-manager"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "netba-tools"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.4.4",
+ "indexmap",
+ "netba-compiler",
+ "percent-encoding",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "sha2",
+ "swc_common",
+ "swc_html_ast",
+ "swc_html_parser",
+ "tempfile",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "netbaui-encoding"
 version = "0.1.0"
-source = "git+https://github.com/sskycn/netbaui.git?rev=9e668bb47b21f2b71fec909b59d0bacd5036e9fc#9e668bb47b21f2b71fec909b59d0bacd5036e9fc"
 dependencies = [
  "brotli",
  "flate2",

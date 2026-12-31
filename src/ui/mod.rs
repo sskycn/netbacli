@@ -34,6 +34,8 @@ Compiler and release commands
   package | release DIRECTORY [--ssr FILE]  Create a verified release
   deploy HOST:/ROOT [--check]     Deploy static files
   rollback HOST:/ROOT RELEASE_ID  Activate a prior static release
+    --connect-timeout SECONDS     SSH connection limit (default 15)
+    --timeout SECONDS             Total deploy or rollback limit (default 300)
   dist [--manifest] | embed       Library and Cargo build tools
 
 Project options
@@ -70,25 +72,39 @@ pub fn is_release(args: &[String]) -> bool {
         args
     };
     matches!(
-        native::command(args),
+        cli::command_index(args).map(|index| args[index].as_str()),
         Some("serve" | "preview" | "package" | "release" | "deploy" | "rollback")
     )
 }
 
 pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
     let studio = matches!(group, Group::Studio | Group::StudioAlias);
-    let command = native::command(args);
-    if cli::structured(args)
-        && args
-            .iter()
-            .take_while(|v| *v != "--")
-            .any(|v| matches!(v.as_str(), "--help" | "-h" | "--version" | "-v"))
+    let mut args = std::borrow::Cow::Borrowed(args);
+    let index = cli::command_index(&args);
+    if !studio && let Some(i) = index {
+        let alias = match args[i].as_str() {
+            "new" => Some("init"),
+            "run" => Some("dev"),
+            "generate" => {
+                if args.get(i + 1).is_some_and(|s| s == "openapi") {
+                    args.to_mut().remove(i + 1);
+                }
+                Some("openapi")
+            }
+            "package" => Some("release"),
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            args.to_mut()[i] = alias.into();
+        }
+    }
+    let command = index.map(|i| args[i].as_str());
+    let flags = || args.iter().take_while(|v| *v != "--");
+    let show_help = flags().any(|v| matches!(v.as_str(), "--help" | "-h"));
+    if cli::structured(&args)
+        && (show_help || flags().any(|v| matches!(v.as_str(), "--version" | "-v")))
     {
-        if args
-            .iter()
-            .take_while(|v| *v != "--")
-            .any(|v| matches!(v.as_str(), "--help" | "-h"))
-        {
+        if show_help {
             let text = match command {
                 Some("openapi" | "generate") => crate::openapi::HELP.replace(
                     "netbastudio",
@@ -108,35 +124,13 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    let mut native_command = None;
     if !studio && let Some(name) = command {
-        let alias = match name {
-            "new" => Some("init"),
-            "run" => Some("dev"),
-            "generate" => Some("openapi"),
-            "package" => Some("release"),
-            _ => None,
-        };
-        if let Some(alias) = alias {
-            let mut mapped = args.to_vec();
-            let index = native::command_index(args).unwrap();
-            mapped[index] = alias.into();
-            if name == "generate" && mapped.get(index + 1).is_some_and(|s| s == "openapi") {
-                mapped.remove(index + 1);
-            }
-            return run(group, &mapped);
-        }
         match name {
-            "__node_api" | "__bridge" if args[0] == name => return bridge(args),
+            "__node_api" | "__bridge" if args[0] == name => return bridge(&args),
             "compile" | "analyze" | "serve" | "preview" | "release" | "deploy" | "rollback"
-            | "dist" | "embed" => return native::run(name, args, group == Group::UiAlias),
-            "build"
-                if args
-                    .iter()
-                    .take_while(|s| *s != "--")
-                    .any(|s| s == "--analyze") =>
-            {
-                return native::run(name, args, group == Group::UiAlias);
-            }
+            | "dist" | "embed" => native_command = Some(name),
+            "build" if flags().any(|s| s == "--analyze") => native_command = Some(name),
             "clean" | "doctor" | "init" | "build" | "check" | "test" | "watch" | "dev"
             | "openapi" | "content" | "upgrade" | "publish" | "projects" | "studio" => {}
             _ if group == Group::Shortcut => {
@@ -145,20 +139,31 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
             _ => {}
         }
     }
-    let allow_empty_base =
-        !studio && matches!(command, Some("build" | "check" | "test" | "watch" | "dev"));
-    let request = cli::parse(args.iter().cloned(), allow_empty_base).map_err(|message| {
-        if let Some(reason) = message.strip_suffix(cli::HELP) {
-            format!("{reason}{}", help(group))
-        } else {
-            message
-        }
-    })?;
+    let allow_empty_base = native_command.is_some()
+        || !studio && matches!(command, Some("build" | "check" | "test" | "watch" | "dev"));
+    let request =
+        cli::parse(args.iter().cloned(), allow_empty_base, native_command).map_err(|message| {
+            if let Some(reason) = message.strip_suffix(cli::HELP) {
+                format!("{reason}{}", help(group))
+            } else {
+                message
+            }
+        })?;
     // Keep the SDK default "." so diagnostics preserve relative source paths.
     let options = request.options;
     match request.action {
+        Action::Native(native) => {
+            return native::run(native, options, request.json, group == Group::UiAlias);
+        }
+        Action::Help if matches!(native_command, Some("serve" | "preview")) => {
+            outln!("{}", serve::HELP)
+        }
         Action::Help => outln!("{}", help(group)),
-        Action::Version if matches!(group, Group::Ui | Group::UiAlias) => outln!("{UI_VERSION}"),
+        Action::Version
+            if native_command.is_some() || matches!(group, Group::Ui | Group::UiAlias) =>
+        {
+            outln!("{UI_VERSION}")
+        }
         Action::Version => outln!("{}", env!("CARGO_PKG_VERSION")),
         Action::Projects(path) => return crate::studio::open(options, Some(path), false),
         Action::Develop {

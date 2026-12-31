@@ -52,7 +52,7 @@ Unprefixed project commands such as netba build and netba check are also support
   -h, --help      Show help
   -v, --version   Print the CLI version";
 
-fn run(args: &[String]) -> Result<ExitCode, String> {
+fn run(args: &[String], json: bool) -> Result<ExitCode, String> {
     use ui::Group;
     // Hard links or renamed copies can replace legacy entry points without
     // installing, locating or launching a second program.
@@ -63,7 +63,6 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             _ => {}
         }
     }
-    let json = cli::structured(args);
     let command = args.first().map(String::as_str);
     if command == Some("help")
         && (args.len() == 2 || args.len() == 3 && json)
@@ -73,7 +72,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         if json {
             subject.push("--json".into());
         }
-        return run(&subject);
+        return run(&subject, json);
     }
     if let Some(name) = command
         && manager::registered_command(name)
@@ -162,7 +161,8 @@ fn main() -> ExitCode {
         let end = args.iter().position(|s| s == "--").unwrap_or(args.len());
         args[..end].rotate_left(1);
     }
-    let _ = QUIET.set(quiet && !cli::structured(&args));
+    let json = cli::structured(&args);
+    let _ = QUIET.set(quiet && !json);
     let result = if quiet && verbose {
         Err("NB5002 Choose --quiet or --verbose".into())
     } else {
@@ -174,11 +174,11 @@ fn main() -> ExitCode {
                 env::current_dir().unwrap_or_default().display()
             );
         }
-        run(&args)
+        run(&args, json)
     };
     result.unwrap_or_else(|message| {
         let mut error = ToolReport::failure(message.clone());
-        if cli::structured(&args) {
+        if json {
             if ui::is_release(&args) {
                 error.data = serde_json::json!({"error": diagnostic::Issue::new(message, "error", "NB8003")});
             }

@@ -3,7 +3,7 @@
 use crate::openapi;
 use netba_tools::{Command, ProjectOptions, ToolReport, Upgrade};
 use serde_json::Value;
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, num::NonZeroU32, path::PathBuf};
 
 pub const HELP: &str = "Netba Studio · local development environment
   netbastudio dev [--config FILE] [--reload] [--no-studio] [--host HOST] [--port NUMBER] [--base /path/]
@@ -18,9 +18,65 @@ pub const HELP: &str = "Netba Studio · local development environment
   --ui-root DIR   Select matching NetbaUI runtime assets
   --help  --version";
 
+fn takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--ui-root"
+            | "--config"
+            | "--output"
+            | "-o"
+            | "--src"
+            | "--pages"
+            | "--base"
+            | "--host"
+            | "--port"
+            | "--out-dir"
+            | "--asset-mode"
+            | "--html-mode"
+            | "--css-mode"
+            | "--js-mode"
+            | "--template"
+            | "--ssr"
+            | "--connect-timeout"
+            | "--timeout"
+    )
+}
+
+pub fn command_index(args: &[String]) -> Option<usize> {
+    let mut args = args.iter().enumerate();
+    while let Some((i, arg)) = args.next() {
+        if arg == "--" {
+            return args.next().map(|(i, _)| i);
+        }
+        if !arg.starts_with('-') {
+            return Some(i);
+        }
+        if takes_value(arg) {
+            args.next()?;
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+pub struct Timeouts {
+    pub connect: Option<NonZeroU32>,
+    pub total: Option<NonZeroU32>,
+}
+
+#[derive(Default)]
+pub struct Native {
+    pub words: Vec<String>,
+    pub ssr: Option<PathBuf>,
+    pub check: bool,
+    pub analyze: bool,
+    pub timeouts: Timeouts,
+}
+
 /// A host decides how to dispatch interactive requests.
 pub enum Action {
     Tool(Command),
+    Native(Native),
     Report(ToolReport),
     Develop {
         serve: bool,
@@ -45,15 +101,35 @@ pub fn structured(args: &[String]) -> bool {
         .any(|s| s == "--json")
 }
 
+pub fn split_option(arg: &str) -> (&str, Option<&str>) {
+    arg.split_once('=')
+        .map_or((arg, None), |(key, value)| (key, Some(value)))
+}
+
+pub fn option_value(
+    key: &str,
+    inline: Option<&str>,
+    args: &mut std::iter::Peekable<impl Iterator<Item = String>>,
+    allow_empty_base: bool,
+) -> Result<String, String> {
+    inline
+        .map(str::to_owned)
+        .or_else(|| args.next_if(|v| !v.starts_with('-')))
+        .filter(|v| !v.is_empty() || (allow_empty_base && key == "--base"))
+        .ok_or_else(|| format!("Missing value for {key}"))
+}
+
 /// Parse arguments excluding the executable name. Set options.cwd explicitly
 /// before dispatch when embedding the tools outside the working directory.
 pub fn parse(
     args: impl IntoIterator<Item = String>,
     allow_empty_base: bool,
+    native_command: Option<&str>,
 ) -> Result<Invocation, String> {
     let mut args = args.into_iter().peekable();
     let mut options = ProjectOptions::default();
     let mut positional = vec![];
+    let mut native = Native::default();
     let mut template = None;
     let mut no_studio = false;
     let mut reload = false;
@@ -76,9 +152,9 @@ pub fn parse(
             }
             let args: Vec<_> = args.collect();
             let flags = || args.iter().take_while(|v| *v != "--");
-            let structured =
-                structured(&args) && !flags().any(|v| matches!(v.as_str(), "-h" | "--help"));
-            let action = if flags().any(|v| matches!(v.as_str(), "-h" | "--help")) {
+            let help = flags().any(|v| matches!(v.as_str(), "-h" | "--help"));
+            let structured = structured(&args) && !help;
+            let action = if help {
                 Action::Report(ToolReport {
                     output: vec![openapi::HELP.into()],
                     ..Default::default()
@@ -99,9 +175,7 @@ pub fn parse(
             positional.push(arg);
             continue;
         }
-        let (key, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(key, v)| (key, Some(v.to_string())));
+        let (key, inline) = split_option(&arg);
         let canonical = match key {
             "-o" => "--output".to_owned(),
             _ if key.starts_with("--no-") && key != "--no-studio" => format!("--{}", &key[5..]),
@@ -111,12 +185,8 @@ pub fn parse(
             return Err(format!("NB5002 Duplicate or conflicting option {key}"));
         }
         let mut value = || {
-            inline
-                .clone()
-                .or_else(|| args.next_if(|v| !v.starts_with('-')))
-                // NetbaUI accepts an empty base to restore relative URLs.
-                .filter(|v| !v.is_empty() || (allow_empty_base && key == "--base"))
-                .ok_or_else(|| format!("NB5002 Missing value for {key}"))
+            option_value(key, inline, &mut args, allow_empty_base)
+                .map_err(|e| format!("NB5002 {e}"))
         };
         match key {
             "-h" | "--help" if inline.is_none() => {
@@ -154,6 +224,24 @@ pub fn parse(
                 deep = true
             }
             "--check" if inline.is_none() => check = true,
+            "--analyze" if inline.is_none() && native_command == Some("build") => {
+                native.analyze = true
+            }
+            "--ssr" if matches!(native_command, Some("serve" | "preview" | "release")) => {
+                native.ssr = Some(value()?.into());
+            }
+            "--connect-timeout" | "--timeout"
+                if matches!(native_command, Some("deploy" | "rollback")) =>
+            {
+                let seconds = value()?
+                    .parse::<NonZeroU32>()
+                    .map_err(|_| format!("NB5002 Expected positive seconds for {key}"))?;
+                if key == "--connect-timeout" {
+                    native.timeouts.connect = Some(seconds);
+                } else {
+                    native.timeouts.total = Some(seconds);
+                }
+            }
             "--template" => template = Some(value()?),
             "--config" => options.config = Some(value()?.into()),
             "--ui-root" => options.ui_root = Some(value()?.into()),
@@ -210,6 +298,21 @@ pub fn parse(
     let mode = positional.first().map(String::as_str);
     if reload && mode != Some("dev") {
         return Err("NB5002 --reload is only valid with dev".into());
+    }
+    if let Some(name) = native_command {
+        if mode != Some(name)
+            || template.is_some()
+            || (check && !matches!(name, "serve" | "preview" | "deploy"))
+        {
+            return Err(format!("NB5002 Invalid {name} options"));
+        }
+        native.words = positional;
+        native.check = check;
+        return Ok(Invocation {
+            options,
+            action: Action::Native(native),
+            json,
+        });
     }
     if let Some(name @ ("content" | "publish" | "upgrade")) = mode {
         if positional.len() != 1

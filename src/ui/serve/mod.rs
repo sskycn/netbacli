@@ -7,6 +7,7 @@ use netbaui_compiler::media::{index_path, mime, negotiate, request_path};
 use netbaui_compiler::{BuildRequest, Project, ProjectOptions};
 use release::{Asset, Site};
 use std::{
+    io::{self, Seek},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -82,12 +83,22 @@ fn static_response(req: &Request, name: &str, asset: &Asset, status: u16) -> Res
             .flat_map(|h| h.value.as_str().split(','))
             .map(str::trim)
             .any(|s| s == "*" || s.strip_prefix("W/").unwrap_or(s) == selected.etag);
-    let Ok(file) = selected.open() else {
-        return error(500);
+    // Keep small responses in memory and spill large ones to an anonymous
+    // temporary file. HEAD and 304 still verify the bytes but need no body.
+    let mut body = tempfile::spooled_tempfile(1024 * 1024);
+    let verified = if cached || req.method() == &Method::Head {
+        selected.copy_verified(&mut io::sink(), None)
+    } else {
+        selected
+            .copy_verified(&mut body, None)
+            .and_then(|_| body.rewind())
     };
-    let mut response = Response::from_file(file)
+    if verified.is_err() {
+        return error(500);
+    }
+    let code = if cached { 304 } else { status };
+    let mut response = Response::new(code.into(), vec![], body, Some(selected.bytes), None)
         .with_chunked_threshold(usize::MAX)
-        .with_status_code(if cached { 304 } else { status })
         .with_header(header("Content-Type", mime(Path::new(name))))
         .with_header(header(
             "Cache-Control",
@@ -174,6 +185,40 @@ fn render(site: &Site, job: Job) {
     let _ = job.request.respond(response);
 }
 
+// The early existence check is only a fast path. Another publisher may
+// create the destination during the build, even an empty directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn install_release(site: &Path, target: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, site, CWD, target, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn install_release(site: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let (from, to) = (wide(site)?, wide(target)?);
+    // SAFETY: Both paths are NUL-terminated and live through the call.
+    // Zero flags disallow both replacement and cross-volume copying.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn install_release(site: &Path, target: &Path) -> io::Result<()> {
+    std::fs::rename(site, target)
+}
+
 /// Build beside the requested destination. Only expose the verified tree,
 /// leaving compiler ownership data and the private routes outside it.
 pub fn publish(
@@ -207,16 +252,9 @@ pub fn publish(
     if !json {
         super::report(&report);
     }
-    let verified = Site::load(options, routes, true)?;
+    let verified = Site::load(options, routes, true, None)?;
     drop(verified);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, &site, CWD, &target, RenameFlags::NOREPLACE)
-            .map_err(|e| format!("NB5001 Cannot install release: {e}"))?;
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    std::fs::rename(&site, &target).map_err(|e| format!("NB5001 Cannot install release: {e}"))?;
+    install_release(&site, &target).map_err(|e| format!("NB5001 Cannot install release: {e}"))?;
     if json {
         outln!("{}", serde_json::to_string(&report).unwrap());
     } else {
@@ -231,7 +269,7 @@ pub fn run(
     check: bool,
     json: bool,
 ) -> Result<(), String> {
-    let site = Arc::new(Site::load(options, routes, check)?);
+    let site = Arc::new(Site::load(options, routes, check, None)?);
     if check {
         if json {
             outln!(
@@ -312,4 +350,32 @@ pub fn run(
         thread::sleep(Duration::from_millis(10));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_release;
+    use std::fs;
+
+    #[test]
+    fn release_commit_never_replaces_a_late_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let site = root.path().join("site");
+        let target = root.path().join("发布");
+        fs::create_dir(&site).unwrap();
+        fs::write(site.join("index.html"), "new").unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(install_release(&site, &target).is_err());
+        assert!(target.read_dir().unwrap().next().is_none());
+        fs::remove_dir(&target).unwrap();
+        fs::write(&target, "existing").unwrap();
+        assert!(install_release(&site, &target).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "existing");
+        fs::remove_file(&target).unwrap();
+        install_release(&site, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("index.html")).unwrap(),
+            "new"
+        );
+    }
 }

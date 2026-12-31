@@ -51,17 +51,12 @@ pub fn launch(mut command: Command) -> io::Result<ExitCode> {
 pub fn run(args: &[String]) -> io::Result<ExitCode> {
     let registry = registry()?;
     let action = &args[0];
-    let json = args
-        .iter()
-        .skip(1)
-        .take_while(|s| *s != "--")
-        .any(|s| s == "--json");
     let mut words = vec![];
     let mut extra = &args[args.len()..];
-    let mut seen = false;
+    let mut json = false;
     for (i, arg) in args.iter().enumerate().skip(1) {
         match arg.as_str() {
-            "--json" if !seen => seen = true,
+            "--json" if !json => json = true,
             "--" => {
                 extra = &args[i + 1..];
                 break;

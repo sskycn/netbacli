@@ -7,8 +7,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 const MANIFEST: &str = "netbaui-manifest.json";
@@ -60,6 +61,7 @@ pub(super) struct Asset {
 pub(super) struct Variant {
     path: PathBuf,
     pub etag: String,
+    pub bytes: usize,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -70,18 +72,60 @@ fn regular(path: &Path) -> bool {
     fs::canonicalize(path).as_deref().ok() == Some(path) && path.is_file()
 }
 
+pub(super) fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
+
 impl Variant {
-    pub fn open(&self) -> io::Result<File> {
+    // Hash the exact bytes copied to the response or archive. A second read
+    // of the path (or even the same open file) could see an in-place edit.
+    pub fn copy_verified(
+        &self,
+        output: &mut dyn Write,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         if !regular(&self.path) {
-            return Err(io::ErrorKind::NotFound.into());
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Expected a regular file without symlinks",
+            ));
         }
-        File::open(&self.path)
+        let mut input = File::open(&self.path)?;
+        let mut digest = Sha256::new();
+        let mut buf = [0; 32768];
+        let mut remaining = self.bytes;
+        let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "Size or hash mismatch");
+        loop {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Deployment timed out",
+                ));
+            }
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            remaining = remaining.checked_sub(n).ok_or_else(mismatch)?;
+            digest.update(&buf[..n]);
+            output.write_all(&buf[..n])?;
+        }
+        if remaining != 0 || self.etag != format!("\"{}\"", hex_digest(&digest.finalize())) {
+            return Err(mismatch());
+        }
+        Ok(())
     }
 
     fn verify(
         root: &Path,
         record: &FileRecord,
-        mut page: Option<&mut Vec<u8>>,
+        page: Option<&mut Vec<u8>>,
+        deadline: Option<Instant>,
     ) -> Result<Self, String> {
         let name = &record.path;
         if name == MANIFEST
@@ -93,36 +137,20 @@ impl Variant {
         let file = Self {
             path: root.join(name),
             etag: format!("\"{}\"", record.hash),
+            bytes: record.bytes,
         };
-        let mut input = file
-            .open()
-            .map_err(|_| format!("Expected a regular file without symlinks: {name}"))?;
-        let mut digest = Sha256::new();
-        let mut buf = [0; 32768];
-        let mut length = 0;
-        loop {
-            let n = input
-                .read(&mut buf)
-                .map_err(|e| format!("Cannot read {name}: {e}"))?;
-            if n == 0 {
-                break;
+        let mut sink = io::sink();
+        let output: &mut dyn Write = match page {
+            Some(bytes) => bytes,
+            None => &mut sink,
+        };
+        file.copy_verified(output, deadline).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                format!("NB8003 {e} while verifying {name}")
+            } else {
+                format!("{e} for {name}. Run netba ui build --manifest again.")
             }
-            length += n;
-            digest.update(&buf[..n]);
-            if let Some(bytes) = &mut page {
-                bytes.extend_from_slice(&buf[..n]);
-            }
-        }
-        let hash: String = digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if length != record.bytes || hash != record.hash {
-            return Err(format!(
-                "Size or hash mismatch for {name}. Run netba ui build --manifest again."
-            ));
-        }
+        })?;
         Ok(file)
     }
 }
@@ -203,6 +231,7 @@ impl Site {
         options: ProjectOptions,
         routes: Option<PathBuf>,
         check_links: bool,
+        deadline: Option<Instant>,
     ) -> Result<Self, String> {
         let (settings, root) = Settings::load(options)?;
         let release = Release::load(&root)?;
@@ -236,7 +265,7 @@ impl Site {
             // hashed in chunks, including the precompressed copies.
             let inspect = pages.remove(file.path.as_str()) && marked.contains_key(&file.path);
             let mut bytes = Vec::new();
-            let original = Variant::verify(&root, &file, inspect.then_some(&mut bytes))?;
+            let original = Variant::verify(&root, &file, inspect.then_some(&mut bytes), deadline)?;
             if inspect {
                 let template = marked.swap_remove(&file.path).unwrap();
                 let plan = template.verify(&file.path, &bytes)?;
@@ -274,7 +303,7 @@ impl Site {
                     &mut original.gzip
                 };
                 if slot
-                    .replace(Variant::verify(&root, &variant, None)?)
+                    .replace(Variant::verify(&root, &variant, None, deadline)?)
                     .is_some()
                 {
                     return Err(format!("Duplicate variant {name}"));

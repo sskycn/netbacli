@@ -6,13 +6,26 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 site=$(pwd -P)/site
-mkdir site public
+mkdir site
+umask 077
+mkdir -p public/assets
+printf compressed > public/assets/style.css.br
+chmod 700 public/assets/style.css.br
 
 build_release() {
     printf '%s' "$1" > public/index.html
-    sha256sum public/index.html > sums
+    sha256sum public/index.html public/assets/style.css.br > sums
     tar -cf "$1.tar" sums public
     sha256sum sums | cut -d ' ' -f 1
+}
+
+check_permissions() {
+    for path in site/current/. site/current/assets; do
+        test "$(stat -c %a "$path")" = 755
+    done
+    for path in site/current/index.html site/current/assets/style.css.br; do
+        test "$(stat -c %a "$path")" = 644
+    done
 }
 
 first=$(build_release first)
@@ -23,12 +36,22 @@ grep -q 'empty directory' error
 test "$(cat site/owner)" = keep
 mv site/owner .
 sh "$script" "$site" "$first" install < first.tar
+check_permissions
+chmod 700 site/current/assets
+chmod 600 site/current/index.html
 previous=$(sh "$script" "$site" "$second" install < second.tar)
 test "$previous" = "$first"
 test "$(cat site/current/index.html)" = second
 previous=$(sh "$script" "$site" "$first" rollback)
 test "$previous" = "$second"
 test "$(cat site/current/index.html)" = first
+check_permissions
+ln "site/.netbaui-releases/$second/public/index.html" other
+chmod 600 other
+if sh "$script" "$site" "$second" rollback 2>error; then exit 1; fi
+grep -q 'hard link' error
+test "$(stat -c %a other)" = 600
+rm other
 printf changed > "site/.netbaui-releases/$second/public/index.html"
 if sh "$script" "$site" "$second" rollback 2>error; then exit 1; fi
 grep -q 'Release contents differ' error

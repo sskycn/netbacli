@@ -29,7 +29,7 @@ verify() (
   cd -P "$1"
   [ -f sums ] && [ ! -L sums ] && [ -d public ] && [ ! -L public ] || fail "Invalid revision"
   printf '%s  sums\n' "$2" | sha256sum --check --status || fail "Release index differs"
-  [ -z "$(find public ! -type d ! -type f -print -quit)" ] || fail "Unexpected file type"
+  [ -z "$(find public ! -type d ! \( -type f -links 1 \) -print -quit)" ] || fail "Unexpected file type or hard link"
   [ "$(find public -type f -printf x | wc -c)" -eq "$(wc -l <sums)" ] || fail "Unexpected files"
   sha256sum --check --status sums || fail "Release contents differ"
 )
@@ -44,6 +44,10 @@ if [ "$3" = install ]; then
 fi
 [ -d "$dest" ] && [ ! -L "$dest" ] || fail "Unknown release"
 verify "$dest" "$2"
+# The sender's umask and archive modes do not define web server access.
+# Apply this on rollback too, after verifying the existing revision.
+find "$dest/public" -type d -exec chmod 0755 {} +
+find "$dest/public" -type f -exec chmod 0644 {} +
 ln -s "$dest/public" "$tmp/link"
 mv -Tf "$tmp/link" current
 printf '%s\n' "$old"

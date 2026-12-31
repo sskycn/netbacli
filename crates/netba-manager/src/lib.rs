@@ -69,6 +69,19 @@ impl Product {
 pub struct Registry(pub PathBuf);
 
 impl Registry {
+    // Keep a stable lock file. Descriptors are replaced by rename and cannot
+    // themselves serialize writers across an update or uninstall.
+    fn lock_writes(&self) -> io::Result<fs::File> {
+        fs::create_dir_all(&self.0)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.0.join(".lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     fn path(&self, name: &str) -> io::Result<PathBuf> {
         validate(name)?;
         Ok(self.0.join(format!("{name}.json")))
@@ -85,6 +98,15 @@ impl Registry {
         Ok(product)
     }
     pub fn list(&self) -> io::Result<Vec<Product>> {
+        // Existing read-only registries may predate the lock file.
+        let _guard = match fs::File::open(self.0.join(".lock")) {
+            Ok(lock) => {
+                lock.lock_shared()?;
+                Some(lock)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         let entries = match fs::read_dir(&self.0) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
             result => result?,
@@ -111,10 +133,10 @@ impl Registry {
             return Err(invalid("Product executable is missing"));
         }
         let path = self.path(&product.name)?;
+        let _guard = self.lock_writes()?;
         if update {
             self.get(&product.name)?;
         }
-        fs::create_dir_all(&self.0)?;
         let mut stage = tempfile::NamedTempFile::new_in(&self.0)?;
         serde_json::to_writer_pretty(&mut stage, &product)?;
         stage.as_file().sync_all()?;
@@ -127,8 +149,10 @@ impl Registry {
         Ok(product)
     }
     pub fn unregister(&self, name: &str) -> io::Result<Product> {
+        let path = self.path(name)?;
+        let _guard = self.lock_writes()?;
         let product = self.get(name)?;
-        fs::remove_file(self.path(name)?)?;
+        fs::remove_file(path)?;
         Ok(product)
     }
 }

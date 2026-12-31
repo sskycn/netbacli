@@ -28,6 +28,14 @@ Use `netba COMMAND` or `netba ui COMMAND`. Existing `netba studio` project comma
 | `studio`, `studio dev`, `studio projects DIR` | Open the editor or a project directory. Host priority is the absolute NETBA_STUDIO_BIN override, a sibling netba-studio-host, then the studio registration. |
 | `help [COMMAND]`, `version` | Also available as `--help` and `--version`. Use `netba ui --version` for the embedded UI version. |
 
+## Releases and deployment
+
+On Windows, Linux and macOS, `release` and `package` refuse to replace an existing destination, even if it appears during the build. Treat each release as immutable. Before returning a static file or a 304 response, `serve` verifies the selected representation against its manifest. A mismatch returns HTTP 500 with `Cache-Control: no-store` and no ETag. Restore the verified file or restart the server with a new release.
+
+`deploy` and `rollback` accept `--connect-timeout SECONDS` (SSH connection, default 15) and `--timeout SECONDS` (total, default 300). Use positive whole seconds. Verification, staging, tar and SSH share the total budget. If SSH times out, check the remote `current` link before retrying. The switch may already have completed.
+
+Use a dedicated, initially empty Linux directory and verify the SSH host key in advance. After verification, installation and rollback set public directories to `0755` and public files, including compressed variants, to `0644`. The operator controls traversal permissions on the deployment root and its parents.
+
 ## Configuration and automation
 
 Explicit options override the selected configuration, followed by SDK defaults. Use `--config FILE` in place of netbaui.config.json. Project paths are relative to that file. Use `--ui-root DIR` only with a matching version, export table and runtime files.
@@ -60,5 +68,7 @@ netba uninstall db
 ```
 
 Install creates a registration and update replaces an existing one. Uninstall removes only the descriptor. The registry uses the products directory under an absolute NETBA_HOME or the user's .netba directory. Names start with a lowercase letter and allow lowercase ASCII letters, digits and hyphens up to 64 bytes. Register the Studio host under studio with an empty actions object.
+
+Writers share the persistent `products/.lock` file. The OS releases the lock when the process exits. Leave the file in place, including after the last uninstall.
 
 Only declared start, stop, restart, status and logs actions can run. Literal arguments after `--` go directly to the program without a shell. The program controls output and exit status and must implement `--json` if requested. Download, package signing and system service installation remain future product-specific work.

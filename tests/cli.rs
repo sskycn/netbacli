@@ -34,16 +34,19 @@ impl Kit {
         self.root.path().join("project").join(name)
     }
 
-    fn invoke(&self, name: &str, args: &[&str], expected: i32) -> Output {
-        let output = Command::new(self.root.path().join(exe(name)))
-            .args(args)
+    fn command(&self, name: &str) -> Command {
+        let mut command = Command::new(self.root.path().join(exe(name)));
+        command
             .env("PATH", "")
             .env_remove("NETBA_STUDIO_BIN")
             .env("NETBA_HOME", self.file(".test-products"))
             .env("NETBAUI_RS", "unused")
-            .current_dir(self.file(""))
-            .output()
-            .unwrap();
+            .current_dir(self.file(""));
+        command
+    }
+
+    fn invoke(&self, name: &str, args: &[&str], expected: i32) -> Output {
+        let output = self.command(name).args(args).output().unwrap();
         assert_eq!(
             output.status.code(),
             Some(expected),
@@ -60,6 +63,159 @@ impl Kit {
         let output = self.invoke("netba", args, expected);
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{args:?}: {output:?}"))
     }
+}
+
+#[test]
+fn registry_writers_wait_for_the_same_lock_before_checking_state() {
+    use std::{process::Stdio, thread, time::Duration};
+    let kit = Kit::new();
+    let registry = kit.file(".test-products/products");
+    fs::create_dir_all(&registry).unwrap();
+    let lock = fs::File::create_new(registry.join(".lock")).unwrap();
+    let descriptor = serde_json::json!({"schema":1,"name":"db","version":"1.0",
+        "executable":kit.root.path().join(exe("netba"))});
+    fs::write(kit.file("db.json"), descriptor.to_string()).unwrap();
+    for (action, arg) in [
+        ("install", "db.json"),
+        ("update", "db.json"),
+        ("uninstall", "db"),
+    ] {
+        lock.lock().unwrap();
+        let mut child = kit
+            .command("netba")
+            .args([action, arg, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(150));
+        if child.try_wait().unwrap().is_some() {
+            panic!(
+                "{action} exited while locked: {:?}",
+                child.wait_with_output().unwrap()
+            );
+        }
+        // Emulate another writer uninstalling the product while update waits.
+        if action == "update" {
+            fs::remove_file(registry.join("db.json")).unwrap();
+        }
+        lock.unlock().unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), action != "update", "{output:?}");
+        if action == "update" {
+            assert!(!registry.join("db.json").exists());
+            kit.run(&["install", "db.json"]);
+        }
+    }
+    assert!(!registry.join("db.json").exists());
+    assert!(registry.join(".lock").is_file());
+}
+
+#[test]
+fn release_and_deploy_options_share_project_argument_rules() {
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    kit.run(&[
+        "--config",
+        "netbaui.config.json",
+        "package",
+        "--base=",
+        "--",
+        "-site",
+    ]);
+    let plan = kit.json(
+        &[
+            "--connect-timeout",
+            "2",
+            "deploy",
+            "web:/site",
+            "--out-dir=-site",
+            "--timeout=5",
+            "--check",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(plan["activated"], false);
+    for flags in [
+        &["deploy", "web:/site", "--timeout=0"][..],
+        &["deploy", "web:/site", "--connect-timeout", "-1"],
+        &["deploy", "web:/site", "--timeout", "1", "--timeout=2"],
+        &["serve", "--timeout=10"],
+        &["package", "abc", "--ssr", "a", "--ssr=b"],
+        &["compile", "a", "-o", "b", "--output=c"],
+    ] {
+        assert_eq!(
+            kit.json(&[flags, &["--json"]].concat(), 1)["error"]["code"],
+            "NB5002"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_connect_and_overall_timeouts_apply_to_deploy_and_rollback() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    kit.run(&["build", "--manifest"]);
+    let script = |name: &str, body: &str| {
+        let path = kit.file(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let run = |args: &[&str]| {
+        kit.command("netba")
+            .args(args)
+            .env("PATH", format!("{}:/bin:/usr/bin", kit.file("").display()))
+            .output()
+            .unwrap()
+    };
+    let id = "a".repeat(64);
+    script(
+        "ssh",
+        r#"printf '%s\n' "$@" > ssh.args
+echo previous"#,
+    );
+    let result = run(&["rollback", "web:/site", &id, "--json"]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["previous"],
+        "previous"
+    );
+    let flags = fs::read_to_string(kit.file("ssh.args")).unwrap();
+    assert!(flags.lines().any(|s| s == "-oConnectTimeout=15"));
+    fs::remove_file(kit.file("ssh.args")).unwrap();
+    script(
+        "ssh",
+        r#"printf '%s\n' "$@" > ssh.args
+exec sleep 10"#,
+    );
+    for args in [
+        &["deploy", "web:/site"][..],
+        &["rollback", "web:/site", &id],
+    ] {
+        let start = Instant::now();
+        let output = run(&[args, &["--connect-timeout=1", "--timeout", "1", "--json"]].concat());
+        assert_eq!(output.status.code(), Some(1));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error"]["code"], "NB8003", "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(6));
+        let flags = fs::read_to_string(kit.file("ssh.args")).unwrap();
+        assert!(flags.lines().any(|s| s == "-oConnectTimeout=1"));
+        fs::remove_file(kit.file("ssh.args")).unwrap();
+    }
+    script("tar", "exec sleep 10");
+    let start = Instant::now();
+    let output = run(&["deploy", "web:/site", "--timeout=1", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(6));
+    assert!(!kit.file("ssh.args").exists());
 }
 
 fn exe(name: &str) -> String {

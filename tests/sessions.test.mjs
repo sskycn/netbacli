@@ -1,6 +1,7 @@
 // Run the packaged CLI without any other program on PATH.
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
@@ -18,7 +19,8 @@ async function session(args, inspect) {
   const cwd = mkdtempSync(join(tmpdir(), 'netba-cli-'));
   try {
     execFileSync(bin, ['ui', 'init'], {cwd, env});
-    if (args.includes('dev') || args.includes('run')) {
+    if (args.includes('serve')) execFileSync(bin, ['build', '--manifest', '--precompress'], {cwd, env});
+    if (args.includes('dev') || args.includes('run') || args.includes('serve')) {
       const port = createServer().listen(0, '127.0.0.1');
       await once(port, 'listening');
       args.push('--host', '127.0.0.1', '--port', String(port.address().port));
@@ -75,6 +77,32 @@ test('preview and explicit --no-studio do not open an editor', async () => {
       assert.doesNotMatch(output(), /Netba Studio:/);
     });
   }
+});
+
+test('serve never returns changed bytes or a stale 304 under a verified ETag', async () => {
+  await session(['ui', 'serve'], async ({cwd, waitFor}) => {
+    const url = await waitFor(preview);
+    for (const [coding, suffix] of [['identity', ''], ['gzip', '.gz'], ['br', '.br']]) {
+      const path = join(cwd, 'dist', 'index.html' + suffix);
+      const bytes = readFileSync(path);
+      const headers = {'Accept-Encoding': coding};
+      const tag = (await fetch(url, {method: 'HEAD', headers})).headers.get('etag');
+      assert.equal(tag, '"' + createHash('sha256').update(bytes).digest('hex') + '"');
+      const cached = {...headers, 'If-None-Match': 'W/' + tag};
+      assert.equal((await fetch(url, {headers: cached})).status, 304);
+      const changed = Buffer.from(bytes);
+      changed[0] ^= 1;
+      writeFileSync(path, changed);
+      for (const options of [{headers: cached}, {headers}, {headers, method: 'HEAD'}]) {
+        const response = await fetch(url, options);
+        assert.equal(response.status, 500);
+        assert.equal(response.headers.get('etag'), null);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+      }
+      writeFileSync(path, bytes);
+      assert.equal((await fetch(url, {headers: cached})).status, 304);
+    }
+  });
 });
 
 test('Studio editor and preview have different origins', {skip: !studio}, async () => {

@@ -1,4 +1,5 @@
 //! Parse OpenAPI flags into the SDK request.
+use crate::cli::{option_value, split_option};
 use netba_tools::{OpenApi, OpenApiMode as Mode, ProjectOptions};
 use std::collections::HashSet;
 
@@ -36,19 +37,11 @@ pub fn parse(args: Vec<String>, options: &mut ProjectOptions) -> Result<OpenApi,
             parsed.inputs.push(arg);
             continue;
         }
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(key, v)| (key, Some(v)));
+        let (flag, inline) = split_option(&arg);
         if !seen.insert(flag.to_string()) {
             return Err(format!("Duplicate {flag}"));
         }
-        let mut value = || {
-            inline
-                .map(str::to_owned)
-                .or_else(|| args.next_if(|v| !v.starts_with('-')))
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("Missing value for {flag}"))
-        };
+        let mut value = || option_value(flag, inline, &mut args, false);
         match flag {
             "--batch" => parsed.batch = Some(value()?.into()),
             "--config" => options.config = Some(value()?.into()),

@@ -16,8 +16,8 @@ studio = ["netba_tools/studio"]
 
 [dependencies]
 ctrlc = { version = "3.5", features = ["termination"] }
-netba_tools = { package = "netbastudio", git = "https://github.com/sskycn/NetbaStudio.git", rev = "768da53acc291fed66e29941d39fce9a1b3dca10", default-features = false }
-netbaui-compiler = { git = "https://github.com/sskycn/netbaui.git", rev = "f163d5a7d7dd2c3be4d25e46409386072be66c0e", features = ["project"] }
+netba_tools = { package = "netbastudio", git = "https://github.com/sskycn/NetbaStudio.git", rev = "9bd90857e7b89a64ee9beb362bc56929316e77de", default-features = false }
+netbaui-compiler = { git = "https://github.com/sskycn/netbaui.git", rev = "9e668bb47b21f2b71fec909b59d0bacd5036e9fc", features = ["project"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"

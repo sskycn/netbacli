@@ -1,11 +1,8 @@
 //! Compiler and release commands that are not part of Studio's tool API.
 //! Parse their operands here and let the shared parser validate project flags.
-use super::{UI_HELP, analyze, embed, runtime, serve};
-use netba_tools::{
-    Command,
-    cli::{self, Action},
-    execute,
-};
+use super::{UI_HELP, analyze, embed, serve};
+use crate::cli::{self, Action};
+use netba_tools::{Command, execute};
 use netbaui_compiler::UI_VERSION;
 use std::process::ExitCode;
 
@@ -48,33 +45,7 @@ pub fn command(args: &[String]) -> Option<&str> {
     None
 }
 
-/// NetbaUI uses an explicit empty base to override an absolute prefix in
-/// the config. Let the shared parser check duplicates and flag placement
-/// before restoring this one permitted empty string.
-pub fn parse_project(mut args: Vec<String>) -> Result<cli::Invocation, String> {
-    let mut relative = false;
-    for i in 0..args.len() {
-        match args[i].as_str() {
-            "--" => break,
-            "--base=" => {
-                args[i].push('/');
-                relative = true;
-            }
-            "--base" if args.get(i + 1).is_some_and(String::is_empty) => {
-                args[i + 1].push('/');
-                relative = true;
-            }
-            _ => {}
-        }
-    }
-    let mut request = cli::parse(args)?;
-    if relative && let Some(base) = request.options.overrides.get_mut("base") {
-        *base = "".into();
-    }
-    Ok(request)
-}
-
-pub fn run(name: &str, args: &[String]) -> Result<ExitCode, String> {
+pub fn run(name: &str, args: &[String], legacy_ui: bool) -> Result<ExitCode, String> {
     let serving = matches!(name, "serve" | "preview");
     let mut flags = vec![String::from("build")];
     let mut words = Vec::new();
@@ -116,7 +87,7 @@ pub fn run(name: &str, args: &[String]) -> Result<ExitCode, String> {
             }
         }
     }
-    let request = parse_project(flags).map_err(|e| e.replace(cli::HELP, UI_HELP))?;
+    let request = cli::parse(flags, true).map_err(|e| e.replace(cli::HELP, UI_HELP))?;
     match request.action {
         Action::Help => {
             println!("{}", if serving { serve::HELP } else { UI_HELP });
@@ -148,7 +119,7 @@ pub fn run(name: &str, args: &[String]) -> Result<ExitCode, String> {
             .map_err(|e| e.to_string())?;
         }
         ["embed"] => {
-            runtime::check_ui(&mut options)?;
+            netba_tools::check_ui(&mut options)?;
             embed::run(options)?;
         }
         ["compile", input] => {
@@ -156,7 +127,10 @@ pub fn run(name: &str, args: &[String]) -> Result<ExitCode, String> {
             return super::write_report(execute(options, Command::Build)?, json);
         }
         ["analyze"] | ["build"] => {
-            runtime::check_ui(&mut options)?;
+            // Match the legacy build path for custom component distributions.
+            if !legacy_ui || options.ui_root.is_none() {
+                netba_tools::check_ui(&mut options)?;
+            }
             return analyze::run(options, explain, json);
         }
         ["serve" | "preview"] => {
@@ -176,7 +150,7 @@ pub fn run(name: &str, args: &[String]) -> Result<ExitCode, String> {
             {
                 return Err("NB5002 release requires a new directory and a manifest, without listener options".into());
             }
-            runtime::check_ui(&mut options)?;
+            netba_tools::check_ui(&mut options)?;
             serve::publish(options, directory, ssr, json)?;
         }
         ["deploy", target]

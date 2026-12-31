@@ -1,7 +1,7 @@
 // Build from the two pinned Cargo libraries. No sibling repositories are needed.
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -17,13 +17,29 @@ const bin = 'netba' + suffix;
 const target = resolve(process.env.CARGO_TARGET_DIR || 'target', 'release');
 const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
 const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
-execFileSync('cargo', ['build', '--locked', '--release', '--bin', 'netba', '--example', 'runtime',
-  ...studio ? [] : ['--no-default-features']], {stdio: 'inherit'});
-
 const work = mkdtempSync(resolve('.kit-'));
 const stage = join(work, 'package');
 const old = join(work, 'previous');
 try {
+  // Integration builds use the checkout under test without changing the release lockfile.
+  const patches = [
+    ['NETBAUI_SOURCE', 'netbaui', 'netbaui-compiler', 'compiler/rust'],
+    ['NETBASTUDIO_SOURCE', 'NetbaStudio', 'netbastudio', '.'],
+  ].filter(([key]) => process.env[key]);
+  let options = ['--locked'];
+  if (patches.length) {
+    if (flags.includes('--pack')) throw Error('Unset source overrides before packing a release');
+    for (const file of ['src', 'examples', 'Cargo.lock']) cpSync(file, join(work, file), {recursive: true});
+    let toml = readFileSync('Cargo.toml', 'utf8');
+    for (const [key, repo, name, subdir] of patches) {
+      const path = resolve(process.env[key], subdir);
+      toml += `\n[patch."https://github.com/sskycn/${repo}.git"]\n${name} = { path = ${JSON.stringify(path)} }\n`;
+    }
+    writeFileSync(join(work, 'Cargo.toml'), toml);
+    options = ['--manifest-path', join(work, 'Cargo.toml'), '--target-dir', resolve(target, '..')];
+  }
+  execFileSync('cargo', ['build', ...options, '--release', '--bin', 'netba', '--example', 'runtime',
+    ...studio ? [] : ['--no-default-features']], {stdio: 'inherit'});
   mkdirSync(stage);
   const cli = join(stage, bin);
   copyFileSync(join(target, bin), cli);

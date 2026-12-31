@@ -1,8 +1,10 @@
 //! Process boundary for Netba CLI. Each product owns its argument grammar.
+mod cli;
+mod openapi;
 mod studio;
 mod ui;
 
-use netba_tools::{ToolReport, cli, diagnostic};
+use netba_tools::{ToolReport, diagnostic};
 use std::{env, io, path::Path, process::ExitCode};
 
 const HELP: &str = "Netba CLI · development tools for Netba projects

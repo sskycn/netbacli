@@ -1,0 +1,57 @@
+name: Netba CLI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-26-intel, windows-2025]
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+      - name: Fetch locked dependencies
+        shell: bash
+        env:
+          SDK_TOKEN: ${{ secrets.NETBA_READ_TOKEN || secrets.NETBAUI_READ_TOKEN }}
+        run: |
+          if [ -n "$SDK_TOKEN" ]; then
+            auth=$(printf 'x-access-token:%s' "$SDK_TOKEN" | base64 | tr -d '\r\n')
+            echo "::add-mask::$auth"
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/sskycn/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          fi
+          cargo fetch --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo test --release --locked --no-default-features
+      - run: node scripts/build.mjs --pack
+      - run: node --test tests/options.test.mjs tests/sessions.test.mjs
+      - run: node scripts/build.mjs --headless --pack
+      - run: node --test tests/options.test.mjs tests/sessions.test.mjs
+        env:
+          NETBA_KIT: kit-headless
+      - if: runner.os == 'Linux'
+        run: sh tests/activation.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netba-${{ matrix.os }}
+          path: artifacts/*.tar.gz*
+          if-no-files-found: error

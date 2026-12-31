@@ -3,14 +3,10 @@
 mod analyze;
 mod embed;
 mod native;
-mod runtime;
 mod serve;
 
-use netba_tools::{
-    Command, Development, Event, Message, ProjectOptions, ToolReport,
-    cli::{self, Action},
-    execute,
-};
+use crate::cli::{self, Action};
+use netba_tools::{Command, Development, Event, Message, ProjectOptions, ToolReport, execute};
 use netbaui_compiler::{BuildReport, UI_VERSION};
 use std::{io, process::ExitCode};
 
@@ -85,14 +81,14 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
         match name {
             "__node_api" | "__bridge" if args[0] == name => return bridge(args),
             "compile" | "analyze" | "serve" | "preview" | "release" | "deploy" | "rollback"
-            | "dist" | "embed" => return native::run(name, args),
+            | "dist" | "embed" => return native::run(name, args, group == Group::UiAlias),
             "build"
                 if args
                     .iter()
                     .take_while(|s| *s != "--")
                     .any(|s| s == "--analyze") =>
             {
-                return native::run(name, args);
+                return native::run(name, args, group == Group::UiAlias);
             }
             "init" | "build" | "check" | "test" | "watch" | "dev" | "openapi" | "content"
             | "upgrade" | "publish" | "projects" | "studio" => {}
@@ -102,19 +98,15 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
             _ => {}
         }
     }
-    let request =
-        if !studio && matches!(command, Some("build" | "check" | "test" | "watch" | "dev")) {
-            native::parse_project(args.to_vec())
+    let allow_empty_base =
+        !studio && matches!(command, Some("build" | "check" | "test" | "watch" | "dev"));
+    let request = cli::parse(args.iter().cloned(), allow_empty_base).map_err(|message| {
+        if let Some(reason) = message.strip_suffix(cli::HELP) {
+            format!("{reason}{}", help(group))
         } else {
-            cli::parse(args.iter().cloned())
+            message
         }
-        .map_err(|message| {
-            if let Some(reason) = message.strip_suffix(cli::HELP) {
-                format!("{reason}{}", help(group))
-            } else {
-                message
-            }
-        })?;
+    })?;
     // Keep the SDK default "." so diagnostics preserve relative source paths.
     let options = request.options;
     match request.action {
@@ -150,8 +142,8 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        Action::Tool(command) => {
-            let mut report = execute(options, command)?;
+        Action::Tool(command) => return write_report(execute(options, command)?, request.json),
+        Action::Report(mut report) => {
             // Only adapt usage text. Keep versioned reports and diagnostics intact.
             if group != Group::StudioAlias
                 && let [line] = report.output.as_mut_slice()

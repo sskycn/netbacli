@@ -64,9 +64,9 @@ netba ui upgrade --check --json
 
 ### 从旧脚本迁移
 
-- 把 `netbaui-rs` 换成 `netba ui`，把 `netbastudio` 换成 `netba studio`。原 `netbaui-rs studio DIRECTORY` 可换成 `netba studio projects DIRECTORY`。
+- NetbaUI 和 Studio 已移除独立命令。把 `pnpm exec netbaui`、`netbaui` 或 `netbaui-rs` 换成 `netba ui`，把 `netbastudio` 换成 `netba studio`。原 `netbaui-rs studio DIRECTORY` 可换成 `netba studio projects DIRECTORY`。
 - `netba build`、`netba check`、`netba openapi` 等短命令也可用。短命令 `netba dev` 始终只预览。需要编辑器时显式用 `netba studio dev`。
-- 若旧脚本必须使用原文件名，在独立安装目录内为 `netba` 创建名为 `netbaui-rs` 或 `netbastudio` 的硬链接或副本。名称决定兼容模式。替换安装包后需重新创建链接。旧版使用的 `NETBASTUDIO_BIN` 不再触发外部程序。NetbaUI 的 Node 包可把 `NETBAUI_RS` 指向 `netba` 的绝对路径。
+- 若旧脚本必须使用原文件名，在独立安装目录内为 `netba` 创建名为 `netbaui-rs` 或 `netbastudio` 的硬链接或副本。名称决定兼容模式。替换安装包后需重新创建链接。旧版使用的 `NETBASTUDIO_BIN` 不再触发外部程序。NetbaUI 的 Node 接口和 Studio 集成测试改用 `NETBA_BIN` 或 PATH 查找 `netba`。直接使用 `@netba/ui` 的 CSS、ESM 不需要 CLI。
 - `netba --version` 显示 CLI 版本，`netba ui --version` 显示 NetbaUI SDK 版本。无界面包保留构建、预览、接口生成、内容更新和发布，不能启动编辑器或项目管理器。
 
 ## 从源码构建
@@ -88,8 +88,22 @@ cargo clippy --locked --release --all-targets -- -D warnings
 cargo clippy --locked --release --all-targets --no-default-features -- -D warnings
 cargo test --release --locked
 cargo test --release --locked --no-default-features
-node --test tests/sessions.test.mjs
-NETBA_KIT=kit-headless node --test tests/sessions.test.mjs
+node --test tests/options.test.mjs tests/sessions.test.mjs
+NETBA_KIT=kit-headless node --test tests/options.test.mjs tests/sessions.test.mjs
 # Linux
 sh tests/activation.sh
 ```
+
+## 三个仓库一起开发
+
+在 netbacli 根目录执行以下命令。可单独指定一个源码目录，另一个库沿用锁定版本。构建器在临时目录中覆盖 Cargo 依赖，保留仓库的锁文件。设置了源码路径时禁止 `--pack`，正式打包前先同步三个仓库的 Git 依赖版本。
+
+```sh
+NETBAUI_SOURCE="$PWD/../netbaui" NETBASTUDIO_SOURCE="$PWD/../netbastudio" node scripts/build.mjs
+export PATH="$PWD/kit:$PATH"
+export NETBA_BIN="$PWD/kit/netba"
+(cd ../netbaui && pnpm build && pnpm test:compiler && pnpm test:compiler:project)
+(cd ../netbastudio && pnpm build && pnpm test)
+```
+
+两个库的 CI 会把当前提交链接到 Netba CLI，验证 API、生成物和交互行为。若仓库为私有，配置具有所需仓库只读权限的 `NETBA_READ_TOKEN`。CLI 的 CI 构建完整包和无界面包，运行空 PATH 测试和 Linux 发布切换测试。

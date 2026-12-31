@@ -18,7 +18,8 @@ netba
 | 位置 | 责任 | 调用关系 |
 | --- | --- | --- |
 | [src/main.rs](../src/main.rs) | 识别程序名、分组、全局帮助、退出码和错误输出 | 直接分派到内置 Rust 模块 |
-| [src/ui/mod.rs](../src/ui/mod.rs) | 选择 UI 与 Studio 入口、运行共享工程操作、管理预览信号与兼容模式 | `netba_tools::cli::parse`、`execute`、`Development` |
+| [src/ui/mod.rs](../src/ui/mod.rs) | 选择 UI 与 Studio 入口、运行共享工程操作、管理预览信号与兼容模式 | `cli::parse`、`execute`、`Development` |
+| [src/cli.rs](../src/cli.rs)、[src/openapi.rs](../src/openapi.rs) | 解析共享选项、冲突校验和 OpenAPI 参数 | 向库传递 `Command`、`OpenApi`、`Upgrade` |
 | [src/studio.rs](../src/studio.rs) | 编辑器和多项目管理 | 完整包链接 `netba_tools::core`，无界面包返回明确错误 |
 | [src/ui/native.rs](../src/ui/native.rs) | 编译器与发布命令参数、操作数和参数约束 | 复用共享解析器校验项目选项 |
 | [src/ui/analyze.rs](../src/ui/analyze.rs)、[embed.rs](../src/ui/embed.rs) | 按页面统计实际产物、呈现构建优化报告、生成 Cargo 嵌入文件 | NetbaUI 编译器的公开项目 API |
@@ -35,13 +36,13 @@ NetbaCLI 拥有命令行宿主和编译器专用命令代码。NetbaUI 负责 HT
 
 ## 迁移来源与兼容性
 
-| 来源 | 锁定提交 | 迁移范围 |
+| 来源 | 迁移前的参考提交 | 迁移范围 |
 | --- | --- | --- |
 | [NetbaUI](https://github.com/sskycn/netbaui/tree/f163d5a7d7dd2c3be4d25e46409386072be66c0e/compiler/rust/src) | `f163d5a7d7dd2c3be4d25e46409386072be66c0e` | 从 `compiler/rust/src/main.rs` 迁移分析、命令约束和 Node 桥接入口。迁入 `embed.rs`、`negotiation.rs` 和 `serve/`，适配模块引用、帮助与错误提示。编译器作为库链接 |
-| [NetbaStudio](https://github.com/sskycn/NetbaStudio/tree/768da53acc291fed66e29941d39fce9a1b3dca10) | `768da53acc291fed66e29941d39fce9a1b3dca10` | 按 `src/main.rs` 与 `docs/netbacli.md` 迁移宿主逻辑。使用公开的 `netba_tools` 库，适配 `src/runtime.rs` 及 `runtime.json` 供编译器专用操作检查运行库。测试用 teams.json 来自 docs/openapi-example |
+| [NetbaStudio](https://github.com/sskycn/NetbaStudio/tree/768da53acc291fed66e29941d39fce9a1b3dca10) | `768da53acc291fed66e29941d39fce9a1b3dca10` | 按 `src/main.rs` 与 `docs/netbacli.md` 迁移宿主逻辑。使用公开的 `netba_tools` 库，通过 `netba_tools::check_ui` 校验运行库。测试用 teams.json 来自 docs/openapi-example |
 
-- 两个上游仓库继续保留原命令，已有项目无需改写或转换。首版没有移动 Studio 的编辑器源码、浏览器资源和工作区事务到本仓库。原生程序直接链接这些库，不会向 `netbaui-rs` 或 `netbastudio` 转发命令。
-- 全量安装后可以按原文件名建立硬链接。以 `netbastudio` 启动时保留原帮助、参数错误文本和默认编辑器行为。以 `netbaui-rs` 启动时允许独立初始化、在显式传入 `--ui-root` 的普通 build 中使用 SDK 支持的自定义组件包，并保留 Node 协议版本。NetbaUI 的显式空 `--base=` 表示使用相对链接。
+- 两个上游仓库已删除原生启动器、各自的命令行打包脚本和 npm 命令入口。已有项目无需转换。Studio 保留编辑器源码、浏览器资源、运行库校验和工作区事务。原生程序直接链接这些库，不会向 `netbaui-rs` 或 `netbastudio` 转发命令。
+- 全量安装后可以按原文件名建立硬链接。以 `netbastudio` 启动时保留原帮助、参数错误文本和默认编辑器行为。以 `netbaui-rs` 启动时允许独立初始化、在显式传入 `--ui-root` 的build 和分析命令中使用 SDK 支持的自定义组件包，并保留 Node 协议版本。NetbaUI 的显式空 `--base=` 表示使用相对链接。
 - 有意变更是移除对外部 Studio 可执行文件的探测。`netbaui-rs dev` 与 `netba ui dev` 只预览。需要编辑器的脚本请改为 `netba studio dev`。不再依赖 `NETBASTUDIO_BIN`。保留 `netbaui.rs` 的生成标记，确保旧工程仍能识别文件所有权。
 - 结构化结果不增加外层包装。共享操作保留原始诊断，参数错误使用 NB5002，OpenAPI 保留版本化 blocked 报告，站点错误沿用 NB8003。诊断不会污染标准输出。遇到草稿冲突或计划过期，先回到 Studio 核对并重新审阅，不自动重试写入。
 
@@ -49,7 +50,9 @@ NetbaCLI 拥有命令行宿主和编译器专用命令代码。NetbaUI 负责 HT
 
 依赖版本在 Cargo.toml 和 Cargo.lock 中固定。升级时同步核对 Studio 使用的 SDK 提交、运行库版本、导出表与 `runtime.json`。完整包和无界面包分别构建，执行 [README 的验证命令](../README.md#从源码构建)。运行库来自 SDK 的 `runtime_assets()`，禁止混用其他版本的 `ui/`。无需从相邻源码目录复制运行资源。
 
-上游回归可在独立临时目录中复制完整包并为可执行文件建立两个旧名称。用 Studio 的 `scripts/compare-tools.mjs` 对照旧安装包及新兼容入口，比较四套模板的文本、JSON、退出码、源码树和产物哈希。用 `NETBASTUDIO_KIT`、`NETBAUI_RS` 指向新包再运行两边的命令行测试。原来断言必须安装外部程序的用例不适用于合并后的宿主，改由本仓库的空 PATH 测试覆盖。
+[Cargo.toml](../Cargo.toml) 记录当前依赖。参数解析、OpenAPI 命令帮助和冲突测试分别来自 NetbaStudio `a8db376` 的 `src/tools/cli.rs`、`src/designer/openapi.rs`、`tests/cli.test.mjs`。NetbaUI `4f207d0` 的 SDK 和 Node 桥接协议保留在库中，命令分派由 netbacli 负责。
+
+按 [三仓联调说明](../README.md#三个仓库一起开发) 构建，设置 `NETBA_BIN` 为新包的可执行文件绝对路径。用 Studio 的 `scripts/compare-tools.mjs` 对照旧安装包和新入口，比较四套模板的文本、JSON、退出码、源码树和产物哈希。旧入口的兼容行为和空 PATH 下的独立运行由本仓库验证。
 
 回退时关闭当前会话，切回原来的可执行文件及配套运行库。保留工程、`.netbaui`、浏览器数据和历史备份。切换工具版本不会撤回已经写入的项目变更，升级恢复使用 `upgrade --rollback ID` 先审阅再执行。静态站点版本回退使用独立的 `rollback HOST:/ROOT RELEASE_ID`。
 

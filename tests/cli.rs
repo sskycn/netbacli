@@ -164,6 +164,7 @@ fn invalid_input_cannot_write_a_project() {
     for args in &[
         &["ui", "build", "--strict", "--no-strict", "--json"][..],
         &["studio", "upgrade", "--write", "--json"],
+        &["studio", "build", "--base=", "--json"],
         &["ui", "release", "bad", "--no-manifest", "--json"],
         &["ui", "serve", "--check", "--port", "0", "--json"],
         &["ui", "build", "--analyze", "--analyze", "--json"],

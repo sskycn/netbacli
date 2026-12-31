@@ -15,13 +15,17 @@ struct Kit {
 impl Kit {
     fn new() -> Self {
         static ASSETS: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
-        let root = tempfile::tempdir().unwrap();
+        // Keep each install beside the Cargo executable so hard links stay
+        // on one filesystem. No test opens an executable for writing while
+        // another thread forks, which can cause ETXTBSY on Linux.
+        let binary = std::path::Path::new(env!("CARGO_BIN_EXE_netba"));
+        let root = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
         for (name, bytes) in ASSETS.get_or_init(|| netbaui_compiler::runtime_assets().unwrap()) {
             let file = root.path().join("ui").join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, bytes).unwrap();
         }
-        fs::copy(env!("CARGO_BIN_EXE_netba"), root.path().join(exe("netba"))).unwrap();
+        fs::hard_link(binary, root.path().join(exe("netba"))).unwrap();
         fs::create_dir(root.path().join("project")).unwrap();
         Self { root }
     }

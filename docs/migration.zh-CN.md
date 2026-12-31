@@ -36,3 +36,5 @@
 - 将旧版 netba 复制成同目录的 netbastudio 以启用旧语法。在 Studio 仓库执行 `node scripts/compare-tools.mjs /绝对路径/netbastudio`。四套模板的源码、发布目录摘要和 43 组命令的文本、JSON、诊断与退出码一致。
 - macOS ARM64 从压缩包解开后清空 PATH，验证 doctor、new、build 和 check。Linux 测试机验证静态站点安装、切换、回滚、所有权与完整性。Windows、Linux 与 macOS 的原生构建、归档和安装检查由 CI 矩阵执行。
 - 旧命令名、配置、输出与回滚操作见[命令手册](commands.zh-CN.md)。本地实测条件见[基准说明](compiler-benchmark.md)。
+
+另用本机已安装的 Rust 1.99.0 Linux 目标离线交叉编译 CLI 和 Studio 宿主。在 Linux x86_64 测试机的临时目录清空 PATH 后，验证了运行库、shell 模板、首次与增量构建、深度检查、测试、升级检查、独立发布目录、内容发布、清理和产品注册。独立编辑器与应用预览分别在本机地址访问成功，停止会话后移除了临时目录。正式 CI 使用 1.100.0。

@@ -1,0 +1,6 @@
+/target/
+/kit/
+/artifacts/
+.DS_Store
+/kit-headless/
+/.kit-*/

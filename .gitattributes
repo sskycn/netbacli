@@ -1,0 +1,2 @@
+*.sh text eol=lf
+src/ui/negotiation.rs text eol=lf

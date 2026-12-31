@@ -1,0 +1,46 @@
+[package]
+name = "netbacli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Unified command line for Netba projects"
+repository = "https://github.com/sskycn/netbacli"
+
+[[bin]]
+name = "netba"
+path = "src/main.rs"
+
+[features]
+default = ["studio"]
+studio = ["netba_tools/studio"]
+
+[dependencies]
+ctrlc = { version = "3.5", features = ["termination"] }
+netba_tools = { package = "netbastudio", git = "https://github.com/sskycn/NetbaStudio.git", rev = "768da53acc291fed66e29941d39fce9a1b3dca10", default-features = false }
+netbaui-compiler = { git = "https://github.com/sskycn/netbaui.git", rev = "f163d5a7d7dd2c3be4d25e46409386072be66c0e", features = ["project"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tiny_http = "0.12"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "socks-proxy"] }
+url = "2"
+tempfile = "3"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[profile.release]
+opt-level = "s"
+strip = "symbols"
+
+[profile.release.package.brotli]
+opt-level = 3
+
+[profile.release.package.netbaui-encoding]
+opt-level = 2
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

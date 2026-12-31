@@ -40,7 +40,7 @@ pub fn ensure_current(ws: &Workspace) -> Result<()> {
     }
     let site = serde_json::from_value(app.clone()).map_err(|e| e.to_string())?;
     let (docs, _) = articles(ws)?;
-    let files = content::render(&site, &docs)?;
+    let files = content::render_project(ws, &site, &docs)?;
     let old: BTreeSet<String> =
         serde_json::from_value(app["collection"].clone()).map_err(|e| e.to_string())?;
     if old != files.keys().cloned().collect() {
@@ -56,19 +56,28 @@ pub fn ensure_current(ws: &Workspace) -> Result<()> {
     Ok(())
 }
 type Articles = (Vec<String>, Vec<(String, String)>);
+
+/// The ordered list is part of the reviewed input, even when it is empty.
+pub(crate) fn article_entries(ws: &Workspace) -> Result<Vec<String>> {
+    Ok(files::walk(ws, "content", true)?
+        .into_iter()
+        .filter(|(entry, dir)| {
+            !dir && entry.ends_with(".md")
+                && entry
+                    .strip_prefix("content/")
+                    .is_some_and(|name| !name.contains('/'))
+        })
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
 pub fn articles(ws: &Workspace) -> Result<Articles> {
     let mut docs = vec![];
     let mut inputs = vec![];
-    for (entry, dir) in files::walk(ws, "content", true)? {
-        if !dir
-            && entry.starts_with("content/")
-            && entry.ends_with(".md")
-            && !entry[8..].contains('/')
-        {
-            let text = read(ws, &entry)?;
-            inputs.push((format!("{}/{entry}", ws.src), hash(&text)));
-            docs.push(text);
-        }
+    for entry in article_entries(ws)? {
+        let text = read(ws, &entry)?;
+        inputs.push((format!("{}/{entry}", ws.src), hash(&text)));
+        docs.push(text);
     }
     Ok((docs, inputs))
 }

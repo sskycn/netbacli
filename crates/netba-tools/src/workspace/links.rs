@@ -146,7 +146,7 @@ pub fn resolve(entry: &str, value: &str) -> Option<String> {
     }
     Some(parts.join("/"))
 }
-fn relative(entry: &str, target: &str) -> String {
+pub(crate) fn relative(entry: &str, target: &str) -> String {
     let from = parent(entry);
     let to: Vec<_> = target.split('/').collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();

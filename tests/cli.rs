@@ -391,8 +391,7 @@ fn headless_build_rejects_interactive_sessions() {
     }
 }
 
-#[test]
-fn content_review_protects_user_edits() {
+fn company() -> Kit {
     use sha2::{Digest, Sha256};
     let kit = Kit::new();
     kit.run(&["ui", "init"]);
@@ -417,6 +416,12 @@ fn content_review_protects_user_edits() {
     ] {
         fs::write(kit.file(file), text).unwrap();
     }
+    kit
+}
+
+#[test]
+fn content_review_protects_user_edits() {
+    let kit = company();
     let news = kit.file("src/pages/news.html");
     assert_eq!(
         kit.json(&["studio", "content", "--json"], 0)["write"],
@@ -534,4 +539,143 @@ fn local_product_lifecycle_only_manages_the_registration() {
         kit.json(&["list", "--json"], 0)["products"],
         serde_json::json!([])
     );
+}
+
+const ARTICLE: &str =
+    "---\ntitle: Story\nslug: story\ndate: 2026-01-01\ntags: blue, red, blue, red\n---\nFirst";
+
+#[test]
+fn content_respects_nested_page_and_layout_directories() {
+    let kit = company();
+    fs::rename(kit.file("src"), kit.file("web")).unwrap();
+    fs::create_dir_all(kit.file("web/ui")).unwrap();
+    fs::rename(kit.file("web/pages"), kit.file("web/ui/views")).unwrap();
+    fs::rename(kit.file("web/layouts"), kit.file("web/ui/parts")).unwrap();
+    fs::write(
+        kit.file("netbaui.config.json"),
+        r#"{"src":"web","pages":"ui/views","layouts":"ui/parts","outDir":"public"}"#,
+    )
+    .unwrap();
+    fs::write(kit.file("web/content/a.md"), ARTICLE).unwrap();
+    kit.run(&["content", "--write"]);
+    assert!(
+        fs::read_to_string(kit.file("web/ui/parts/latest.html"))
+            .unwrap()
+            .contains("../views/story.html")
+    );
+    let html = fs::read_to_string(kit.file("web/ui/views/story.html")).unwrap();
+    assert!(html.contains("../parts/site.html"));
+    assert_eq!(html.matches("标签 · blue").count(), 1);
+    assert!(!kit.file("web/pages").exists());
+    let report = kit.json(&["publish", "--json"], 0);
+    assert_eq!(report["changes"], serde_json::json!([]));
+    assert!(kit.file("public/story.html").is_file());
+    fs::remove_file(kit.file("web/content/a.md")).unwrap();
+    kit.run(&["publish"]);
+    assert!(!kit.file("public/story.html").exists());
+    assert!(!kit.file("web/ui/views/story.html").exists());
+    assert!(
+        !fs::read_to_string(kit.file("web/application.routes.json"))
+            .unwrap()
+            .contains("story.html")
+    );
+}
+
+#[test]
+fn publication_rechecks_inputs_and_article_membership_after_waiting_for_writer() {
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    for edit in [
+        "config",
+        "application",
+        "routes",
+        "generated",
+        "first",
+        "add",
+        "remove",
+        "rename",
+        "edit",
+        "add-with-plan",
+    ] {
+        let kit = company();
+        let article = kit.file("src/content/a.md");
+        if edit != "first" {
+            fs::write(&article, ARTICLE).unwrap();
+        }
+        kit.run(&["content", "--write"]);
+        if edit == "add-with-plan" {
+            fs::write(&article, ARTICLE.replace("First", "Second")).unwrap();
+        }
+        let news = kit.file("src/pages/news.html");
+        let before = fs::read(&news).unwrap();
+        let drafts = kit.file(".netbaui/drafts");
+        let stamp = fs::read_dir(&drafts)
+            .unwrap()
+            .map(|p| p.unwrap().path())
+            .find(|p| p.is_dir())
+            .unwrap()
+            .join("lock");
+        fs::remove_file(&stamp).unwrap();
+        let writer = fs::File::options()
+            .write(true)
+            .open(drafts.join("write.lock"))
+            .unwrap();
+        writer.lock().unwrap();
+        let command: &[&str] = if edit == "first" {
+            &["content", "--write", "--json"]
+        } else {
+            &["publish", "--json"]
+        };
+        let mut child = kit
+            .command("netba")
+            .args(command)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Reading the draft stamp follows rendering. Block the final commit
+        // until the concurrent filesystem edit is complete.
+        let start = Instant::now();
+        while !stamp.exists() {
+            assert!(
+                child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(15)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        match edit {
+            "config" => {
+                fs::write(kit.file("netbaui.config.json"), r#"{"outDir":"elsewhere"}"#).unwrap()
+            }
+            "application" => fs::write(kit.file("src/application.json"), "{}").unwrap(),
+            "routes" => fs::remove_file(kit.file("src/application.routes.json")).unwrap(),
+            "generated" => fs::write(kit.file("src/feed.xml"), "handwritten").unwrap(),
+            "remove" => fs::remove_file(&article).unwrap(),
+            "rename" => fs::rename(&article, kit.file("src/content/b.md")).unwrap(),
+            "edit" => fs::write(&article, ARTICLE.replace("First", "Other")).unwrap(),
+            _ => fs::write(
+                kit.file("src/content/b.md"),
+                ARTICLE.replace("story", "extra"),
+            )
+            .unwrap(),
+        }
+        writer.unlock().unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{edit}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("变化"),
+            "{edit}: {output:?}"
+        );
+        assert_eq!(fs::read(news).unwrap(), before);
+        if edit == "add-with-plan" {
+            assert!(
+                fs::read_to_string(kit.file("src/pages/story.html"))
+                    .unwrap()
+                    .contains("First")
+            );
+        }
+        assert!(!kit.file("elsewhere").exists());
+    }
 }

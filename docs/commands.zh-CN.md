@@ -19,7 +19,13 @@
 | 切回静态版本 | `netba ui rollback user@host:/srv/site RELEASE_ID` | 重新验证指定版本并切换远端 current 链接 |
 | 框架维护、Rust 嵌入 | `netba ui dist --manifest`、`netba ui embed` | 分别在 NetbaUI 源码根目录、设置了 OUT_DIR 的 Cargo 构建脚本中运行 |
 
+`content --write` 和 `publish` 取得写锁后会重新检查工作区版本、文章清单及输入文件摘要，即使计划没有变更也会检查。若输入已变化，请先用 `netba content --json` 重新审阅。生成页面和引用路径遵循项目的 `src`、`pages` 和 `layouts` 配置。标签去除首尾空格后按首次出现顺序去重，保留大小写差异。
+
+无法创建历史记录时，命令会在写入源码前停止。若源码已保存但历史归档失败，警告会输出到 stderr 或 JSON 的 `warnings` 数组。请保留提示中的 `.netbaui/history/*.pending.json` 供恢复使用，重试前先核对已保存的文件。
+
 Windows、Linux 和 macOS 的 `release` 和 `package` 都会拒绝覆盖已有目标，包括构建期间由其他进程新建的目录。发布后请保持文件不变。`serve` 在返回静态内容或 304 前，按清单校验实际选中的原文件或压缩文件。校验失败时返回 HTTP 500 和 `Cache-Control: no-store`，不附带 ETag。可恢复原文件，或发布新版本并重新启动服务。
+
+`serve` 每站点最多缓存 32 MiB 已校验的响应内容，单个文件版本上限为 8 MiB。GET、HEAD 和条件请求会检查已打开文件的身份和时间戳。元数据变化或无法可靠判断时重新计算摘要。未缓存的 GET 仍会完整校验发出的字节。
 
 静态部署使用本机 SSH 和 tar，远端为 Linux 专用目录，首次安装时应为空。使用非交互式 SSH 登录，提前核实主机密钥。该操作仅发布清单中的公开静态文件。应用 API、SSR 服务和编辑器不随之部署。部署和回滚通过校验后，将公开目录权限设为 `0755`，公开文件（含压缩版本）设为 `0644`。部署根目录及其父目录的访问权限由运维人员管理。
 

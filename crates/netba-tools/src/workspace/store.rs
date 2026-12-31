@@ -52,6 +52,7 @@ pub struct Workspace {
     pub layout: Option<String>,
     pub state: State,
     pub revision: String,
+    warnings: std::sync::Mutex<Vec<String>>,
     #[cfg(feature = "editor-api")]
     url: String,
 }
@@ -112,6 +113,11 @@ impl Workspace {
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
         Ok(lock)
+    }
+
+    /// Non-fatal post-commit diagnostics for CLI and editor hosts.
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.lock().unwrap())
     }
 
     pub fn managed(&self, entry: &str) -> bool {
@@ -262,6 +268,7 @@ impl Workspace {
             layout,
             state,
             revision,
+            warnings: Default::default(),
             #[cfg(feature = "editor-api")]
             url,
         })
@@ -516,11 +523,25 @@ impl Plan {
         })).collect()
     }
 
+    pub(crate) fn verify_inputs(&self, ws: &Workspace) -> Result<()> {
+        if ws.revision != self.revision || self.conflicts() {
+            return Err(STALE.into());
+        }
+        for change in &self.changes {
+            if read(&ws.root, &change.file)? != change.before {
+                return Err(STALE.into());
+            }
+        }
+        for (source, digest) in &self.copies {
+            if hash(&read(&ws.root, source)?.ok_or(STALE)?) != *digest {
+                return Err(STALE.into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(self, ws: &Workspace, build: impl FnOnce() -> Result<()>) -> Result<()> {
-        if ws.revision != self.revision
-            || self.conflicts()
-            || (self.changes.is_empty() && self.folders.is_empty())
-        {
+        if self.changes.is_empty() && self.folders.is_empty() {
             return Err(STALE.into());
         }
         // Commands and single-page reviews do not represent an editor's
@@ -541,21 +562,13 @@ impl Plan {
         } else {
             None
         };
-        for change in &self.changes {
-            if read(&ws.root, &change.file)? != change.before {
-                return Err(STALE.into());
-            }
-        }
-        for (source, digest) in &self.copies {
-            if hash(&read(&ws.root, source)?.ok_or(STALE)?) != *digest {
-                return Err(STALE.into());
-            }
-        }
-        let history = crate::workspace::history::prepare(ws, &self)?;
+        self.verify_inputs(ws)?;
+        let history = crate::workspace::history::prepare(ws, &self)
+            .map_err(|e| format!("无法保存历史记录，未写入更改 · {e}"))?;
         let mut removed = vec![];
         let mut completed = 0;
         let mut dirs = Vec::new();
-        let result = (|| {
+        let mut result = (|| {
             for (name, create) in &self.folders {
                 if *create {
                     let dir = target(&ws.root, name)?;
@@ -619,11 +632,18 @@ impl Plan {
                 let _ = fs::remove_dir(dir);
             }
             if !conflicts.is_empty() {
-                return Err(format!("回滚发生冲突，请检查 {}", conflicts.join(", ")));
+                result = Err(format!("回滚发生冲突，请检查 {}", conflicts.join(", ")));
             }
         }
-        if let Some(path) = history {
-            crate::workspace::history::finish(ws, path, result.is_ok());
+        if let Some(path) = history
+            && let Err(warning) = crate::workspace::history::finish(ws, path, result.is_ok())
+        {
+            if let Err(message) = &mut result {
+                message.push('\n');
+                message.push_str(&warning);
+            } else {
+                ws.warnings.lock().unwrap().push(warning);
+            }
         }
         result
     }
@@ -681,6 +701,7 @@ mod tests {
         let ws = Workspace {
             root: root.clone(),
             revision: "v1".into(),
+            warnings: Default::default(),
             src: "src".into(),
             pages: "pages".into(),
             layouts: "layouts".into(),

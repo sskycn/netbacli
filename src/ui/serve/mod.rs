@@ -2,12 +2,13 @@
 pub(crate) mod deploy;
 mod release;
 mod ssr;
+mod stamp;
 
 use netbaui_compiler::media::{index_path, mime, negotiate, request_path};
 use netbaui_compiler::{BuildRequest, Project, ProjectOptions};
 use release::{Asset, Site};
 use std::{
-    io::{self, Seek},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -83,19 +84,9 @@ fn static_response(req: &Request, name: &str, asset: &Asset, status: u16) -> Res
             .flat_map(|h| h.value.as_str().split(','))
             .map(str::trim)
             .any(|s| s == "*" || s.strip_prefix("W/").unwrap_or(s) == selected.etag);
-    // Keep small responses in memory and spill large ones to an anonymous
-    // temporary file. HEAD and 304 still verify the bytes but need no body.
-    let mut body = tempfile::spooled_tempfile(1024 * 1024);
-    let verified = if cached || req.method() == &Method::Head {
-        selected.copy_verified(&mut io::sink(), None)
-    } else {
-        selected
-            .copy_verified(&mut body, None)
-            .and_then(|_| body.rewind())
-    };
-    if verified.is_err() {
+    let Ok(body) = selected.response_body(!cached && req.method() != &Method::Head) else {
         return error(500);
-    }
+    };
     let code = if cached { 304 } else { status };
     let mut response = Response::new(code.into(), vec![], body, Some(selected.bytes), None)
         .with_chunked_threshold(usize::MAX)
@@ -115,7 +106,7 @@ fn static_response(req: &Request, name: &str, asset: &Asset, status: u16) -> Res
     if encoding != "identity" {
         response.add_header(header("Content-Encoding", encoding));
     }
-    response.boxed()
+    response
 }
 
 struct Job {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -82,17 +82,24 @@ test('preview and explicit --no-studio do not open an editor', async () => {
 test('serve never returns changed bytes or a stale 304 under a verified ETag', async () => {
   await session(['ui', 'serve'], async ({cwd, waitFor}) => {
     const url = await waitFor(preview);
-    for (const [coding, suffix] of [['identity', ''], ['gzip', '.gz'], ['br', '.br']]) {
-      const path = join(cwd, 'dist', 'index.html' + suffix);
+    const paths = [['identity', ''], ['gzip', '.gz'], ['br', '.br']].map(([coding, suffix]) =>
+      [coding, join(cwd, 'dist', 'index.html' + suffix)]);
+    const fixed = new Date('2020-01-01T00:00:00Z');
+    for (const [, path] of paths) utimesSync(path, fixed, fixed);
+    // Leave the filesystem clock tick in which the files were written.
+    await delay(1100);
+    for (const [coding, path] of paths) {
       const bytes = readFileSync(path);
       const headers = {'Accept-Encoding': coding};
       const tag = (await fetch(url, {method: 'HEAD', headers})).headers.get('etag');
       assert.equal(tag, '"' + createHash('sha256').update(bytes).digest('hex') + '"');
       const cached = {...headers, 'If-None-Match': 'W/' + tag};
       assert.equal((await fetch(url, {headers: cached})).status, 304);
+      assert.equal(await (await fetch(url, {headers})).text(), readFileSync(paths[0][1], 'utf8'));
       const changed = Buffer.from(bytes);
       changed[0] ^= 1;
       writeFileSync(path, changed);
+      utimesSync(path, fixed, fixed);
       for (const options of [{headers: cached}, {headers}, {headers, method: 'HEAD'}]) {
         const response = await fetch(url, options);
         assert.equal(response.status, 500);
@@ -101,6 +108,11 @@ test('serve never returns changed bytes or a stale 304 under a verified ETag', a
       }
       writeFileSync(path, bytes);
       assert.equal((await fetch(url, {headers: cached})).status, 304);
+      writeFileSync(path + '.tmp', changed);
+      utimesSync(path + '.tmp', fixed, fixed);
+      renameSync(path + '.tmp', path);
+      assert.equal((await fetch(url, {headers: cached})).status, 500);
+      writeFileSync(path, bytes);
     }
   });
 });

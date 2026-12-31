@@ -6,12 +6,12 @@ use crate::{
     build::changes::{self, Edit, Request},
     designer::{
         content,
-        site::{articles, pretty, read, sitemap, validate_routes},
+        site::{article_entries, articles, pretty, read, sitemap, validate_routes},
     },
     workspace::files,
     workspace::links,
     workspace::recovery,
-    workspace::store::{Workspace, hash},
+    workspace::store::{STALE, Workspace, hash},
 };
 use netbaui_compiler::{BuildRequest, Project, ProjectOptions};
 use serde_json::{Value, json};
@@ -21,7 +21,15 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     let write = write || deep;
     let ws = Workspace::open(&options)?;
     if deep && files::source(&ws, "application.json")?.is_none() {
-        if files::source(&ws, "application.routes.json")?.is_some() {
+        let _lock = ws.lock_writes()?;
+        let current = Workspace::open(&options)?;
+        if current.revision != ws.revision
+            || current.root != ws.root
+            || files::source(&current, "application.json")?.is_some()
+        {
+            return Err(STALE.into());
+        }
+        if files::source(&current, "application.routes.json")?.is_some() {
             return Err("Found routes without application.json".into());
         }
         let report = Project::production(options.clone())
@@ -54,14 +62,16 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     } else {
         articles(&ws)?
     };
+    let reviewed_articles: Vec<_> = inputs.iter().map(|(path, _)| path.clone()).collect();
+    let pages = format!("{}/", ws.pages);
     let mut files = if inventory {
         Default::default()
     } else {
-        content::render(&site, &docs)?
+        content::render_project(&ws, &site, &docs)?
     };
     let mut retire = Vec::new();
     for entry in old.iter().filter(|k| !files.contains_key(*k)) {
-        if !entry.starts_with("pages/") || !entry.ends_with(".html") {
+        if !entry.starts_with(&pages) || !entry.ends_with(".html") {
             return Err(format!("Unexpected collection entry {entry}"));
         }
         if files::source(&ws, entry)?.is_some() {
@@ -76,12 +86,17 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
         app["collection"] = json!(files.keys().collect::<Vec<_>>());
     }
     let manifest = "application.routes.json";
-    let mut routes: Value =
-        serde_json::from_str(&read(&ws, manifest)?).map_err(|e| e.to_string())?;
+    let route_source = read(&ws, manifest)?;
+    let mut routes: Value = serde_json::from_str(&route_source).map_err(|e| e.to_string())?;
     let entries = routes["routes"]
         .as_array_mut()
         .ok_or("Invalid route list")?;
-    entries.retain(|r| !old.contains(&format!("pages/{}", r["file"].as_str().unwrap_or_default())));
+    entries.retain(|r| {
+        !old.contains(&format!(
+            "{pages}{}",
+            r["file"].as_str().unwrap_or_default()
+        ))
+    });
     let mut reserved = BTreeSet::new();
     for r in entries.iter() {
         let path = r["path"].as_str().ok_or("Invalid route")?;
@@ -90,7 +105,7 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
             format!("/{}", r["file"].as_str().ok_or("Invalid route output")?).to_lowercase(),
         );
     }
-    for file in files.keys().filter_map(|k| k.strip_prefix("pages/")) {
+    for file in files.keys().filter_map(|k| k.strip_prefix(&pages)) {
         let path = format!("/{file}");
         if reserved.contains(&path) || reserved.contains(path.trim_end_matches(".html")) {
             return Err(format!("Conflicting route {path}"));
@@ -132,6 +147,9 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     let mut edits = Vec::new();
     for (entry, text) in files {
         let before = files::source(&ws, &entry)?;
+        if entry == manifest && before.as_ref() != Some(&route_source) {
+            return Err(STALE.into());
+        }
         let digest = before.as_deref().map(hash);
         if digest.is_some() && app["generated"][&entry].as_str() != digest.as_deref() {
             return Err(format!("Preserved edited or unowned file: {entry}"));
@@ -158,6 +176,8 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
             digest: Some(hash(&config)),
             text: updated,
         });
+    } else {
+        inputs.push((format!("{}/application.json", ws.src), hash(&config)));
     }
     let stamp = recovery::current_stamp(&ws)?;
     let paths = edits.iter().map(|e| e.entry.clone()).collect::<Vec<_>>();
@@ -167,9 +187,23 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     plan.copies.extend(inputs);
     let changes = plan.files();
     let mut rebuilt = Vec::new();
+    let mut warnings = Vec::new();
     if write {
         let _lock = ws.lock_writes()?;
-        let _guard = recovery::verify(&ws, &stamp)?;
+        let current = Workspace::open(&options)?;
+        if current.root != ws.root || current.revision != ws.revision {
+            return Err(STALE.into());
+        }
+        let _guard = recovery::verify(&current, &stamp)?;
+        // Individual digests cannot detect an article added after review.
+        if !inventory
+            && article_entries(&current)?
+                .into_iter()
+                .map(|entry| format!("{}/{entry}", current.src))
+                .ne(reviewed_articles)
+        {
+            return Err(STALE.into());
+        }
         let mut publish = || {
             rebuilt = Project::production(options.clone())
                 .and_then(|p| p.build_once(BuildRequest::Full))
@@ -183,15 +217,21 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
             Ok(())
         };
         if changes.is_empty() {
+            plan.verify_inputs(&current)?;
             publish()?;
         } else {
-            plan.apply(&Workspace::open(&options)?, publish)?;
+            plan.apply(&current, publish)?;
+            warnings = current.take_warnings();
         }
     }
     let mut output = ToolReport {
         data: json!({"changes":changes,"write":write,"rebuilt":rebuilt,"verified":deep}),
         ..Default::default()
     };
+    if !warnings.is_empty() {
+        output.data["warnings"] = json!(warnings);
+        output.diagnostics = warnings;
+    }
     if deep {
         output.output.push("Deep check passed".into());
     }

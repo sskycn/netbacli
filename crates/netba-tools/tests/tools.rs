@@ -168,3 +168,79 @@ fn development_serves_only_when_requested_and_releases_its_port() {
     }
     assert!(ready);
 }
+
+#[test]
+fn failed_history_finalization_retains_a_restorable_record_and_warns() {
+    use netba_tools::workspace::{history, store::Workspace};
+    let (_dir, options) = fixture();
+    let ws = Workspace::open(&options).unwrap();
+    let entry = "pages/index.html";
+    let before = ws.source(entry).unwrap().unwrap();
+    let mut plan = ws.empty_plan().unwrap();
+    plan.draft_stamp = Some("reviewed".into());
+    plan.patch(&ws, entry, before.clone(), "updated".into())
+        .unwrap();
+    let history_dir = ws.root.join(".netbaui/history");
+    plan.apply(&ws, || {
+        let pending = fs::read_dir(&history_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::create_dir(pending.with_extension("").with_extension("json")).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ws.source(entry).unwrap().unwrap(), "updated");
+    let warnings = ws.take_warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("归档失败") && warnings[0].contains(".pending.json"));
+    let pending = fs::read_dir(history_dir)
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .find(|p| p.is_file())
+        .unwrap();
+    let id = pending.file_stem().unwrap().to_str().unwrap();
+    let mut undo = ws.empty_plan().unwrap();
+    history::restore(&ws, &mut undo, id).unwrap();
+    undo.apply(&ws, || Ok(())).unwrap();
+    assert_eq!(ws.source(entry).unwrap().unwrap(), before);
+    assert!(ws.take_warnings().is_empty());
+}
+
+#[test]
+fn journal_failures_do_not_leave_unreported_changes() {
+    use netba_tools::workspace::store::Workspace;
+    let (_dir, options) = fixture();
+    let ws = Workspace::open(&options).unwrap();
+    let entry = "pages/index.html";
+    let before = ws.source(entry).unwrap().unwrap();
+    let plan = || {
+        let mut plan = ws.empty_plan().unwrap();
+        plan.draft_stamp = Some("reviewed".into());
+        plan.patch(&ws, entry, before.clone(), "replacement".into())
+            .unwrap();
+        plan
+    };
+    let history = ws.root.join(".netbaui/history");
+    fs::create_dir_all(history.parent().unwrap()).unwrap();
+    fs::write(&history, "blocked").unwrap();
+    let error = plan().apply(&ws, || panic!("must not build")).unwrap_err();
+    assert!(error.contains("无法保存历史记录"));
+    assert_eq!(ws.source(entry).unwrap().unwrap(), before);
+    assert_eq!(fs::read_to_string(&history).unwrap(), "blocked");
+    fs::remove_file(&history).unwrap();
+    let error = plan()
+        .apply(&ws, || Err("build failed".into()))
+        .unwrap_err();
+    assert!(error.contains("build failed") && error.contains(".pending.json"));
+    assert_eq!(ws.source(entry).unwrap().unwrap(), before);
+    let record = fs::read_dir(history)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(record.to_str().unwrap().ends_with(".pending.json"));
+}

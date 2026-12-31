@@ -1,6 +1,10 @@
 //! Shared renderer for the Studio preview, publication and offline content command.
 //! Only the documented Markdown subset can create markup. HTML stays text.
-use crate::{StudioResult as Result, designer::generate::escape};
+use crate::{
+    StudioResult as Result,
+    designer::generate::escape,
+    workspace::{links::relative, store::Workspace},
+};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "editor-api")]
 use serde_json::{Value, json};
@@ -193,10 +197,11 @@ fn parse(source: &str) -> Result<Post> {
         "" | "false" => false,
         _ => return Err("draft 应为 true 或 false".into()),
     };
+    let mut seen = HashSet::new();
     let tags = value("tags")
         .split(',')
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && seen.insert(*v))
         .map(String::from)
         .collect();
     Ok(Post {
@@ -212,12 +217,12 @@ fn parse(source: &str) -> Result<Post> {
     })
 }
 
-fn list<'a>(posts: impl IntoIterator<Item = &'a Post>) -> String {
+fn list<'a>(posts: impl IntoIterator<Item = &'a Post>, prefix: &str) -> String {
     let entries = posts
         .into_iter()
         .map(|p| {
             format!(
-                r#" <li><time>{}</time>　<a href="./{}.html">{}</a><p>{}</p></li>"#,
+                r#" <li><time>{}</time>　<a href="{prefix}{}.html">{}</a><p>{}</p></li>"#,
                 p.date,
                 p.slug,
                 escape(&p.title),
@@ -230,6 +235,14 @@ fn list<'a>(posts: impl IntoIterator<Item = &'a Post>) -> String {
 type Files = BTreeMap<String, String>;
 
 pub fn render(c: &Site, docs: &[String]) -> Result<Files> {
+    render_in(c, docs, "pages", "layouts")
+}
+
+pub fn render_project(ws: &Workspace, c: &Site, docs: &[String]) -> Result<Files> {
+    render_in(c, docs, &ws.pages, &ws.layouts)
+}
+
+fn render_in(c: &Site, docs: &[String], pages: &str, layouts: &str) -> Result<Files> {
     let mut files = Files::new();
     if !matches!(c.template.as_str(), "company" | "journal") || !(1..=100).contains(&c.page_size) {
         return Err("请检查项目模板和分页大小".into());
@@ -252,11 +265,13 @@ pub fn render(c: &Site, docs: &[String]) -> Result<Files> {
     posts.retain(|p| !p.draft);
     posts.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug)));
     if company {
-        files.insert(
-            "layouts/latest.html".into(),
-            list(posts.iter().take(3)).replace(r#"href="./"#, r#"href="../pages/"#),
-        );
+        let latest = format!("{layouts}/latest.html");
+        let prefix = escape(&relative(&latest, &format!("{pages}/")));
+        files.insert(latest, list(posts.iter().take(3), &prefix));
     }
+    let entry = format!("{pages}/{home}");
+    let header = escape(&relative(&entry, &format!("{layouts}/site.html")));
+    let footer = escape(&relative(&entry, &format!("{layouts}/footer.html")));
     let mut page = |file: &str, name: &str, body: String, desc: &str, script: &str| -> Result<()> {
         let name = escape(name);
         let desc = escape(desc);
@@ -273,16 +288,16 @@ pub fn render(c: &Site, docs: &[String]) -> Result<Files> {
   <link rel="stylesheet" href="./site.css">
 </head>
 <body>
-<nb-include src="../layouts/site.html"></nb-include>
+<nb-include src="{header}"></nb-include>
 <main>
 {body}
 </main>
-<nb-include src="../layouts/footer.html"></nb-include>
+<nb-include src="{footer}"></nb-include>
 {script}</body>
 </html>
 "#
         );
-        if files.insert(format!("pages/{file}"), text).is_some() {
+        if files.insert(format!("{pages}/{file}"), text).is_some() {
             return Err(format!("重复页面 · {file}"));
         }
         Ok(())
@@ -332,7 +347,7 @@ pub fn render(c: &Site, docs: &[String]) -> Result<Files> {
         };
         let mut body = format!(
             "<h1>{name}</h1>{}<nav aria-label=\"文章分页\">",
-            list(posts.iter().skip(i * c.page_size).take(c.page_size))
+            list(posts.iter().skip(i * c.page_size).take(c.page_size), "./")
         );
         if i > 0 {
             write!(body, r#"<a href="./{}">上一页</a>"#, path(i - 1)).unwrap();
@@ -345,7 +360,7 @@ pub fn render(c: &Site, docs: &[String]) -> Result<Files> {
     if !company {
         let mut topics = "<h1>分类与标签</h1>".to_owned();
         for (group, entries) in groups {
-            write!(topics, "<h2>{}</h2>{}", escape(&group), list(entries)).unwrap();
+            write!(topics, "<h2>{}</h2>{}", escape(&group), list(entries, "./")).unwrap();
         }
         page("topics.html", "分类与标签", topics, &c.description, "")?;
         page(
@@ -353,10 +368,13 @@ pub fn render(c: &Site, docs: &[String]) -> Result<Files> {
             "搜索",
             format!(
                 r#"<h1>搜索文章</h1><label>标题或摘要<input type="search"></label><output aria-live="polite"></output>{}"#,
-                list(&posts)
+                list(&posts, "./")
             ),
             &c.description,
-            "<script type=\"module\" src=\"../scripts/search.js\"></script>",
+            &format!(
+                r#"<script type="module" src="{}"></script>"#,
+                escape(&relative(&entry, "scripts/search.js"))
+            ),
         )?;
     }
     let mut feed = format!(
@@ -397,4 +415,20 @@ fn collection_rejects_conflicts_and_escapes_untrusted_data() {
     assert!(render(&site, &[doc.clone(), doc]).is_err());
     assert!(published("2026-02-29").is_none());
     assert!(parse("---\ndraft: wrong\nslug: hello\ntitle: T\ndate: 2026-12-01\n---\n").is_err());
+}
+
+#[test]
+fn repeated_tags_preserve_order_and_list_each_story_once_per_topic() {
+    let doc = "---\ntitle: Story\nslug: story\ndate: 2026-01-01\ntags: beta, alpha, beta, ,alpha, Beta\n---\nHello".to_owned();
+    assert_eq!(parse(&doc).unwrap().tags, ["beta", "alpha", "Beta"]);
+    let site: Site = serde_json::from_value(serde_json::json!({"template":"journal","title":"A","description":"B","origin":"https://example.com","pageSize":2})).unwrap();
+    let files = render_in(&site, &[doc], "web/news/pages", "web/layouts").unwrap();
+    assert_eq!(
+        files["web/news/pages/topics.html"]
+            .matches("href=\"./story.html\"")
+            .count(),
+        3
+    );
+    assert!(files["web/news/pages/search.html"].contains("../../../scripts/search.js"));
+    assert!(files["web/news/pages/story.html"].contains("../../layouts/footer.html"));
 }

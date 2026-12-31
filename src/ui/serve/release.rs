@@ -1,5 +1,5 @@
 //! Open a complete release without loading source files or UI distribution assets.
-use super::ssr::Renderer;
+use super::{ssr::Renderer, stamp::Stamp};
 use netbaui_compiler::{FileRecord, ProjectOptions, SsrManifest, UI_VERSION, valid_base};
 use serde::Deserialize;
 use serde_json::Value;
@@ -7,12 +7,15 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
 const MANIFEST: &str = "netbaui-manifest.json";
+const SITE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHED_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +65,8 @@ pub(super) struct Variant {
     path: PathBuf,
     pub etag: String,
     pub bytes: usize,
+    verified: Mutex<Option<Stamp>>,
+    body: Option<Arc<[u8]>>,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -82,20 +87,61 @@ pub(super) fn hex_digest(bytes: &[u8]) -> String {
 }
 
 impl Variant {
-    // Hash the exact bytes copied to the response or archive. A second read
-    // of the path (or even the same open file) could see an in-place edit.
-    pub fn copy_verified(
-        &self,
-        output: &mut dyn Write,
-        deadline: Option<Instant>,
-    ) -> io::Result<()> {
+    fn open(&self) -> io::Result<File> {
         if !regular(&self.path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "Expected a regular file without symlinks",
             ));
         }
-        let mut input = File::open(&self.path)?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Do not trust Windows file times while a writer still has it open.
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
+        options.open(&self.path)
+    }
+
+    pub fn response_body(&self, send: bool) -> io::Result<Box<dyn Read + Send>> {
+        let input = self.open()?;
+        let stamp = Stamp::read(&input);
+        if send && self.body.is_none() {
+            // Uncached GETs must still serve the exact verified snapshot.
+            let mut body = tempfile::spooled_tempfile(1024 * 1024);
+            self.verify_from(input, stamp, &mut body, None)?;
+            body.rewind()?;
+            return Ok(Box::new(body));
+        }
+        if stamp.is_none() || *self.verified.lock().unwrap() != stamp {
+            self.verify_from(input, stamp, &mut io::sink(), None)?;
+        }
+        if send && let Some(body) = &self.body {
+            return Ok(Box::new(Cursor::new(Arc::clone(body))));
+        }
+        Ok(Box::new(io::empty()))
+    }
+
+    // Deployments always verify the bytes copied to the archive.
+    pub fn copy_verified(
+        &self,
+        output: &mut dyn Write,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        let input = self.open()?;
+        let stamp = Stamp::read(&input);
+        self.verify_from(input, stamp, output, deadline)
+    }
+
+    fn verify_from(
+        &self,
+        mut input: File,
+        stamp: Option<Stamp>,
+        output: &mut dyn Write,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         let mut digest = Sha256::new();
         let mut buf = [0; 32768];
         let mut remaining = self.bytes;
@@ -118,6 +164,8 @@ impl Variant {
         if remaining != 0 || self.etag != format!("\"{}\"", hex_digest(&digest.finalize())) {
             return Err(mismatch());
         }
+        // Never associate a verified digest with a concurrent replacement.
+        *self.verified.lock().unwrap() = stamp.filter(|s| Stamp::read(&input) == Some(*s));
         Ok(())
     }
 
@@ -125,6 +173,7 @@ impl Variant {
         root: &Path,
         record: &FileRecord,
         page: Option<&mut Vec<u8>>,
+        cache_budget: &mut usize,
         deadline: Option<Instant>,
     ) -> Result<Self, String> {
         let name = &record.path;
@@ -134,14 +183,18 @@ impl Variant {
         {
             return Err(format!("Invalid manifest path {name:?}"));
         }
-        let file = Self {
+        let mut file = Self {
             path: root.join(name),
             etag: format!("\"{}\"", record.hash),
             bytes: record.bytes,
+            verified: Mutex::new(None),
+            body: None,
         };
+        let mut cached = Vec::new();
         let mut sink = io::sink();
         let output: &mut dyn Write = match page {
             Some(bytes) => bytes,
+            None if record.bytes <= *cache_budget && record.bytes <= MAX_CACHED_BODY => &mut cached,
             None => &mut sink,
         };
         file.copy_verified(output, deadline).map_err(|e| {
@@ -151,6 +204,10 @@ impl Variant {
                 format!("{e} for {name}. Run netba ui build --manifest again.")
             }
         })?;
+        if !cached.is_empty() {
+            *cache_budget -= cached.len();
+            file.body = Some(cached.into());
+        }
         Ok(file)
     }
 }
@@ -230,7 +287,7 @@ impl Site {
     pub fn load(
         options: ProjectOptions,
         routes: Option<PathBuf>,
-        check_links: bool,
+        verify_only: bool,
         deadline: Option<Instant>,
     ) -> Result<Self, String> {
         let (settings, root) = Settings::load(options)?;
@@ -260,12 +317,19 @@ impl Site {
         }
         let mut templates = HashMap::new();
         let mut files = HashMap::new();
+        // Only a running server retains response bodies. One site budget
+        // covers identity, Brotli and gzip combined.
+        let mut cache_budget = if verify_only { 0 } else { SITE_CACHE_BYTES };
         for file in release.files {
-            // Retain only verified HTML that will be rendered. Other assets are
-            // hashed in chunks, including the precompressed copies.
             let inspect = pages.remove(file.path.as_str()) && marked.contains_key(&file.path);
             let mut bytes = Vec::new();
-            let original = Variant::verify(&root, &file, inspect.then_some(&mut bytes), deadline)?;
+            let original = Variant::verify(
+                &root,
+                &file,
+                inspect.then_some(&mut bytes),
+                &mut cache_budget,
+                deadline,
+            )?;
             if inspect {
                 let template = marked.swap_remove(&file.path).unwrap();
                 let plan = template.verify(&file.path, &bytes)?;
@@ -303,7 +367,13 @@ impl Site {
                     &mut original.gzip
                 };
                 if slot
-                    .replace(Variant::verify(&root, &variant, None, deadline)?)
+                    .replace(Variant::verify(
+                        &root,
+                        &variant,
+                        None,
+                        &mut cache_budget,
+                        deadline,
+                    )?)
                     .is_some()
                 {
                     return Err(format!("Duplicate variant {name}"));
@@ -323,7 +393,7 @@ impl Site {
                 files.remove(name);
             }
             let renderer = Renderer::new(&read(&path)?, templates, &files)?;
-            if check_links {
+            if verify_only {
                 // Links are source-relative entry names. The compiler emits
                 // each target's exact public HTML path, including index.html.
                 let hidden: HashMap<_, _> = release
@@ -356,5 +426,40 @@ impl Site {
             files,
             renderer,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_and_uncached_bodies_are_verified_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("site.css");
+        let bytes = vec![b'a'; 1024 * 1024 + 1];
+        let record = FileRecord {
+            path: "site.css".into(),
+            bytes: bytes.len(),
+            hash: hex_digest(&Sha256::digest(&bytes)),
+        };
+        let mut budget = bytes.len();
+        for cache in [true, false] {
+            fs::write(&path, &bytes).unwrap();
+            let variant = Variant::verify(&root, &record, None, &mut budget, None).unwrap();
+            assert_eq!(variant.body.is_some(), cache);
+            assert_eq!(budget, 0);
+            let mut body = variant.response_body(true).unwrap();
+            fs::write(&path, vec![b'b'; bytes.len()]).unwrap();
+            let mut sent = vec![];
+            body.read_to_end(&mut sent).unwrap();
+            assert_eq!(sent, bytes);
+            assert!(variant.response_body(true).is_err());
+            assert!(variant.response_body(false).is_err());
+            assert!(variant.copy_verified(&mut io::sink(), None).is_err());
+            fs::remove_file(&path).unwrap();
+            assert!(variant.response_body(false).is_err());
+        }
     }
 }

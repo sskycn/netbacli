@@ -28,9 +28,17 @@ Use `netba COMMAND` or `netba ui COMMAND`. Existing `netba studio` project comma
 | `studio`, `studio dev`, `studio projects DIR` | Open the editor or a project directory. Host priority is the absolute NETBA_STUDIO_BIN override, a sibling netba-studio-host, then the studio registration. |
 | `help [COMMAND]`, `version` | Also available as `--help` and `--version`. Use `netba ui --version` for the embedded UI version. |
 
+## Content publication
+
+`content --write` and `publish` recheck the workspace revision, article list and input hashes under the write lock, including when the plan has no edits. If a check fails, review the current inputs with `netba content --json` before retrying. Generated pages and includes follow the configured `src`, `pages` and `layouts` directories. Tags are trimmed and deduplicated in first-seen order with case preserved.
+
+If the history journal cannot be created, no source changes are written. If archiving fails after a successful write, the CLI reports a warning on stderr or in the JSON `warnings` array. Keep the indicated `.netbaui/history/*.pending.json` file for recovery. Check the saved files before retrying.
+
 ## Releases and deployment
 
 On Windows, Linux and macOS, `release` and `package` refuse to replace an existing destination, even if it appears during the build. Treat each release as immutable. Before returning a static file or a 304 response, `serve` verifies the selected representation against its manifest. A mismatch returns HTTP 500 with `Cache-Control: no-store` and no ETag. Restore the verified file or restart the server with a new release.
+
+`serve` caches up to 32 MiB of verified response bodies per site, with an 8 MiB limit per representation. GET, HEAD and conditional requests check the opened file's identity and timestamps. Changed or uncertain metadata triggers full verification. Uncached GET requests always verify the bytes they send.
 
 `deploy` and `rollback` accept `--connect-timeout SECONDS` (SSH connection, default 15) and `--timeout SECONDS` (total, default 300). Use positive whole seconds. Verification, staging, tar and SSH share the total budget. If SSH times out, check the remote `current` link before retrying. The switch may already have completed.
 

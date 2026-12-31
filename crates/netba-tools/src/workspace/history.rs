@@ -42,11 +42,15 @@ fn location(ws: &Workspace, id: &str) -> Result<PathBuf> {
 }
 fn records(ws: &Workspace) -> Result<Vec<String>> {
     let dir = target(&ws.root, DIR)?;
-    if !dir.exists() {
+    if !dir.try_exists().map_err(|e| e.to_string())? {
         return Ok(vec![]);
     }
     let mut names = Vec::new();
-    for file in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+    for file in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let file = file.map_err(|e| e.to_string())?;
+        if !file.file_type().map_err(|e| e.to_string())?.is_file() {
+            continue;
+        }
         if let Some(id) = file
             .file_name()
             .to_str()
@@ -78,7 +82,7 @@ pub fn inspect(ws: &Workspace, body: &[u8]) -> Result<Value> {
         }
         let record = read(ws, &id)?;
         if let Some(entry) = req["entry"].as_str() {
-            if !(entry.starts_with("components/") || entry.starts_with("layouts/"))
+            if !(entry.starts_with("components/") || entry.starts_with(&format!("{}/", ws.layouts)))
                 || !files::valid(entry)
                 || !entry.ends_with(".html")
             {
@@ -137,32 +141,44 @@ pub fn prepare(ws: &Workspace, plan: &Plan) -> Result<Option<PathBuf>> {
     tmp.persist_noclobber(&path).map_err(|e| e.to_string())?;
     Ok(Some(path))
 }
-pub fn finish(ws: &Workspace, path: PathBuf, success: bool) {
-    if !success {
-        let _ = fs::remove_file(path);
-        return;
-    }
-    let completed = path.with_extension("").with_extension("json");
-    if fs::rename(&path, completed).is_err() {
-        return;
-    }
+fn prune(ws: &Workspace) -> Result<()> {
     let mut size = 0;
-    if let Ok(names) = records(ws) {
-        for (i, id) in names
-            .iter()
-            .filter(|n| !n.ends_with(".pending"))
-            .enumerate()
-        {
-            if let Ok(file) = location(ws, id)
-                && let Ok(meta) = fs::metadata(&file)
-            {
-                size += meta.len();
-                if i >= 40 || size > MAX {
-                    let _ = fs::remove_file(file);
-                }
-            }
+    for (i, id) in records(ws)?
+        .iter()
+        .filter(|id| !id.ends_with(".pending"))
+        .enumerate()
+    {
+        let file = location(ws, id)?;
+        size += fs::metadata(&file).map_err(|e| e.to_string())?.len();
+        if i >= 40 || size > MAX {
+            fs::remove_file(&file).map_err(|e| format!("{} · {e}", file.display()))?;
         }
     }
+    Ok(())
+}
+
+pub fn finish(ws: &Workspace, path: PathBuf, success: bool) -> Result<()> {
+    // Never discard a journal that might still be needed for recovery.
+    if !success {
+        return Err(format!(
+            "警告 · 已保留待恢复的历史记录 · {}",
+            path.display()
+        ));
+    }
+    let completed = path.with_extension("").with_extension("json");
+    let archive = || -> std::io::Result<()> {
+        if completed.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(&path, completed)
+    };
+    archive().map_err(|e| {
+        format!(
+            "警告 · 更改已保存，历史记录归档失败 · {e}。请保留并检查 {}",
+            path.display()
+        )
+    })?;
+    prune(ws).map_err(|e| format!("警告 · 历史记录已保存，但清理旧记录失败 · {e}"))
 }
 pub fn restore(ws: &Workspace, plan: &mut Plan, id: &str) -> Result<()> {
     let record = read(ws, id)?;

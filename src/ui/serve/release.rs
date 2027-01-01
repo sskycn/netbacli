@@ -1,5 +1,9 @@
 //! Open a complete release without loading source files or UI distribution assets.
-use super::{ssr::Renderer, stamp::Stamp};
+use super::{
+    snapshot::{Cache, Snapshot},
+    ssr::Renderer,
+    stamp::Stamp,
+};
 use netbaui_compiler::{FileRecord, ProjectOptions, SsrManifest, UI_VERSION, valid_base};
 use serde::Deserialize;
 use serde_json::Value;
@@ -7,15 +11,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Cursor, Read, Seek, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Instant,
 };
 
 const MANIFEST: &str = "netbaui-manifest.json";
-const SITE_CACHE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_CACHED_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,12 +63,20 @@ pub(super) struct Asset {
     pub gzip: Option<Variant>,
 }
 
+#[derive(Default)]
+struct Verified {
+    stamp: Option<Stamp>,
+    body: Weak<Snapshot>,
+}
+
 pub(super) struct Variant {
     path: PathBuf,
     pub etag: String,
     pub bytes: usize,
-    verified: Mutex<Option<Stamp>>,
-    body: Option<Arc<[u8]>>,
+    verified: Mutex<Verified>,
+    #[cfg(test)]
+    verifications: std::sync::atomic::AtomicUsize,
+    cache: Option<Arc<Cache>>,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -106,20 +116,32 @@ impl Variant {
     }
 
     pub fn response_body(&self, send: bool) -> io::Result<Box<dyn Read + Send>> {
+        // Only requests for this representation wait. Open after waiting so
+        // a replacement during another request cannot hit a stale stamp.
+        let mut state = self.verified.lock().unwrap();
         let input = self.open()?;
         let stamp = Stamp::read(&input);
-        if send && self.body.is_none() {
-            // Uncached GETs must still serve the exact verified snapshot.
-            let mut body = tempfile::spooled_tempfile(1024 * 1024);
-            self.verify_from(input, stamp, &mut body, None)?;
-            body.rewind()?;
-            return Ok(Box::new(body));
-        }
-        if !stamp.as_ref().is_some_and(Stamp::reusable) || *self.verified.lock().unwrap() != stamp {
+        let reusable = stamp.filter(Stamp::reusable);
+        let mut body = state.body.upgrade();
+        if send && body.is_none() {
+            let cache = self
+                .cache
+                .as_deref()
+                .ok_or_else(|| io::Error::other("No response cache"))?;
+            let snapshot = cache.capture(self.bytes, |output| {
+                self.verify_from(input, stamp, output, None)
+            })?;
+            state.body = Arc::downgrade(&snapshot);
+            state.stamp = reusable;
+            body = Some(snapshot);
+        } else if reusable.is_none() || state.stamp != reusable {
+            // The manifest digest binds the snapshot to the exact bytes.
+            // A changed or unreliable stamp always requires a fresh digest.
             self.verify_from(input, stamp, &mut io::sink(), None)?;
+            state.stamp = reusable;
         }
-        if send && let Some(body) = &self.body {
-            return Ok(Box::new(Cursor::new(Arc::clone(body))));
+        if send && let Some(body) = body {
+            return Ok(body.reader());
         }
         Ok(Box::new(io::empty()))
     }
@@ -130,9 +152,19 @@ impl Variant {
         output: &mut dyn Write,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
+        self.copy_with_stamp(output, deadline).map(|_| ())
+    }
+
+    fn copy_with_stamp(
+        &self,
+        output: &mut dyn Write,
+        deadline: Option<Instant>,
+    ) -> io::Result<Option<Stamp>> {
         let input = self.open()?;
         let stamp = Stamp::read(&input);
-        self.verify_from(input, stamp, output, deadline)
+        let reusable = stamp.filter(Stamp::reusable);
+        self.verify_from(input, stamp, output, deadline)?;
+        Ok(reusable)
     }
 
     fn verify_from(
@@ -142,7 +174,9 @@ impl Variant {
         output: &mut dyn Write,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
-        let reusable = stamp.filter(Stamp::reusable);
+        #[cfg(test)]
+        self.verifications
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut digest = Sha256::new();
         let mut buf = [0; 32768];
         let mut remaining = self.bytes;
@@ -170,14 +204,14 @@ impl Variant {
         {
             return Err(mismatch());
         }
-        *self.verified.lock().unwrap() = reusable;
         Ok(())
     }
 
-    fn cache_body(&mut self, bytes: Vec<u8>, budget: &mut usize) {
-        if !bytes.is_empty() && bytes.len() <= *budget && bytes.len() <= MAX_CACHED_BODY {
-            *budget -= bytes.len();
-            self.body = Some(bytes.into());
+    fn cache_body(&mut self, bytes: Vec<u8>) {
+        if let Some(cache) = &self.cache
+            && cache.preload(bytes.len())
+        {
+            self.verified.get_mut().unwrap().body = Arc::downgrade(&cache.insert(bytes));
         }
     }
 
@@ -185,7 +219,7 @@ impl Variant {
         root: &Path,
         record: &FileRecord,
         page: Option<&mut Vec<u8>>,
-        cache_budget: &mut usize,
+        cache: Option<&Arc<Cache>>,
         deadline: Option<Instant>,
     ) -> Result<Self, String> {
         let name = &record.path;
@@ -199,24 +233,30 @@ impl Variant {
             path: root.join(name),
             etag: format!("\"{}\"", record.hash),
             bytes: record.bytes,
-            verified: Mutex::new(None),
-            body: None,
+            verified: Mutex::default(),
+            #[cfg(test)]
+            verifications: Default::default(),
+            cache: cache.cloned(),
         };
         let mut cached = Vec::new();
         let mut sink = io::sink();
         let output: &mut dyn Write = match page {
             Some(bytes) => bytes,
-            None if record.bytes <= *cache_budget && record.bytes <= MAX_CACHED_BODY => &mut cached,
+            None if cache.is_some_and(|c| c.preload(record.bytes)) => {
+                cached.reserve_exact(record.bytes);
+                &mut cached
+            }
             None => &mut sink,
         };
-        file.copy_verified(output, deadline).map_err(|e| {
+        let verified = file.copy_with_stamp(output, deadline).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 format!("NB8003 {e} while verifying {name}")
             } else {
                 format!("{e} for {name}. Run netba ui build --manifest again.")
             }
         })?;
-        file.cache_body(cached, cache_budget);
+        file.verified.get_mut().unwrap().stamp = verified;
+        file.cache_body(cached);
         Ok(file)
     }
 }
@@ -328,7 +368,7 @@ impl Site {
         let mut files = HashMap::new();
         // Only a running server retains response bodies. One site budget
         // covers identity, Brotli and gzip combined.
-        let mut cache_budget = if verify_only { 0 } else { SITE_CACHE_BYTES };
+        let cache = (!verify_only).then(|| Arc::new(Cache::default()));
         for file in release.files {
             let inspect = pages.remove(file.path.as_str()) && marked.contains_key(&file.path);
             let mut bytes = Vec::new();
@@ -336,7 +376,7 @@ impl Site {
                 &root,
                 &file,
                 inspect.then_some(&mut bytes),
-                &mut cache_budget,
+                cache.as_ref(),
                 deadline,
             )?;
             if inspect {
@@ -345,7 +385,7 @@ impl Site {
                 if routes.is_some() {
                     templates.insert(file.path.clone(), plan);
                 } else {
-                    original.cache_body(bytes, &mut cache_budget);
+                    original.cache_body(bytes);
                 }
             }
             if files
@@ -382,7 +422,7 @@ impl Site {
                         &root,
                         &variant,
                         None,
-                        &mut cache_budget,
+                        cache.as_ref(),
                         deadline,
                     )?)
                     .is_some()
@@ -476,7 +516,14 @@ mod tests {
         for verify_only in [true, false] {
             let site = Site::load(options.clone(), None, verify_only, None).unwrap();
             assert_eq!(
-                site.files["index.html"].original.body.is_some(),
+                site.files["index.html"]
+                    .original
+                    .verified
+                    .lock()
+                    .unwrap()
+                    .body
+                    .upgrade()
+                    .is_some(),
                 !verify_only
             );
         }
@@ -520,7 +567,8 @@ mod tests {
                 fs::hard_link(&path, root.join("alias")).unwrap();
                 assert!(!Stamp::read(&File::open(&path).unwrap()).unwrap().reusable());
             }
-            let variant = Variant::verify(&root, &record, None, &mut 3, None).unwrap();
+            let variant =
+                Variant::verify(&root, &record, None, Some(&Arc::default()), None).unwrap();
             assert_eq!(
                 variant
                     .copy_verified(&mut Swap(path.clone(), directory), None)
@@ -537,28 +585,89 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let path = root.join("site.css");
-        let bytes = vec![b'a'; 1024 * 1024 + 1];
-        let record = FileRecord {
-            path: "site.css".into(),
-            bytes: bytes.len(),
-            hash: hex_digest(&Sha256::digest(&bytes)),
-        };
-        let mut budget = bytes.len();
-        for cache in [true, false] {
+        for (size, preloaded) in [(1024 * 1024 + 1, true), (17 * 1024 * 1024, false)] {
+            let bytes = vec![b'a'; size];
+            let record = FileRecord {
+                path: "site.css".into(),
+                bytes: bytes.len(),
+                hash: hex_digest(&Sha256::digest(&bytes)),
+            };
             fs::write(&path, &bytes).unwrap();
-            let variant = Variant::verify(&root, &record, None, &mut budget, None).unwrap();
-            assert_eq!(variant.body.is_some(), cache);
-            assert_eq!(budget, 0);
+            let variant =
+                Variant::verify(&root, &record, None, Some(&Arc::default()), None).unwrap();
+            assert_eq!(
+                variant.verified.lock().unwrap().body.upgrade().is_some(),
+                preloaded
+            );
+            variant.response_body(false).unwrap();
+            assert_eq!(
+                variant.verified.lock().unwrap().body.upgrade().is_some(),
+                preloaded
+            );
             let mut body = variant.response_body(true).unwrap();
+            let mut other = variant.response_body(true).unwrap();
+            let mut head = [0; 10];
+            other.read_exact(&mut head).unwrap();
+            assert_eq!(&head, &bytes[..10]);
             fs::write(&path, vec![b'b'; bytes.len()]).unwrap();
             let mut sent = vec![];
             body.read_to_end(&mut sent).unwrap();
             assert_eq!(sent, bytes);
+            sent.clear();
+            other.read_to_end(&mut sent).unwrap();
+            assert_eq!(sent, bytes[10..]);
             assert!(variant.response_body(true).is_err());
             assert!(variant.response_body(false).is_err());
             assert!(variant.copy_verified(&mut io::sink(), None).is_err());
             fs::remove_file(&path).unwrap();
             assert!(variant.response_body(false).is_err());
         }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn large_gets_share_one_verified_snapshot() {
+        use std::{
+            sync::{Barrier, atomic::Ordering},
+            thread,
+            time::Duration,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let bytes = vec![42; 9 * 1024 * 1024];
+        let record = FileRecord {
+            path: "large.bin".into(),
+            bytes: bytes.len(),
+            hash: hex_digest(&Sha256::digest(&bytes)),
+        };
+        fs::write(root.join(&record.path), &bytes).unwrap();
+        let file = Variant::verify(&root, &record, None, Some(&Arc::default()), None).unwrap();
+        // The stamp must be outside the filesystem's last clock tick.
+        thread::sleep(Duration::from_millis(1050));
+        file.verifications.store(0, Ordering::Relaxed);
+        let start = Instant::now();
+        let barrier = Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..3 {
+                        let mut body = file.response_body(true).unwrap();
+                        let mut buf = [0; 32768];
+                        for chunk in bytes.chunks(buf.len()) {
+                            body.read_exact(&mut buf[..chunk.len()]).unwrap();
+                            assert_eq!(&buf[..chunk.len()], chunk);
+                        }
+                        assert_eq!(body.read(&mut buf).unwrap(), 0);
+                    }
+                });
+            }
+        });
+        let count = file.verifications.load(Ordering::Relaxed);
+        eprintln!(
+            "12 x 9 MiB GET, 4 readers: {:?}, {count} source verifications",
+            start.elapsed()
+        );
+        assert_eq!(count, 1);
     }
 }

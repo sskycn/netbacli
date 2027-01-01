@@ -48,7 +48,6 @@ pub fn parse(args: Vec<String>, options: &mut ProjectOptions) -> Result<OpenApi,
             "--ui-root" => options.ui_root = Some(value()?.into()),
             "--expect" => parsed.expect = Some(value()?),
             _ if inline.is_some() => return Err(format!("Invalid option {flag}")),
-            "--json" => (),
             "--menu" => parsed.menu = true,
             "--list" | "--check" | "--write" => {
                 if parsed.mode != Mode::Preview {

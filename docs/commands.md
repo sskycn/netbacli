@@ -42,7 +42,7 @@ If the history journal cannot be created, no source changes are written. A compl
 
 On Windows, Linux and macOS, `release` and `package` refuse to replace an existing destination, even if it appears during the build. Treat each release as immutable. Before returning a static file or a 304 response, `serve` verifies the selected representation against its manifest. A mismatch returns HTTP 500 with `Cache-Control: no-store` and no ETag. Restore the verified file or restart the server with a new release.
 
-`serve` caches up to 32 MiB of verified response bodies per site, with an 8 MiB limit per representation. GET, HEAD and conditional requests check the opened file's identity and timestamps. Changed or uncertain metadata triggers full verification. Uncached GET requests always verify the bytes they send.
+`serve` retains up to 32 MiB in memory and 128 MiB in temporary files per site. It preloads individual bodies up to 8 MiB. On demand, responses up to 16 MiB use memory and larger responses use private files. Active readers keep their own snapshots through eviction. GET, HEAD and conditional requests check the opened file's identity and timestamps. Changed or uncertain metadata triggers full verification.
 
 `deploy` and `rollback` accept `--connect-timeout SECONDS` (SSH connection, default 15) and `--timeout SECONDS` (total, default 300). Use positive whole seconds. Verification, staging, tar and SSH share the total budget. If SSH times out, check the remote `current` link before retrying. The switch may already have completed.
 
@@ -58,6 +58,8 @@ netba openapi api.yaml --menu --write --expect REVIEWED_HASH
 netba openapi api.yaml --menu --check --json
 netba upgrade --check --json
 ```
+
+Place `--json`, `--help` (`-h`) and `--version` (`-v`) before or after the command. Supply `--json` only once. Arguments after `--` stay literal. Closing a pipe preserves the command status. Other stdout errors are reported on stderr and return 1.
 
 Inspect the plan and replace REVIEWED_HASH with its planHash before writing. Review again if the inputs change. Status 0 indicates success, 1 failure and 2 pending OpenAPI or upgrade changes. Diagnostics retain their NB codes, one-based positions and UTF-16 columns. `--json` preserves command-specific payloads. Development and watch sessions emit one JSON object per event, with an event name and applicable url, report, message or error fields. Editor sessions, Cargo directives and long-running release servers use their own text protocols. `--quiet` suppresses normal text, preserving errors and requested JSON. `--verbose` adds command and working directory details to stderr. The two switches conflict.
 

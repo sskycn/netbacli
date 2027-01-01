@@ -5,11 +5,23 @@ fn quiet() -> bool {
     QUIET.get().copied().unwrap_or(false)
 }
 macro_rules! outln {
-    ($($arg:tt)*) => {{ if !crate::quiet(){std::println!($($arg)*);} }};
+    ($($arg:tt)*) => {{
+        if !crate::quiet() && !crate::output::failed() {
+            use std::io::Write as _;
+            let _ = writeln!(crate::output::stdout(), $($arg)*);
+        }
+    }};
+}
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
 }
 mod cli;
 mod manager;
 mod openapi;
+mod output;
 mod studio;
 mod ui;
 
@@ -52,32 +64,44 @@ Unprefixed project commands such as netba build and netba check are also support
   -h, --help      Show help
   -v, --version   Print the CLI version";
 
-fn run(args: &[String], json: bool) -> Result<ExitCode, String> {
+fn run(args: &[String], mut flags: cli::Globals) -> Result<ExitCode, String> {
     use ui::Group;
+    let json = flags.json;
+    if flags.duplicate_json {
+        let sub = match args.first().map(String::as_str) {
+            Some("ui" | "studio") => &args[1..],
+            _ => args,
+        };
+        if cli::command_index(sub)
+            .is_some_and(|i| matches!(sub[i].as_str(), "openapi" | "generate"))
+        {
+            return ui::write_report(
+                netba_tools::openapi_failure("Duplicate --json".into())?,
+                true,
+            );
+        }
+        return Err("NB5002 Duplicate or conflicting option --json".into());
+    }
     // Hard links or renamed copies can replace legacy entry points without
     // installing, locating or launching a second program.
     if let Some(bin) = env::args_os().next() {
         match Path::new(&bin).file_stem().and_then(|s| s.to_str()) {
-            Some("netbastudio") => return ui::run(Group::StudioAlias, args),
-            Some("netbaui-rs") => return ui::run(Group::UiAlias, args),
+            Some("netbastudio") => return ui::run(Group::StudioAlias, args, flags),
+            Some("netbaui-rs") => return ui::run(Group::UiAlias, args, flags),
             _ => {}
         }
     }
     let command = args.first().map(String::as_str);
-    if command == Some("help")
-        && (args.len() == 2 || args.len() == 3 && json)
-        && !args[1].starts_with('-')
-    {
-        let mut subject = vec![args[1].clone(), "--help".into()];
-        if json {
-            subject.push("--json".into());
-        }
-        return run(&subject, json);
+    if command == Some("help") && args.len() == 2 && !args[1].starts_with('-') {
+        flags.help = true;
+        return run(&args[1..], flags);
     }
-    if let Some(name) = command
-        && manager::registered_command(name)
+    let manager = command.is_some_and(manager::registered_command);
+    if manager
+        || command.is_none()
+        || matches!(command, Some("help" | "version")) && args.len() == 1
     {
-        if args.get(1).is_some_and(|v| v == "--help" || v == "-h") {
+        if flags.help || command == Some("help") || command.is_none() && !flags.version && !json {
             if json {
                 outln!("{}", serde_json::json!({"help":HELP}));
             } else {
@@ -85,43 +109,33 @@ fn run(args: &[String], json: bool) -> Result<ExitCode, String> {
             }
             return Ok(ExitCode::SUCCESS);
         }
-        return manager::run(args).map_err(|e| format!("NB5002 {name}: {e}"));
-    }
-    if matches!(
-        command,
-        Some("version" | "--version" | "-v" | "help" | "--help" | "-h")
-    ) && args.len() == 2
-        && json
-    {
-        if matches!(command, Some("help" | "--help" | "-h")) {
-            outln!("{}", serde_json::json!({"help":HELP}));
-        } else {
-            outln!(
-                "{}",
-                serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"ui":netbaui_compiler::UI_VERSION})
-            );
+        if flags.version || command == Some("version") {
+            if json {
+                outln!(
+                    "{}",
+                    serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"ui":netbaui_compiler::UI_VERSION})
+                );
+            } else {
+                outln!("{}", env!("CARGO_PKG_VERSION"));
+            }
+            return Ok(ExitCode::SUCCESS);
         }
-        return Ok(ExitCode::SUCCESS);
+        if let Some(name) = command {
+            return manager::run(args, json).map_err(|e| format!("NB5002 {name}: {e}"));
+        }
     }
     match command {
-        None | Some("-h" | "--help" | "help") if args.len() <= 1 => {
-            outln!("{HELP}");
-        }
-        Some("version" | "-v" | "--version") if args.len() == 1 => {
-            outln!("{}", env!("CARGO_PKG_VERSION"))
-        }
-        Some("ui") => return ui::run(Group::Ui, &args[1..]),
+        Some("ui") => ui::run(Group::Ui, &args[1..], flags),
         Some("studio")
             if args.len() == 1 || args[1].starts_with("--config") || args[1] == "--reload" =>
         {
             let mut session = vec!["dev".into()];
             session.extend_from_slice(&args[1..]);
-            return ui::run(Group::Studio, &session);
+            ui::run(Group::Studio, &session, flags)
         }
-        Some("studio") => return ui::run(Group::Studio, &args[1..]),
-        _ => return ui::run(Group::Shortcut, args),
+        Some("studio") => ui::run(Group::Studio, &args[1..], flags),
+        _ => ui::run(Group::Shortcut, args, flags),
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
@@ -129,62 +143,41 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|s| s.into_string())
         .collect::<Result<Vec<_>, _>>();
-    let Ok(args) = args else {
-        eprintln!("NB5002 Expected UTF-8 arguments");
+    let Ok(mut args) = args else {
+        errln!("NB5002 Expected UTF-8 arguments");
         return ExitCode::FAILURE;
     };
-    let mut quiet = false;
-    let mut verbose = false;
-    let mut literal = false;
-    let mut args = args;
-    args.retain(|arg| {
-        if literal {
-            return true;
-        }
-        match arg.as_str() {
-            "--" => literal = true,
-            "--quiet" => {
-                quiet = true;
-                return false;
-            }
-            "--verbose" => {
-                verbose = true;
-                return false;
-            }
-            _ => (),
-        }
-        true
-    });
-    // Keep forwarded arguments literal. Leading JSON must stay on our side
-    // of the terminator, including when dispatching to the OpenAPI parser.
-    if args.first().is_some_and(|s| s == "--json") && args.len() > 1 {
-        let end = args.iter().position(|s| s == "--").unwrap_or(args.len());
-        args[..end].rotate_left(1);
-    }
-    let json = cli::structured(&args);
+    let flags = cli::Globals::take(&mut args);
+    let cli::Globals {
+        quiet,
+        verbose,
+        json,
+        ..
+    } = flags;
     let _ = QUIET.set(quiet && !json);
     let result = if quiet && verbose {
         Err("NB5002 Choose --quiet or --verbose".into())
     } else {
         if verbose {
-            eprintln!(
+            errln!(
                 "netba {} · {} · {}",
                 env!("CARGO_PKG_VERSION"),
                 args.first().map_or("help", String::as_str),
                 env::current_dir().unwrap_or_default().display()
             );
         }
-        run(&args, json)
+        run(&args, flags)
     };
-    result.unwrap_or_else(|message| {
+    let code = result.unwrap_or_else(|message| {
         let mut error = ToolReport::failure(message.clone());
-        if json {
+        if json && !output::failed() {
             if ui::is_release(&args) {
                 error.data = serde_json::json!({"error": diagnostic::Issue::new(message, "error", "NB8003")});
             }
-            let _ = error.write_to(true, io::stdout().lock(), io::sink());
+            let _ = error.write_to(true, output::stdout(), io::sink());
         }
         let _ = error.write_to(false, io::sink(), io::stderr().lock());
         ExitCode::from(error.status.exit_code())
-    })
+    });
+    output::finish(code)
 }

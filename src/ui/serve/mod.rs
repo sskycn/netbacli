@@ -1,6 +1,7 @@
 //! Read-only release server. Editing and watching stay in dev.
 pub(crate) mod deploy;
 mod release;
+mod snapshot;
 mod ssr;
 mod stamp;
 
@@ -167,7 +168,7 @@ fn render(site: &Site, job: Job) {
             .boxed(),
         Err(status) => page_error(site, &job.request, status),
     };
-    eprintln!(
+    errln!(
         "SSR {} {} {}ms",
         renderer.pattern(job.index),
         response.status_code().0,
@@ -334,7 +335,11 @@ pub fn run(
     }
     drop(jobs);
     outln!("http://{}{}", server.server_addr(), site.base);
-    let result = rx.recv().map_err(|e| e.to_string())?;
+    let result = if crate::output::failed() {
+        Ok(())
+    } else {
+        rx.recv().map_err(|e| e.to_string())?
+    };
     running.store(false, Ordering::Release);
     for _ in 0..STATIC_WORKERS {
         server.unblock();

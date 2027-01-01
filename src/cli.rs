@@ -85,20 +85,52 @@ pub enum Action {
     },
     Projects(PathBuf),
     Help,
-    Version,
 }
 
 pub struct Invocation {
     pub options: ProjectOptions,
     pub action: Action,
-    pub json: bool,
 }
 
-/// Ignore literal positional values after the option terminator.
-pub fn structured(args: &[String]) -> bool {
-    args.iter()
-        .take_while(|s| s.as_str() != "--")
-        .any(|s| s == "--json")
+/// Strip process options exactly once. Everything after the first
+/// terminator belongs to the subcommand or delegated product.
+#[derive(Default, Clone, Copy)]
+pub struct Globals {
+    pub json: bool,
+    pub duplicate_json: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+    pub help: bool,
+    pub version: bool,
+}
+
+impl Globals {
+    pub fn take(args: &mut Vec<String>) -> Self {
+        let mut flags = Self::default();
+        let mut literal = false;
+        args.retain(|arg| {
+            if literal {
+                return true;
+            }
+            match arg.as_str() {
+                "--" => {
+                    literal = true;
+                    return true;
+                }
+                "--json" => {
+                    flags.duplicate_json = flags.json;
+                    flags.json = true;
+                }
+                "--quiet" => flags.quiet = true,
+                "--verbose" => flags.verbose = true,
+                "-h" | "--help" => flags.help = true,
+                "-v" | "--version" => flags.version = true,
+                _ => return true,
+            }
+            false
+        });
+        flags
+    }
 }
 
 pub fn split_option(arg: &str) -> (&str, Option<&str>) {
@@ -125,6 +157,7 @@ pub fn parse(
     args: impl IntoIterator<Item = String>,
     allow_empty_base: bool,
     native_command: Option<&str>,
+    json: bool,
 ) -> Result<Invocation, String> {
     let mut args = args.into_iter().peekable();
     let mut options = ProjectOptions::default();
@@ -136,7 +169,6 @@ pub fn parse(
     let mut check = false;
     let mut deep = false;
     let mut upgrade = Upgrade::default();
-    let mut json = false;
     let mut seen = HashSet::new();
     let mut insert = |name: &str, value: Value| {
         options.overrides.insert(name.into(), value);
@@ -147,29 +179,14 @@ pub fn parse(
             break;
         }
         if arg == "openapi" && positional.is_empty() {
-            if json || reload || no_studio || template.is_some() || check {
+            if reload || no_studio || template.is_some() || check {
                 return Err("NB5002 Invalid openapi options".into());
             }
-            let args: Vec<_> = args.collect();
-            let flags = || args.iter().take_while(|v| *v != "--");
-            let help = flags().any(|v| matches!(v.as_str(), "-h" | "--help"));
-            let structured = structured(&args) && !help;
-            let action = if help {
-                Action::Report(ToolReport {
-                    output: vec![openapi::HELP.into()],
-                    ..Default::default()
-                })
-            } else {
-                match openapi::parse(args, &mut options) {
-                    Ok(request) => Action::Tool(Command::OpenApi(request)),
-                    Err(message) => Action::Report(netba_tools::openapi_failure(message)?),
-                }
+            let action = match openapi::parse(args.collect(), &mut options) {
+                Ok(request) => Action::Tool(Command::OpenApi(request)),
+                Err(message) => Action::Report(netba_tools::openapi_failure(message)?),
             };
-            return Ok(Invocation {
-                options,
-                action,
-                json: structured,
-            });
+            return Ok(Invocation { options, action });
         }
         if !arg.starts_with('-') {
             positional.push(arg);
@@ -189,23 +206,8 @@ pub fn parse(
                 .map_err(|e| format!("NB5002 {e}"))
         };
         match key {
-            "-h" | "--help" if inline.is_none() => {
-                return Ok(Invocation {
-                    options,
-                    action: Action::Help,
-                    json: false,
-                });
-            }
-            "-v" | "--version" if inline.is_none() => {
-                return Ok(Invocation {
-                    options,
-                    action: Action::Version,
-                    json: false,
-                });
-            }
             "--reload" if inline.is_none() => reload = true,
             "--no-studio" if inline.is_none() => no_studio = true,
-            "--json" if inline.is_none() => json = true,
             "--write"
                 if inline.is_none()
                     && positional
@@ -311,7 +313,6 @@ pub fn parse(
         return Ok(Invocation {
             options,
             action: Action::Native(native),
-            json,
         });
     }
     if let Some(name @ ("content" | "publish" | "upgrade")) = mode {
@@ -339,7 +340,6 @@ pub fn parse(
         return Ok(Invocation {
             options,
             action: Action::Tool(task),
-            json,
         });
     }
     if matches!(mode, Some("clean" | "doctor"))
@@ -357,7 +357,6 @@ pub fn parse(
         return Ok(Invocation {
             options,
             action: Action::Tool(task),
-            json,
         });
     }
     if check {
@@ -367,13 +366,12 @@ pub fn parse(
         return Err("NB5002 --template is only valid with init".into());
     }
     let Some(command) = positional.first().map(String::as_str) else {
-        if !seen.is_empty() {
+        if json || !seen.is_empty() {
             return Err("NB5002 Missing command".into());
         }
         return Ok(Invocation {
             options,
             action: Action::Help,
-            json: false,
         });
     };
     if json
@@ -406,7 +404,6 @@ pub fn parse(
             return Ok(Invocation {
                 options,
                 action: Action::Projects(positional[1].clone().into()),
-                json,
             });
         }
         "watch" | "dev" if positional.len() == 1 && options.output.is_none() => {
@@ -418,7 +415,6 @@ pub fn parse(
                     reload,
                     editor: serve && !no_studio,
                 },
-                json,
             });
         }
         "build" if positional.len() == 1 => Command::Build,
@@ -429,6 +425,5 @@ pub fn parse(
     Ok(Invocation {
         options,
         action: Action::Tool(request),
-        json,
     })
 }

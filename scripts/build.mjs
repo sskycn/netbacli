@@ -1,8 +1,8 @@
 // A standalone kit contains only netba and the matching runtime. An optional
 // distribution can bundle a separately built Studio process.
 import {execFileSync} from 'node:child_process';
-import {createHash} from 'node:crypto';
-import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {bin, directory, editor, extract, layout, publish, recover, sha, suffix} from './package.mjs';
+import {copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -11,21 +11,19 @@ const flags = process.argv.slice(2);
 if (flags.some(flag => !['--headless', '--pack'].includes(flag))) {
   throw Error('Usage: node scripts/build.mjs [--headless] [--pack]');
 }
-const host = flags.includes('--headless') ? undefined : process.env.NETBA_STUDIO_BIN;
+const headless = flags.includes('--headless');
+const pack = flags.includes('--pack');
+const host = headless ? undefined : process.env.NETBA_STUDIO_BIN;
 const studio = Boolean(host);
-const out = flags.includes('--headless') ? 'kit-headless' : 'kit';
-const suffix = process.platform === 'win32' ? '.exe' : '';
-const bin = 'netba' + suffix;
+const out = directory(headless);
 const target = resolve(process.env.CARGO_TARGET_DIR || 'target', 'release');
-const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
-const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+recover(headless);
 const work = mkdtempSync(resolve('.kit-'));
-const stage = join(work, 'package');
-const old = join(work, 'previous');
+const next = join(work, 'next');
+const stage = join(next, out);
 try {
   execFileSync('cargo', ['build', '--locked', '--release', '--bin', 'netba', '--example', 'runtime'], {stdio: 'inherit'});
-  mkdirSync(stage);
-  const editor = 'netba-studio-host' + suffix;
+  mkdirSync(stage, {recursive: true});
   if (studio) copyFileSync(host, join(stage, editor));
   const cli = join(stage, bin);
   copyFileSync(join(target, bin), cli);
@@ -42,30 +40,21 @@ try {
   const manifest = {name: 'netbacli', version, studio, platform: process.platform,
     arch: process.arch, ui: run('ui', '--version'), binarySha256: sha(cli)};
   writeFileSync(join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-  if (existsSync(out)) {
-    if (readJson(join(out, 'manifest.json')).name !== 'netbacli' || !existsSync(join(out, bin))) {
-      throw Error('Refusing to replace an unrelated directory: ' + out);
-    }
-    renameSync(out, old);
-  }
-  try {
-    renameSync(stage, out);
-  } catch (error) {
-    if (existsSync(old)) renameSync(old, out);
-    throw error;
-  }
-  console.log('Built', resolve(out, bin));
-  if (flags.includes('--pack')) {
-    mkdirSync('artifacts', {recursive: true});
-    const filename = ['netba', version, process.platform, process.arch, ...studio ? ['studio'] : flags.includes('--headless') ? ['headless'] : []].join('-') + '.tar.gz';
-    const archive = resolve('artifacts', filename);
-    execFileSync('tar', ['-czf', archive, '-C', out, bin, 'ui', 'manifest.json', ...studio ? [editor] : []], {
+  const {filename, files} = layout(headless, manifest);
+  if (pack) {
+    const archive = join(next, 'artifacts', filename);
+    mkdirSync(join(next, 'artifacts'));
+    execFileSync('tar', ['-czf', archive, '-C', stage, ...files], {
       env: {...process.env, COPYFILE_DISABLE: '1'}, stdio: 'inherit',
     });
-    writeFileSync(archive + '.sha256', sha(archive) + '  ' + filename + '\n');
-    console.log('Packed', archive);
+    writeFileSync(archive + '.sha256', sha(archive) + '  ' + filename + '\n', {flush: true});
+    const extracted = join(work, 'verify');
+    mkdirSync(extracted);
+    extract(archive, headless, manifest, stage, extracted);
   }
+  publish(next, headless, manifest, pack);
+  console.log('Built', resolve(out, bin));
+  if (pack) console.log('Packed', resolve('artifacts', filename));
 } finally {
-  // Preserve the previous kit if replacing it and restoring it both failed.
-  if (!existsSync(old) || existsSync(join(out, bin))) rmSync(work, {recursive: true, force: true});
+  rmSync(work, {recursive: true, force: true});
 }

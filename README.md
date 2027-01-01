@@ -39,9 +39,13 @@ cargo clippy --locked --release --workspace --all-features --all-targets -- -D w
 cargo test --locked --release --workspace --all-features
 node scripts/build.mjs --pack
 node scripts/check-package.mjs
+node scripts/build.mjs --headless --pack
+node scripts/check-package.mjs --headless
 node --test tests/*.test.mjs
 ```
 
-The build stages a new kit, tests it with an empty PATH and replaces the generated `kit/` on success. Archives and checksums go to `artifacts/`. A raw Cargo binary needs a matching runtime via `--ui-root`. Set `NETBA_STUDIO_BIN` during packaging to bundle an independently built editor. The legacy `--headless` option always builds a standalone `kit-headless/`.
+The build stages a new kit, tests it with an empty PATH and replaces the generated `kit/` on success. Archives and checksums go to `artifacts/`. A raw Cargo binary needs a matching runtime via `--ui-root`. Set `NETBA_STUDIO_BIN` during packaging to bundle an independently built editor. Use `node scripts/check-package.mjs --studio` to require the bundled editor. The legacy `--headless` option always builds a standalone `kit-headless/`.
+
+With `--pack`, the build verifies the staged archive and its SHA-256 file before replacing the kit and archive pair. If interrupted, rerun the build or package check with the same variant. Keep the hidden `.kit-*.pending` directory until recovery completes.
 
 See the [command reference](docs/commands.md) for product registration, compatibility and automation. The first version registers existing local programs and delegates management actions. It does not download or remove product software.

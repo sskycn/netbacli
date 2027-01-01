@@ -1,21 +1,27 @@
 // Install a packed kit in a fresh location and exercise it without PATH.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import {bin, directory, extract, layout, readJson, recover} from './package.mjs';
+import {fileURLToPath} from 'node:url';
 import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 
-const kit = JSON.parse(readFileSync('kit/manifest.json'));
-const filename = ['netba',kit.version,kit.platform,kit.arch,...kit.studio?['studio']:[]].join('-')+'.tar.gz';
-const file = resolve('artifacts',filename);
-const sha = path => createHash('sha256').update(readFileSync(path)).digest('hex');
-assert.equal(readFileSync(file+'.sha256','utf8').trim(),sha(file)+'  '+filename);
+process.chdir(fileURLToPath(new URL('../', import.meta.url)));
+const flags = process.argv.slice(2);
+if (flags.length > 1 || flags.some(flag => !['--headless', '--studio'].includes(flag))) {
+  throw Error('Usage: node scripts/check-package.mjs [--headless | --studio]');
+}
+const headless = flags.includes('--headless');
+recover(headless);
+const out = directory(headless);
+const kit = readJson(join(out, 'manifest.json'));
+if (flags.includes('--studio')) assert.equal(kit.studio, true);
+const file = resolve('artifacts', layout(headless, kit).filename);
 const cwd = mkdtempSync(join(tmpdir(),'netba-install-'));
 try {
-  execFileSync('tar',['-xzf',file,'-C',cwd]);
-  const cli = join(cwd,process.platform==='win32'?'netba.exe':'netba');
-  assert.equal(sha(cli),kit.binarySha256);
+  extract(file, headless, kit, out, cwd);
+  const cli = join(cwd, bin);
   const run = (...args) => execFileSync(cli,args,{cwd,env:{...process.env,PATH:''},encoding:'utf8'});
   assert.equal(JSON.parse(run('doctor','--json')).ok,true);
   run('new','demo');

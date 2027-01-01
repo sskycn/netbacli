@@ -116,7 +116,7 @@ pub fn run(mut options: ProjectOptions) -> Result<(), String> {
         .build_once(BuildRequest::Full)
         .map_err(|e| e.to_string())?;
     for warning in &result.warnings {
-        eprintln!("{warning}");
+        errln!("{warning}");
     }
     let code = index(&result.manifest, &base);
     if previous.as_deref() != Some(code.as_bytes()) {

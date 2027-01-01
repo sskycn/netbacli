@@ -1088,3 +1088,144 @@ fn concurrent_article_edit_after_source_writes_aborts_publication() {
         assert!(fs::read_to_string(article).unwrap().contains("Concurrent"));
     }
 }
+
+#[test]
+fn global_flags_are_independent_of_command_position() {
+    let kit = Kit::new();
+    fs::write(kit.file("teams.json"), include_str!("fixtures/teams.json")).unwrap();
+    for prefix in [
+        &["ui", "openapi"][..],
+        &["studio", "openapi"],
+        &["generate", "openapi"],
+        &["openapi"],
+    ] {
+        let args = [prefix, &["--list", "teams.json"]].concat();
+        let expected = kit.json(&[args.as_slice(), &["--json"]].concat(), 0);
+        for i in 0..=args.len() {
+            let mut flags = args.clone();
+            flags.insert(i, "--json");
+            assert_eq!(kit.json(&flags, 0), expected, "{flags:?}");
+            flags.push("--json");
+            assert_eq!(kit.json(&flags, 1)["status"], "blocked");
+        }
+    }
+    for args in [
+        &["list", "--json", "--help"][..],
+        &["--json", "info", "db", "-h"],
+        &["--help", "install", "--json"],
+    ] {
+        assert_eq!(kit.json(args, 0), kit.json(&["help", "--json"], 0));
+    }
+    for args in [
+        &["status", "--json", "db", "--version"][..],
+        &["--json", "--version", "info"],
+        &["install", "-v", "--json"],
+    ] {
+        assert_eq!(kit.json(args, 0), kit.json(&["version", "--json"], 0));
+    }
+    for group in ["ui", "studio"] {
+        let help = kit.run(&[group, "openapi", "--help"]);
+        assert_eq!(
+            kit.json(&[group, "--json", "-h", "openapi"], 0)["help"],
+            help.trim_end()
+        );
+        let version = kit.run(&[group, "openapi", "--version"]);
+        assert_eq!(
+            kit.json(&[group, "--json", "openapi", "--version"], 0)["version"],
+            version.trim_end()
+        );
+    }
+    for args in [
+        &["list", "--json", "--json"][..],
+        &["--json", "build", "--json"],
+        &["--json", "--help", "--json"],
+    ] {
+        assert_eq!(kit.json(args, 1)["error"]["code"], "NB5002");
+    }
+    fs::write(kit.file("--json"), include_str!("fixtures/teams.json")).unwrap();
+    assert_eq!(
+        kit.json(&["ui", "--json", "openapi", "--list", "--", "--json"], 0)["status"],
+        "listed"
+    );
+    assert!(
+        kit.invoke("netba", &["list", "--", "--help", "--json"], 1)
+            .stdout
+            .is_empty()
+    );
+}
+
+#[test]
+fn stdout_errors_preserve_status_and_never_panic() {
+    use std::{io::pipe, process::Stdio};
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    fs::write(kit.file("teams.json"), include_str!("fixtures/teams.json")).unwrap();
+    for (args, code) in [
+        (&["--help"][..], 0),
+        (&["ui", "--version"], 0),
+        (&["list", "--json"], 0),
+        (&["doctor", "--json"], 0),
+        (&["openapi", "teams.json", "--check", "--json"], 2),
+        (&["build", "--bad", "--json"], 1),
+        (&["watch", "--json"], 0),
+    ] {
+        let (reader, writer) = pipe().unwrap();
+        drop(reader);
+        let child = kit
+            .command("netba")
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let result = finish_with_timeout(child);
+        assert_eq!(result.status.code(), Some(code), "{args:?}: {result:?}");
+        if code != 1 {
+            assert!(result.stderr.is_empty(), "{args:?}: {result:?}");
+        } else {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("NB5002"));
+        }
+    }
+    // A read-only descriptor is a deterministic non-pipe output failure.
+    for args in [
+        &["--version"][..],
+        &["doctor", "--json"],
+        &["list", "--json"],
+    ] {
+        let readonly = fs::File::open(kit.file("teams.json")).unwrap();
+        let result = kit
+            .command("netba")
+            .args(args)
+            .stdout(readonly)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("stdout") && !stderr.contains("panicked"),
+            "{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn service_terminator_preserves_all_forwarded_flags() {
+    let kit = Kit::new();
+    let descriptor = serde_json::json!({"schema":1,"name":"example","version":"1",
+        "executable":"/bin/sh","actions":{"status":["-c","printf '%s\\n' \"$@\"","service"]}});
+    fs::write(kit.file("service.json"), descriptor.to_string()).unwrap();
+    kit.run(&["install", "service.json"]);
+    let forwarded = [
+        "--help",
+        "--version",
+        "-h",
+        "--quiet",
+        "--verbose",
+        "--json",
+        "--json",
+        "--",
+    ];
+    let args = [&["status", "example", "--"][..], &forwarded].concat();
+    assert_eq!(kit.run(&args), format!("{}\n", forwarded.join("\n")));
+}

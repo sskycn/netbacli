@@ -77,7 +77,8 @@ pub fn is_release(args: &[String]) -> bool {
     )
 }
 
-pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
+pub fn run(group: Group, args: &[String], globals: cli::Globals) -> Result<ExitCode, String> {
+    let json = globals.json;
     let studio = matches!(group, Group::Studio | Group::StudioAlias);
     let mut args = std::borrow::Cow::Borrowed(args);
     let index = cli::command_index(&args);
@@ -100,27 +101,24 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
     }
     let command = index.map(|i| args[i].as_str());
     let flags = || args.iter().take_while(|v| *v != "--");
-    let show_help = flags().any(|v| matches!(v.as_str(), "--help" | "-h"));
-    if cli::structured(&args)
-        && (show_help || flags().any(|v| matches!(v.as_str(), "--version" | "-v")))
-    {
-        if show_help {
-            let text = match command {
-                Some("openapi" | "generate") => crate::openapi::HELP.replace(
-                    "netbastudio",
-                    if studio { "netba studio" } else { "netba ui" },
-                ),
-                Some("serve" | "preview") if !studio => serve::HELP.to_owned(),
-                _ => help(group),
-            };
+    if globals.help {
+        let text = match command {
+            Some("openapi" | "generate") => crate::openapi::HELP.replacen(
+                "netbastudio",
+                match group {
+                    Group::StudioAlias => "netbastudio",
+                    Group::Studio => "netba studio",
+                    _ => "netba ui",
+                },
+                1,
+            ),
+            Some("serve" | "preview") if !studio => serve::HELP.to_owned(),
+            _ => help(group),
+        };
+        if json {
             outln!("{}", serde_json::json!({"help":text}));
         } else {
-            let version = if matches!(group, Group::Ui | Group::UiAlias) {
-                UI_VERSION
-            } else {
-                env!("CARGO_PKG_VERSION")
-            };
-            outln!("{}", serde_json::json!({"version":version}));
+            outln!("{text}");
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -139,10 +137,23 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
             _ => {}
         }
     }
+    if globals.version {
+        let version = if native_command.is_some() || matches!(group, Group::Ui | Group::UiAlias) {
+            UI_VERSION
+        } else {
+            env!("CARGO_PKG_VERSION")
+        };
+        if json {
+            outln!("{}", serde_json::json!({"version":version}));
+        } else {
+            outln!("{version}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let allow_empty_base = native_command.is_some()
         || !studio && matches!(command, Some("build" | "check" | "test" | "watch" | "dev"));
-    let request =
-        cli::parse(args.iter().cloned(), allow_empty_base, native_command).map_err(|message| {
+    let request = cli::parse(args.iter().cloned(), allow_empty_base, native_command, json)
+        .map_err(|message| {
             if let Some(reason) = message.strip_suffix(cli::HELP) {
                 format!("{reason}{}", help(group))
             } else {
@@ -153,32 +164,23 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
     let options = request.options;
     match request.action {
         Action::Native(native) => {
-            return native::run(native, options, request.json, group == Group::UiAlias);
-        }
-        Action::Help if matches!(native_command, Some("serve" | "preview")) => {
-            outln!("{}", serve::HELP)
+            return native::run(native, options, json, group == Group::UiAlias);
         }
         Action::Help => outln!("{}", help(group)),
-        Action::Version
-            if native_command.is_some() || matches!(group, Group::Ui | Group::UiAlias) =>
-        {
-            outln!("{UI_VERSION}")
-        }
-        Action::Version => outln!("{}", env!("CARGO_PKG_VERSION")),
         Action::Projects(path) => return crate::studio::open(options, Some(path), false),
         Action::Develop {
             editor: true,
             reload,
             ..
         } if studio => {
-            if request.json {
+            if json {
                 return Err(
                     "NB5002 An interactive editor cannot stream JSON. Use netba dev --json".into(),
                 );
             }
             return crate::studio::open(options, None, reload);
         }
-        Action::Develop { serve, reload, .. } => develop(options, serve, reload, request.json)?,
+        Action::Develop { serve, reload, .. } => develop(options, serve, reload, json)?,
         // The standalone compiler can scaffold without an installed runtime.
         Action::Tool(Command::Init {
             directory,
@@ -194,48 +196,37 @@ pub fn run(group: Group, args: &[String]) -> Result<ExitCode, String> {
             let result = netbaui_compiler::Project::production(options)
                 .and_then(|p| p.build_once(netbaui_compiler::BuildRequest::Full));
             match result {
-                Ok(build) if request.json => outln!("{}", serde_json::json!(build)),
+                Ok(build) if json => outln!("{}", serde_json::json!(build)),
                 Ok(build) => report(&build),
-                Err(error) if request.json => {
+                Err(error) if json => {
                     outln!("{}", serde_json::json!({"error":error}));
                     return Ok(ExitCode::FAILURE);
                 }
                 Err(error) => return Err(error.to_string()),
             }
         }
-        Action::Tool(command) => return write_report(execute(options, command)?, request.json),
-        Action::Report(mut report) => {
-            // Only adapt usage text. Keep versioned reports and diagnostics intact.
-            if group != Group::StudioAlias
-                && let [line] = report.output.as_mut_slice()
-                && line.starts_with("netbastudio openapi ")
-            {
-                *line = line.replacen(
-                    "netbastudio",
-                    if group == Group::Studio {
-                        "netba studio"
-                    } else {
-                        "netba ui"
-                    },
-                    1,
-                );
-            }
-            return write_report(report, request.json);
-        }
+        Action::Tool(command) => return write_report(execute(options, command)?, json),
+        Action::Report(report) => return write_report(report, json),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_report(report: ToolReport, json: bool) -> Result<ExitCode, String> {
-    if crate::quiet() {
-        return report
-            .write_to(false, io::sink(), io::stderr().lock())
-            .map(|_| ExitCode::from(report.status.exit_code()))
-            .map_err(|e| e.to_string());
+pub(super) fn write_report(report: ToolReport, json: bool) -> Result<ExitCode, String> {
+    let result = if crate::quiet() {
+        report.write_to(false, io::sink(), io::stderr().lock())
+    } else {
+        report.write_to(json, crate::output::stdout(), io::stderr().lock())
+    };
+    if let Err(error) = result {
+        if !crate::output::failed() {
+            return Err(error.to_string());
+        }
+        if !json {
+            for line in &report.diagnostics {
+                errln!("{line}");
+            }
+        }
     }
-    report
-        .write_to(json, io::stdout().lock(), io::stderr().lock())
-        .map_err(|e| e.to_string())?;
     Ok(ExitCode::from(report.status.exit_code()))
 }
 
@@ -251,6 +242,7 @@ fn develop(
         Development::watch(&mut options)?
     };
     let stop = session.sender();
+    let closed = stop.clone();
     ctrlc::set_handler(move || {
         let _ = stop.send(Message::Stop);
     })
@@ -267,14 +259,17 @@ fn develop(
                 Event::Request(()) => return Ok(()),
             };
             outln!("{line}");
-            return Ok(());
+        } else {
+            match event {
+                Event::Preview(url) => outln!("{url}"),
+                Event::Warning(message) => errln!("{message}"),
+                Event::Built(Ok(report)) => self::report(report),
+                Event::Built(Err(error)) => errln!("{error}"),
+                _ => (),
+            }
         }
-        match event {
-            Event::Preview(url) => outln!("{url}"),
-            Event::Warning(message) => eprintln!("{message}"),
-            Event::Built(Ok(report)) => self::report(report),
-            Event::Built(Err(error)) => eprintln!("{error}"),
-            _ => (),
+        if crate::output::failed() {
+            let _ = closed.send(Message::Stop);
         }
         Ok(())
     })
@@ -282,7 +277,7 @@ fn develop(
 
 fn report(result: &BuildReport) {
     for warning in &result.warnings {
-        eprintln!("{warning}");
+        errln!("{warning}");
     }
     outln!(
         "Verified {} pages, compiled {}",
@@ -297,7 +292,10 @@ fn bridge(args: &[String]) -> Result<ExitCode, String> {
     if args[0] == "__node_api" {
         outln!("{api}");
     } else if args.get(1) == Some(&api) {
-        netbaui_compiler::run_bridge(io::stdin().lock(), io::stdout().lock())?;
+        let result = netbaui_compiler::run_bridge(io::stdin().lock(), crate::output::stdout());
+        if !crate::output::failed() {
+            result?;
+        }
     } else {
         return Err(format!("NB5003 Expected NetbaUI Node API {api}"));
     }

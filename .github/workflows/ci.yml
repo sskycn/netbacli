@@ -31,9 +31,12 @@ jobs:
       - run: cargo clippy --release --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --release --locked --workspace --all-features
       - run: cargo test --release --locked -p netba-compiler --no-default-features
+      - run: node --test tests/package.test.mjs
       - run: node scripts/build.mjs --pack
       - run: node --test tests/options.test.mjs tests/sessions.test.mjs
       - run: node scripts/check-package.mjs
+      - run: node scripts/build.mjs --headless --pack
+      - run: node scripts/check-package.mjs --headless
       - if: runner.os == 'Linux'
         run: sh tests/activation.sh
       - uses: actions/upload-artifact@v4

@@ -77,10 +77,11 @@ pub fn run(args: &[String], json: bool) -> io::Result<ExitCode> {
         ("uninstall", [name]) => vec![registry.unregister(name)?],
         (verb, [name]) if ACTIONS.contains(&verb) => {
             let mut command = registry.get(name)?.command(verb)?;
-            command.args(extra);
             if json {
                 command.arg("--json");
             }
+            // Forwarded arguments can contain the product's own terminator.
+            command.args(extra);
             return launch(command);
         }
         _ => {

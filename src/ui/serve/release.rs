@@ -122,7 +122,7 @@ impl Variant {
         let input = self.open()?;
         let stamp = Stamp::read(&input);
         let reusable = stamp.filter(Stamp::reusable);
-        let mut body = state.body.upgrade();
+        let body = state.body.upgrade();
         if send && body.is_none() {
             let cache = self
                 .cache
@@ -133,14 +133,16 @@ impl Variant {
             })?;
             state.body = Arc::downgrade(&snapshot);
             state.stamp = reusable;
-            body = Some(snapshot);
-        } else if reusable.is_none() || state.stamp != reusable {
+            return Ok(snapshot.reader());
+        }
+        if reusable.is_none() || state.stamp != reusable {
             // The manifest digest binds the snapshot to the exact bytes.
             // A changed or unreliable stamp always requires a fresh digest.
             self.verify_from(input, stamp, &mut io::sink(), None)?;
             state.stamp = reusable;
         }
         if send && let Some(body) = body {
+            body.touch();
             return Ok(body.reader());
         }
         Ok(Box::new(io::empty()))
@@ -641,7 +643,8 @@ mod tests {
             hash: hex_digest(&Sha256::digest(&bytes)),
         };
         fs::write(root.join(&record.path), &bytes).unwrap();
-        let file = Variant::verify(&root, &record, None, Some(&Arc::default()), None).unwrap();
+        let cache = Arc::new(Cache::default());
+        let file = Variant::verify(&root, &record, None, Some(&cache), None).unwrap();
         // The stamp must be outside the filesystem's last clock tick.
         thread::sleep(Duration::from_millis(1050));
         file.verifications.store(0, Ordering::Relaxed);
@@ -669,5 +672,27 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(count, 1);
+
+        // Revisit a hot resource during three full scans of cold entries.
+        // Count actual source reads instead of imposing a timing threshold.
+        file.verifications.store(0, Ordering::Relaxed);
+        let start = Instant::now();
+        for _ in 0..24 {
+            for i in 0..64 {
+                cache.insert(vec![i]);
+            }
+            let mut first = [0];
+            file.response_body(true)
+                .unwrap()
+                .read_exact(&mut first)
+                .unwrap();
+            assert_eq!(first, [42]);
+        }
+        let misses = file.verifications.load(Ordering::Relaxed);
+        eprintln!(
+            "24 hot GETs among 1536 cold inserts: {:?}, {misses} rechecks",
+            start.elapsed()
+        );
+        assert_eq!(misses, 0);
     }
 }

@@ -42,7 +42,7 @@ If the history journal cannot be created, no source changes are written. A compl
 
 On Windows, Linux and macOS, `release` and `package` refuse to replace an existing destination, even if it appears during the build. Treat each release as immutable. Before returning a static file or a 304 response, `serve` verifies the selected representation against its manifest. A mismatch returns HTTP 500 with `Cache-Control: no-store` and no ETag. Restore the verified file or restart the server with a new release.
 
-`serve` retains up to 32 MiB in memory and 128 MiB in temporary files per site. It preloads individual bodies up to 8 MiB. On demand, responses up to 16 MiB use memory and larger responses use private files. Active readers keep their own snapshots through eviction. GET, HEAD and conditional requests check the opened file's identity and timestamps. Changed or uncertain metadata triggers full verification.
+`serve` retains up to 32 MiB in memory and 128 MiB in temporary files per site. It preloads individual bodies up to 8 MiB. On demand, responses up to 16 MiB use memory and larger responses use private files. CLOCK eviction gives recently reused responses a second chance. Active readers keep their own snapshots through eviction. GET, HEAD and conditional requests check the opened file's identity and timestamps. Changed or uncertain metadata triggers full verification.
 
 `deploy` and `rollback` accept `--connect-timeout SECONDS` (SSH connection, default 15) and `--timeout SECONDS` (total, default 300). Use positive whole seconds. Verification, staging, tar and SSH share the total budget. If SSH times out, check the remote `current` link before retrying. The switch may already have completed.
 
@@ -85,4 +85,4 @@ Install creates a registration and update replaces an existing one. Uninstall re
 
 Registration, updates and removal take an exclusive lock on `products/.lock`. Product lookups and listing share a read lock when the file exists. The OS releases the lock when the process exits. Leave the file in place, including after the last uninstall.
 
-Only declared start, stop, restart, status and logs actions can run. Literal arguments after `--` go directly to the program without a shell. The program controls output and exit status and must implement `--json` if requested. Download, package signing and system service installation remain future product-specific work.
+Only declared start, stop, restart, status and logs actions can run. The CLI passes `--json` after the registered action and before forwarded arguments. For example, `netba logs db --json -- --tail 30 -- access` runs the configured program with `logs --json --tail 30 -- access`. Arguments after the first `--` go directly to the program without a shell. The program controls output and exit status and must implement `--json` if requested. Download, package signing and system service installation remain future product-specific work.

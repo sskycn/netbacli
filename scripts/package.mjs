@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
 
 export const suffix = process.platform === 'win32' ? '.exe' : '';
@@ -10,7 +10,23 @@ export const bin = 'netba' + suffix;
 export const editor = 'netba-studio-host' + suffix;
 export const directory = headless => headless ? 'kit-headless' : 'kit';
 export const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
-export const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+
+// All package I/O is synchronous. Reuse the same scratch space even when
+// hashing every file of a large installation.
+const chunk = Buffer.allocUnsafe(64 * 1024);
+export function sha(file) {
+  const hash = createHash('sha256');
+  const fd = openSync(file, 'r');
+  try {
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n === 0) return hash.digest('hex');
+      hash.update(chunk.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export function layout(headless, manifest) {
   const {version, platform, arch, studio} = manifest;
@@ -34,18 +50,11 @@ export function extract(archive, headless, manifest, kit, cwd) {
   assert.deepEqual(readdirSync(cwd).sort(), files.sort());
   assert.deepEqual(readJson(join(cwd, 'manifest.json')), manifest);
   assert.equal(sha(join(cwd, bin)), manifest.binarySha256);
-  const runtime = root => readdirSync(join(root, 'ui'), {recursive: true}).sort();
-  const entries = runtime(kit);
-  assert.deepEqual(runtime(cwd), entries);
-  for (const name of entries) {
-    const path = join('ui', name);
-    if (lstatSync(join(kit, path)).isFile()) assert.equal(sha(join(cwd, path)), sha(join(kit, path)), path);
-  }
+  checkContents(join(cwd, 'ui'), inventory(join(kit, 'ui')));
   if (manifest.studio) assert.equal(sha(join(cwd, editor)), sha(join(kit, editor)));
 }
 
-// Publish the directory and its optional pair of files as one recoverable
-// operation. A rename to the fixed journal path also excludes a second writer.
+// Keep the journal and its backups together across interrupted renames.
 const journal = headless => resolve(headless ? '.kit-headless.pending' : '.kit-normal.pending');
 
 function targets(headless, {manifest, pack}) {
@@ -65,70 +74,139 @@ function retire(pending) {
   }
 }
 
+const stat = path => lstatSync(path, {bigint: true, throwIfNoEntry: false});
+
 function identity(path) {
-  const info = lstatSync(path, {bigint: true});
-  return [info.dev, info.ino, info.size, info.mtimeNs].join('/');
+  const info = stat(path);
+  if (info?.isDirectory()) return [info.dev, info.ino].join('/');
+  if (info?.isFile()) return [info.dev, info.ino, info.size, info.mtimeNs].join('/');
+  throw Error('Missing or invalid package target: ' + path);
 }
 
-function rollback(pending, paths, staged) {
-  // A missing staged entry means it reached the public name. Move it back
-  // first so a second interruption can resume the same rollback safely.
-  for (const path of paths.toReversed()) {
-    const next = join(pending, path);
-    if (!existsSync(next)) {
-      assert.equal(identity(path), staged[path], 'Preserving changed package target: ' + path);
-      renameSync(path, next);
+// Directory timestamps do not describe changes to descendants. Record empty
+// directories too and never follow a link into another tree.
+function inventory(root) {
+  const entries = [];
+  function visit(relative) {
+    const path = join(root, relative);
+    const info = stat(path);
+    if (info?.isFile() && relative) {
+      entries.push([relative, sha(path)]);
+    } else if (info?.isDirectory()) {
+      if (relative) entries.push([relative, null]);
+      for (const name of readdirSync(path).sort()) visit(join(relative, name));
+    } else {
+      throw Error('Invalid package entry: ' + path);
     }
   }
+  visit('');
+  return entries;
+}
+
+function checkContents(path, files) {
+  if (!Array.isArray(files)) throw Error('Missing kit inventory. Preserving ' + path + ' for manual recovery');
+  const current = new Map(inventory(path));
+  for (const [name, digest] of files) {
+    if (!current.has(name)) throw Error('Missing entry: ' + name);
+    if (current.get(name) !== digest) throw Error('Modified entry: ' + name);
+    current.delete(name);
+  }
+  if (current.size) throw Error('Added entry: ' + current.keys().next().value);
+}
+
+function rollback(pending, paths, plan) {
+  // First check every target, including files moved back to the journal
+  // during a previous interrupted rollback. Never partially undo a conflict.
+  const installed = [];
+  const backups = [];
   for (const path of paths) {
+    const next = join(pending, path);
     const old = join(pending, 'previous', path);
-    if (existsSync(old)) {
-      if (existsSync(path)) throw Error('Occupied package target: ' + path);
-      renameSync(old, path);
+    const staged = stat(next) !== undefined;
+    const source = staged ? next : path;
+    try {
+      if (path === paths[0]) checkContents(source, plan.files);
+      if (identity(source) !== plan.staged[path]) throw Error('File identity differs');
+      if (stat(old)) {
+        if (staged && stat(path)) throw Error('Occupied package target');
+        backups.push(path);
+      }
+    } catch (error) {
+      throw Error('Preserving changed package target: ' + path + '. ' + error.message + '. Backups: ' + pending);
     }
+    if (!staged) installed.push(path);
+  }
+  for (const path of installed.toReversed()) renameSync(path, join(pending, path));
+  // Catch edits through open handles or between the preflight and rename
+  // before discarding any tree. A second recovery will check it again.
+  if (installed.includes(paths[0])) {
+    try {
+      checkContents(join(pending, paths[0]), plan.files);
+    } catch (error) {
+      // Put the changed tree and its companion files back where the user
+      // left them, without displacing any new arrivals.
+      for (const path of installed) {
+        if (!stat(path)) renameSync(join(pending, path), path);
+      }
+      throw Error('Preserving changed package target: ' + paths[0] + '. ' + error.message + '. Backups: ' + pending);
+    }
+  }
+  for (const path of backups) {
+    if (stat(path)) throw Error('Occupied package target: ' + path);
+    renameSync(join(pending, 'previous', path), path);
   }
   retire(pending);
 }
 
-export function recover(headless) {
-  const pending = journal(headless);
-  if (!existsSync(pending)) return;
-  assert.ok(lstatSync(pending).isDirectory());
-  const plan = readJson(join(pending, 'plan.json'));
-  // Claim a dead owner's recovery once. If recovery itself was killed,
-  // follow its owner record. A competing live owner must finish first.
-  let owner = plan.pid;
-  const claim = join(pending, randomUUID());
-  for (;;) {
-    assert.ok(Number.isSafeInteger(owner) && owner > 0);
-    try {
-      process.kill(owner, 0);
-      throw Error('Another kit publication is in progress');
-    } catch (error) {
-      if (error.code !== 'ESRCH') throw error;
-    }
-    const lock = join(pending, 'recover-' + owner);
-    writeFileSync(claim, String(process.pid));
-    try {
-      linkSync(claim, lock);
-      break;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      owner = readJson(lock);
-    }
+// Node's built-in SQLite VFS supplies synchronous, cross-platform file locks.
+// No tables or data are written. Keep the empty lock file outside the renamed
+// journal so the OS releases ownership even on an uncatchable termination.
+export function withPackageLock(headless, operation) {
+  const locks = resolve('.kit-locks');
+  mkdirSync(locks, {recursive: true});
+  const path = join(locks, directory(headless));
+  const info = stat(path);
+  if (!stat(locks).isDirectory() || (info && (!info.isFile() || info.nlink !== 1n))) {
+    throw Error('Invalid kit lock: ' + path);
   }
-  assert.deepEqual(readJson(join(pending, 'plan.json')), plan);
-  rollback(pending, targets(headless, plan), plan.staged);
+  const sqlite = process.getBuiltinModule('node:sqlite');
+  if (!sqlite) throw Error('Packaging requires a Node.js build with node:sqlite enabled');
+  const lock = new sqlite.DatabaseSync(path);
+  try {
+    try {
+      lock.exec('PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
+    } catch (error) {
+      if (error.errcode === 5) throw Error('Another kit publication is in progress');
+      throw error;
+    }
+    const pending = journal(headless);
+    const journalInfo = stat(pending);
+    if (journalInfo) {
+      assert.ok(journalInfo.isDirectory());
+      const plan = readJson(join(pending, 'plan.json'));
+      rollback(pending, targets(headless, plan), plan);
+    }
+    return operation();
+  } finally {
+    lock.close();
+  }
+}
+
+export function recover(headless) {
+  if (stat(journal(headless))) withPackageLock(headless, () => {});
 }
 
 export function publish(next, headless, manifest, pack) {
-  const pending = journal(headless);
-  const plan = {pid: process.pid, manifest, pack};
+  const plan = {manifest, pack, files: inventory(join(next, directory(headless)))};
   const paths = targets(headless, plan);
   plan.staged = Object.fromEntries(paths.map(path => [path, identity(join(next, path))]));
   mkdirSync(join(next, 'previous', 'artifacts'), {recursive: true});
   if (pack) mkdirSync('artifacts', {recursive: true});
   writeFileSync(join(next, 'plan.json'), JSON.stringify(plan), {flush: true});
+  withPackageLock(headless, () => install(next, journal(headless), paths, plan));
+}
+
+function install(next, pending, paths, plan) {
   renameSync(next, pending);
   try {
     const out = paths[0];
@@ -146,7 +224,7 @@ export function publish(next, headless, manifest, pack) {
     for (const path of paths) renameSync(join(pending, path), path);
     retire(pending);
   } catch (error) {
-    rollback(pending, paths, plan.staged);
+    rollback(pending, paths, plan);
     throw error;
   }
 }

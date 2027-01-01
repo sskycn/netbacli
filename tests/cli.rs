@@ -1228,4 +1228,15 @@ fn service_terminator_preserves_all_forwarded_flags() {
     ];
     let args = [&["status", "example", "--"][..], &forwarded].concat();
     assert_eq!(kit.run(&args), format!("{}\n", forwarded.join("\n")));
+
+    // The second terminator belongs to the product. Its literal arguments
+    // must not swallow the manager's own JSON switch.
+    let extra = ["user", "--", "--help", "--json", "last"];
+    for prefix in [
+        ["--json", "status", "example", "--"],
+        ["status", "example", "--json", "--"],
+    ] {
+        let args = [prefix.as_slice(), &extra].concat();
+        assert_eq!(kit.run(&args), format!("--json\n{}\n", extra.join("\n")));
+    }
 }

@@ -29,7 +29,7 @@ netba ui serve
 
 ## 构建和验证
 
-使用 Rust 1.100.0、Node.js 22 或 24 和 tar。首次构建需下载 Cargo.lock 中的依赖。Node 仅用于打包和测试。单独使用 `cargo build` 生成的程序时，通过 `--ui-root` 指定匹配的运行库。
+使用 Rust 1.100.0、启用了内置 `node:sqlite` 的 Node.js 22 或 24，以及 tar。首次构建需下载 Cargo.lock 中的依赖。Node 仅用于打包和测试。单独使用 `cargo build` 生成的程序时，通过 `--ui-root` 指定匹配的运行库。
 
 ```sh
 cargo fmt --all --check
@@ -44,6 +44,6 @@ node --test tests/*.test.mjs
 
 构建脚本先验证一个临时项目，成功后替换生成的 kit/。归档与 SHA-256 文件位于 artifacts/。兼容参数 `--headless` 生成 kit-headless/。安装可视化编辑器时，将独立发布的 netba-studio-host 放在 netba 旁边，或设置绝对路径 NETBA_STUDIO_BIN。打包时设置该变量可生成组合包，用 `node scripts/check-package.mjs --studio` 可明确要求包内包含编辑器。
 
-使用 `--pack` 时，构建脚本会先验证暂存的压缩包和 SHA-256 文件，再替换安装目录和成对产物。进程中断后，使用相同版本选项重新运行构建或校验脚本即可触发恢复。恢复完成前请保留隐藏目录 `.kit-*.pending`。
+使用 `--pack` 时，构建脚本会先验证暂存的压缩包和 SHA-256 文件，再替换安装目录和成对产物。进程中断后，使用相同版本选项重新运行构建或校验脚本即可触发恢复。打包和校验使用 `.kit-locks/` 下的独占文件锁，请保留锁文件。回滚前会核对目录清单及文件摘要。若安装内容已变化或旧记录没有清单，请保留安装目录及 `.kit-*.pending/previous/` 中的备份，人工核对后再处理。
 
 产品管理第一版登记已安装的本地软件，支持查询、版本登记更新和转发服务命令。[命令手册](docs/commands.zh-CN.md)给出了描述文件格式和限制。

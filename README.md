@@ -31,7 +31,7 @@ For visual editing, install the matching [Netba Studio](https://github.com/sskyc
 
 ## Build and verify
 
-Use Rust 1.100.0, Node.js 22 or 24 and tar. The initial build fetches dependencies from the Cargo lockfile. Packaging and tests use Node built-ins. From this repository run
+Use Rust 1.100.0, Node.js 22 or 24 with the built-in `node:sqlite` enabled, and tar. The initial build fetches dependencies from the Cargo lockfile. Packaging and tests use Node built-ins. From this repository run
 
 ```sh
 cargo fmt --all --check
@@ -46,6 +46,6 @@ node --test tests/*.test.mjs
 
 The build stages a new kit, tests it with an empty PATH and replaces the generated `kit/` on success. Archives and checksums go to `artifacts/`. A raw Cargo binary needs a matching runtime via `--ui-root`. Set `NETBA_STUDIO_BIN` during packaging to bundle an independently built editor. Use `node scripts/check-package.mjs --studio` to require the bundled editor. The legacy `--headless` option always builds a standalone `kit-headless/`.
 
-With `--pack`, the build verifies the staged archive and its SHA-256 file before replacing the kit and archive pair. If interrupted, rerun the build or package check with the same variant. Keep the hidden `.kit-*.pending` directory until recovery completes.
+With `--pack`, the build verifies the staged archive and its SHA-256 file before replacing the kit and archive pair. If interrupted, rerun the build or package check with the same variant. Packaging and verification take an exclusive file lock in `.kit-locks/`. Leave those files in place. Recovery checks the directory listing and file digests before rolling back. If the installed tree changed or the journal predates these checks, keep the installation and `.kit-*.pending/previous/` backups for manual review.
 
 See the [command reference](docs/commands.md) for product registration, compatibility and automation. The first version registers existing local programs and delegates management actions. It does not download or remove product software.

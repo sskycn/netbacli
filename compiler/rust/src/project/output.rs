@@ -540,7 +540,8 @@ pub(super) fn publish(
                 let reuse = current.is_some()
                     && current.as_ref() == last.and_then(|p| p.verified.get(*name));
                 if !reuse
-                    && !paths::matches_bytes(&dest, item.data.as_ref(), &mut buffer)
+                    && !fs::File::open(&dest)
+                        .and_then(|file| paths::matches_bytes(file, &item.data, &mut buffer))
                         .map_err(|_| conflict(name))?
                 {
                     return Err(conflict(name));
@@ -548,7 +549,10 @@ pub(super) fn publish(
                 if let Some(current) = current {
                     snapshots.insert((*name).clone(), current);
                 }
-            } else if paths::file_digest(&dest, &mut buffer).map_err(|_| conflict(name))? != *saved
+            } else if fs::File::open(&dest)
+                .and_then(|file| paths::file_digest(file, &mut buffer))
+                .map_err(|_| conflict(name))?
+                != *saved
             {
                 // Every replacement and retirement must verify the old bytes.
                 return Err(conflict(name));

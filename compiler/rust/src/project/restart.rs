@@ -5,7 +5,52 @@ use super::{BuildReport, Config, Files, Manifest, chunks, digest, paths};
 use crate::html::Location;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+// Large cache hits read every input and every output. Split each pass in
+// two, retaining input-before-output ordering and a bounded buffer per reader.
+fn matches_files<'a>(
+    root: &Path,
+    mut files: impl Iterator<Item = (&'a String, &'a String)> + Clone + Send,
+    buffer: &mut [u8],
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let valid = AtomicBool::new(true);
+    let check = |items: &mut dyn Iterator<Item = (&'a String, &'a String)>, buffer: &mut [u8]| {
+        let at = Location::project();
+        for (name, hash) in items {
+            if !valid.load(Ordering::Relaxed) {
+                break;
+            }
+            if !paths::regular(root, name, &at)
+                .is_ok_and(|(file, _)| paths::file_digest(file, buffer).as_ref().ok() == Some(hash))
+            {
+                valid.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+    };
+    if let Some(len @ 64..) = files.size_hint().1 {
+        // Clone only the iterator cursor. The filtered output iterator may
+        // contain one fewer item when the manifest was already verified.
+        let mid = len / 2;
+        let left = files.clone().take(mid);
+        files.nth(mid - 1);
+        let mut scratch = vec![0; paths::VERIFY_BUFFER];
+        let mut halves = [
+            (left, buffer),
+            (files.take(len - mid), scratch.as_mut_slice()),
+        ];
+        let (a, b) = halves.split_at_mut(1);
+        super::together(a, b, |(items, buffer)| check(items, buffer));
+    } else {
+        check(&mut files, buffer);
+    }
+    valid.into_inner()
+}
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Inputs {
@@ -18,15 +63,8 @@ pub(crate) struct Inputs {
 impl Inputs {
     pub(super) fn current(&self, cfg: &Config, buffer: &mut [u8]) -> bool {
         !self.inconsistent
-            && [(&cfg.src, &self.source), (&cfg.dist, &self.ui)]
-                .into_iter()
-                .all(|(root, names)| {
-                    names.iter().all(|(name, hash)| {
-                        paths::regular(root, name, &Location::project()).is_ok_and(|(path, _)| {
-                            paths::file_digest(&path, buffer).as_ref().ok() == Some(hash)
-                        })
-                    })
-                })
+            && matches_files(&cfg.src, self.source.iter(), buffer)
+            && matches_files(&cfg.dist, self.ui.iter(), buffer)
     }
 
     pub fn record(&mut self, name: &str, hash: String) {
@@ -164,12 +202,12 @@ impl Saved {
         }
         let mut buffer = vec![0; paths::VERIFY_BUFFER];
         self.graph.inputs.current(cfg, &mut buffer).then_some(())?;
-        for (name, hash) in &self.files {
-            if !cfg.settings.manifest || name != "netbaui-manifest.json" {
-                let (path, _) = paths::regular(&self.root, name, &Location::project()).ok()?;
-                (paths::file_digest(&path, &mut buffer).ok()? == *hash).then_some(())?;
-            }
-        }
+        let manifest_read = cfg.settings.manifest;
+        let outputs = self
+            .files
+            .iter()
+            .filter(|(name, _)| !manifest_read || *name != "netbaui-manifest.json");
+        matches_files(&self.root, outputs, &mut buffer).then_some(())?;
         Some(BuildReport {
             manifest,
             rebuilt: Vec::new(),

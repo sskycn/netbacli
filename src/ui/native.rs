@@ -1,7 +1,7 @@
 //! Execute compiler and release commands outside Studio's shared tool API.
 use super::{UI_HELP, analyze, embed, serve};
 use crate::cli::Native;
-use netba_tools::{Command, ProjectOptions, execute};
+use netba_tools::{Command, ProjectOptions};
 use std::process::ExitCode;
 
 pub fn run(
@@ -39,7 +39,7 @@ pub fn run(
         }
         ["compile", input] => {
             options.input = Some(input.into());
-            return super::write_report(execute(options, Command::Build)?, json);
+            return super::run_tool(options, Command::Build, json);
         }
         ["analyze"] | ["build"] => {
             // Match the legacy build path for custom component distributions.

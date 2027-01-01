@@ -65,34 +65,68 @@ pub fn read(root: &Path, name: &str, at: &Location) -> CompileResult<Vec<u8>> {
     read_input(root, name, at).map(|(bytes, _)| bytes)
 }
 
+/// Open a canonical regular file in a single kernel path walk. A miss
+/// (including older kernels) leaves the caller's portable checks in charge.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn try_open_regular(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    #[cfg(target_os = "macos")]
+    let fd = {
+        let fd = rustix::fs::open(path, flags | OFlags::NOFOLLOW_ANY, Mode::empty()).ok()?;
+        // Retain exact spelling on case-insensitive volumes. A hard link
+        // may also be reported under a different name.
+        if rustix::fs::getpath(&fd).ok()?.as_bytes() != path.as_os_str().as_encoded_bytes() {
+            return None;
+        }
+        fd
+    };
+    #[cfg(target_os = "linux")]
+    let fd = {
+        use rustix::fs::{CWD, ResolveFlags, openat2};
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?
+    };
+    let file = fs::File::from(fd);
+    let info = file.metadata().ok()?;
+    info.is_file().then_some((file, info))
+}
+
 pub(super) fn regular(
     root: &Path,
     name: &str,
     at: &Location,
-) -> CompileResult<(PathBuf, fs::Metadata)> {
+) -> CompileResult<(fs::File, fs::Metadata)> {
     if !safe_name(name) {
         return Err(at.error("NB2003", "Path must stay inside the resource root"));
     }
     let file = root.join(name);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(opened) = try_open_regular(&file) {
+        return Ok(opened);
+    }
     let missing = || at.error("NB2001", format!("Missing local file {name}"));
     let actual = fs::canonicalize(&file).map_err(|_| missing())?;
-    if actual == file
-        && let Ok(info) = fs::metadata(&actual)
-        && info.is_file()
-    {
-        return Ok((file, info));
+    if actual == file && actual.is_file() {
+        let input = fs::File::open(file).map_err(|_| missing())?;
+        let info = input.metadata().map_err(|_| missing())?;
+        if info.is_file() {
+            return Ok((input, info));
+        }
     }
     Err(at.error("NB2003", "Use a regular file inside src without symlinks"))
 }
 
 pub(super) const VERIFY_BUFFER: usize = 64 * 1024;
 
-// Hashing a cached dependency and comparing a publication only need a
-// bounded buffer, even for large downloads. The caller checks the path.
-pub(super) fn file_digest(path: &Path, buffer: &mut [u8]) -> std::io::Result<String> {
+/// Compute the lowercase SHA-256 digest with a caller-supplied scratch buffer.
+pub fn file_digest(mut file: impl std::io::Read, buffer: &mut [u8]) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
+    if buffer.is_empty() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let mut sha = Sha256::new();
     loop {
         let n = match file.read(buffer) {
@@ -107,12 +141,11 @@ pub(super) fn file_digest(path: &Path, buffer: &mut [u8]) -> std::io::Result<Str
 }
 
 pub(super) fn matches_bytes(
-    path: &Path,
+    mut file: fs::File,
     expected: &[u8],
     buffer: &mut [u8],
 ) -> std::io::Result<bool> {
     use std::io::Read;
-    let mut file = fs::File::open(path)?;
     for part in expected.chunks(buffer.len()) {
         let buf = &mut buffer[..part.len()];
         file.read_exact(buf)?;
@@ -130,9 +163,11 @@ pub fn read_input(
     name: &str,
     at: &Location,
 ) -> CompileResult<(Vec<u8>, fs::Metadata)> {
-    let (file, info) = regular(root, name, at)?;
-    let bytes =
-        fs::read(file).map_err(|_| at.error("NB2001", format!("Missing local file {name}")))?;
+    use std::io::Read;
+    let (mut file, info) = regular(root, name, at)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|_| at.error("NB2001", format!("Missing local file {name}")))?;
     Ok((bytes, info))
 }
 
@@ -144,9 +179,7 @@ pub fn read_bounded(root: &Path, name: &str, at: &Location, max: usize) -> Compi
     let missing = || at.error("NB2001", format!("Missing local file {name}"));
     use std::io::Read;
     let mut bytes = vec![];
-    fs::File::open(file)
-        .map_err(|_| missing())?
-        .take(max as u64 + 1)
+    file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| missing())?;
     if bytes.len() > max {

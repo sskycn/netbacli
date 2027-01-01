@@ -97,7 +97,12 @@ pub(super) fn hex_digest(bytes: &[u8]) -> String {
 }
 
 impl Variant {
-    fn open(&self) -> io::Result<File> {
+    fn open(&self) -> io::Result<(File, Option<Stamp>)> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some((file, info)) = netbaui_compiler::dev_support::try_open_regular(&self.path) {
+            let stamp = Stamp::read(&file, &info);
+            return Ok((file, stamp));
+        }
         if !regular(&self.path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -112,17 +117,41 @@ impl Variant {
             // Do not trust Windows file times while a writer still has it open.
             options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
         }
-        options.open(&self.path)
+        let input = options.open(&self.path)?;
+        let info = input.metadata()?;
+        if !info.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let stamp = Stamp::read(&input, &info);
+        Ok((input, stamp))
     }
 
     pub fn response_body(&self, send: bool) -> io::Result<Box<dyn Read + Send>> {
-        // Only requests for this representation wait. Open after waiting so
-        // a replacement during another request cannot hit a stale stamp.
+        fn reader(body: Option<Arc<Snapshot>>) -> Box<dyn Read + Send> {
+            if let Some(body) = body {
+                body.touch();
+                return body.reader();
+            }
+            Box::new(io::empty())
+        }
+
         let mut state = self.verified.lock().unwrap();
-        let input = self.open()?;
-        let stamp = Stamp::read(&input);
+        let body = if send { state.body.upgrade() } else { None };
+        if let Some(expected) = state.stamp
+            && (!send || body.is_some())
+        {
+            // Keep the immutable snapshot alive during the path check.
+            // Hits on the same asset can now verify their handles in parallel.
+            drop(state);
+            if self.open()?.1 == Some(expected) && expected.reusable() {
+                return Ok(reader(body));
+            }
+            state = self.verified.lock().unwrap();
+        }
+        // Reopen after waiting for any other verifier. Only one request
+        // can hash the source and fill the cache at a time.
+        let (input, stamp) = self.open()?;
         let reusable = stamp.filter(Stamp::reusable);
-        let body = state.body.upgrade();
         if send && body.is_none() {
             let cache = self
                 .cache
@@ -141,11 +170,7 @@ impl Variant {
             self.verify_from(input, stamp, &mut io::sink(), None)?;
             state.stamp = reusable;
         }
-        if send && let Some(body) = body {
-            body.touch();
-            return Ok(body.reader());
-        }
-        Ok(Box::new(io::empty()))
+        Ok(reader(body))
     }
 
     // Deployments always verify the bytes copied to the archive.
@@ -162,8 +187,7 @@ impl Variant {
         output: &mut dyn Write,
         deadline: Option<Instant>,
     ) -> io::Result<Option<Stamp>> {
-        let input = self.open()?;
-        let stamp = Stamp::read(&input);
+        let (input, stamp) = self.open()?;
         let reusable = stamp.filter(Stamp::reusable);
         self.verify_from(input, stamp, output, deadline)?;
         Ok(reusable)
@@ -202,7 +226,7 @@ impl Variant {
             || self.etag != format!("\"{}\"", hex_digest(&digest.finalize()))
             // An ancestor directory may have been swapped while the open
             // handle continued to point at an unchanged old file.
-            || Stamp::read(&self.open()?) != stamp
+            || self.open()?.1 != stamp
         {
             return Err(mismatch());
         }
@@ -487,6 +511,96 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(unix, windows))]
+    #[ignore = "release-mode throughput benchmark"]
+    fn hot_static_responses() {
+        use std::{sync::atomic::Ordering, thread, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let bytes = [42; 4096];
+        let record = FileRecord {
+            path: "hot.css".into(),
+            bytes: bytes.len(),
+            hash: hex_digest(&Sha256::digest(bytes)),
+        };
+        fs::write(root.join(&record.path), bytes).unwrap();
+        thread::sleep(Duration::from_millis(1050));
+        let file = Variant::verify(&root, &record, None, Some(&Arc::default()), None).unwrap();
+        for readers in [1, 4] {
+            let mut samples = [Duration::ZERO; 5];
+            for sample in &mut samples {
+                let start = Instant::now();
+                thread::scope(|scope| {
+                    for _ in 0..readers {
+                        scope.spawn(|| {
+                            let mut buf = [0; 4096];
+                            for _ in 0..(10_000 / readers) {
+                                file.response_body(true)
+                                    .unwrap()
+                                    .read_exact(&mut buf)
+                                    .unwrap();
+                                assert_eq!(buf, bytes);
+                                assert_eq!(
+                                    file.response_body(false).unwrap().read(&mut buf).unwrap(),
+                                    0
+                                );
+                            }
+                        });
+                    }
+                });
+                *sample = start.elapsed();
+            }
+            samples.sort_unstable();
+            eprintln!("10k GET + 10k HEAD, {readers} readers: {:?}", samples[2]);
+        }
+        assert_eq!(file.verifications.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hot_responses_reject_links_even_to_the_verified_inode() {
+        use std::{os::unix::fs::symlink, thread, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let parent = root.join("assets");
+        let path = parent.join("hot.css");
+        fs::create_dir(&parent).unwrap();
+        fs::write(&path, b"old").unwrap();
+        let record = FileRecord {
+            path: "assets/hot.css".into(),
+            bytes: 3,
+            hash: hex_digest(&Sha256::digest(b"old")),
+        };
+        thread::sleep(Duration::from_millis(1050));
+        let file = Variant::verify(&root, &record, None, Some(&Arc::default()), None).unwrap();
+        assert!(file.verified.lock().unwrap().stamp.is_some());
+        let mut active = file.response_body(true).unwrap();
+        for original in [&parent, &path] {
+            let moved = original.with_extension("moved");
+            fs::rename(original, &moved).unwrap();
+            symlink(&moved, original).unwrap();
+            for send in [true, false] {
+                assert!(file.response_body(send).is_err());
+            }
+            fs::remove_file(original).unwrap();
+            fs::rename(moved, original).unwrap();
+        }
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        fs::write(&path, b"new").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(file.response_body(true).is_err());
+        assert!(file.response_body(false).is_err());
+        let mut bytes = vec![];
+        active.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old");
+    }
+
+    #[test]
     fn static_template_preview_shares_the_site_cache() {
         use netbaui_compiler::{BuildRequest, Project};
         let dir = tempfile::tempdir().unwrap();
@@ -567,7 +681,12 @@ mod tests {
             fs::write(&path, b"old").unwrap();
             if directory {
                 fs::hard_link(&path, root.join("alias")).unwrap();
-                assert!(!Stamp::read(&File::open(&path).unwrap()).unwrap().reusable());
+                let file = File::open(&path).unwrap();
+                assert!(
+                    !Stamp::read(&file, &file.metadata().unwrap())
+                        .unwrap()
+                        .reusable()
+                );
             }
             let variant =
                 Variant::verify(&root, &record, None, Some(&Arc::default()), None).unwrap();

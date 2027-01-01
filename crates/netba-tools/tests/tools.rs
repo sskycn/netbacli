@@ -59,6 +59,41 @@ fn commands_share_configuration_but_do_not_change_process_state() {
 }
 
 #[test]
+fn runtime_verification_checks_the_entire_file_and_rejects_aliases() {
+    let (_fixture, mut options) = fixture();
+    let file = options.ui_root.as_ref().unwrap().join("dist/netbaui.css");
+    let original = fs::read(&file).unwrap();
+    let mut changed = original.clone();
+    changed.extend_from_slice(&[0; 128 * 1024]);
+    fs::write(&file, changed).unwrap();
+    let err = netba_tools::check_ui(&mut options).unwrap_err();
+    assert!(err.contains("Mismatched netbaui.css"), "{err}");
+    fs::write(&file, original).unwrap();
+    netba_tools::check_ui(&mut options).unwrap();
+    #[cfg(unix)]
+    {
+        let moved = file.with_extension("previous");
+        fs::rename(&file, &moved).unwrap();
+        std::os::unix::fs::symlink(moved, &file).unwrap();
+        let err = netba_tools::check_ui(&mut options).unwrap_err();
+        assert!(err.contains("Invalid UI file netbaui.css"), "{err}");
+    }
+}
+
+#[test]
+fn text_only_builds_keep_messages_and_status_without_copying_the_manifest() {
+    let (_fixture, options) = fixture();
+    execute(options.clone(), Command::Build).unwrap();
+    let full = execute(options.clone(), Command::Build).unwrap();
+    let plain = netba_tools::tools::execute_for_output(options, Command::Build, false).unwrap();
+    assert!(full.data["manifest"].is_object());
+    assert!(plain.data.is_null());
+    assert_eq!(plain.output, full.output);
+    assert_eq!(plain.diagnostics, full.diagnostics);
+    assert_eq!(plain.status, full.status);
+}
+
+#[test]
 fn headless_watch_stops_on_the_host_channel() {
     let (_fixture, mut options) = fixture();
     let worker = Development::watch(&mut options).unwrap();

@@ -21,7 +21,7 @@ pub use manifest::{FileRecord, Manifest, PageRecord, Totals};
 mod markup;
 mod output;
 mod pack;
-mod paths;
+pub(crate) mod paths;
 mod private_names;
 pub(crate) mod ssr;
 pub use ssr::{RenderPlan, SsrManifest, SsrTemplate};
@@ -294,8 +294,8 @@ impl Project {
     /// Hash a regular source using the same bounded reader as the build cache.
     pub fn source_digest(&self, entry: &str) -> Result<String, Diagnostic> {
         let at = Location::project();
-        let (path, _) = paths::regular(&self.config.src, entry, &at).map_err(|e| *e)?;
-        paths::file_digest(&path, &mut [0; paths::VERIFY_BUFFER])
+        let (file, _) = paths::regular(&self.config.src, entry, &at).map_err(|e| *e)?;
+        paths::file_digest(file, &mut [0; paths::VERIFY_BUFFER])
             .map_err(|e| *at.error("NB2001", format!("{entry}: {e}")))
     }
 

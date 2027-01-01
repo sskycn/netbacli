@@ -14,7 +14,9 @@ fn can_undo(dest: &Path, data: Option<&[u8]>) -> bool {
     match super::inspect(dest, &mut HashSet::new()) {
         Ok(None) => true,
         Ok(Some(_)) => data.is_some_and(|bytes| {
-            super::paths::matches_bytes(dest, bytes, &mut [0; 8192]).unwrap_or(false)
+            fs::File::open(dest)
+                .and_then(|file| super::paths::matches_bytes(file, bytes, &mut [0; 8192]))
+                .unwrap_or(false)
         }),
         Err(_) => false,
     }

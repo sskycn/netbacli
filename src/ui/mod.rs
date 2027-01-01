@@ -6,7 +6,7 @@ mod native;
 mod serve;
 
 use crate::cli::{self, Action};
-use netba_tools::{Command, Development, Event, Message, ProjectOptions, ToolReport, execute};
+use netba_tools::{Command, Development, Event, Message, ProjectOptions, ToolReport};
 use netbaui_compiler::{BuildReport, UI_VERSION};
 use std::{io, process::ExitCode};
 
@@ -205,10 +205,15 @@ pub fn run(group: Group, args: &[String], globals: cli::Globals) -> Result<ExitC
                 Err(error) => return Err(error.to_string()),
             }
         }
-        Action::Tool(command) => return write_report(execute(options, command)?, json),
+        Action::Tool(command) => return run_tool(options, command, json),
         Action::Report(report) => return write_report(report, json),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_tool(options: ProjectOptions, command: Command, json: bool) -> Result<ExitCode, String> {
+    let report = netba_tools::tools::execute_for_output(options, command, json)?;
+    write_report(report, json)
 }
 
 pub(super) fn write_report(report: ToolReport, json: bool) -> Result<ExitCode, String> {

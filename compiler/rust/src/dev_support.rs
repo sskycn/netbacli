@@ -1,6 +1,9 @@
 //! Host a long-lived project without coupling the compiler to a particular editor.
 #[path = "dev/preview.rs"]
 mod preview;
+pub use crate::project::paths::file_digest;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use crate::project::paths::try_open_regular;
 use crate::{BuildReport, BuildRequest, Diagnostic, Project};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 pub use preview::Preview;

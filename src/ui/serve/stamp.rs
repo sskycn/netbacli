@@ -14,9 +14,8 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    pub fn read(file: &File) -> Option<Self> {
-        let info = file.metadata().ok()?;
-        let (device, id, changed, single_link) = identity(file, &info)?;
+    pub fn read(file: &File, info: &std::fs::Metadata) -> Option<Self> {
+        let (device, id, changed, single_link) = identity(file, info)?;
         if !info.is_file() || id == 0 || changed.0 <= 0 {
             return None;
         }

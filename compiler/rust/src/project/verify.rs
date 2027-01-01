@@ -98,8 +98,8 @@ pub(super) fn published(
     let mut scratch = vec![0; paths::VERIFY_BUFFER];
     // Compare byte-for-byte without loading another copy of large downloads.
     for (name, file) in files {
-        let (path, _) = paths::regular(&cfg.out, name, &at)?;
-        if !paths::matches_bytes(&path, &file.data, &mut scratch).unwrap_or(false) {
+        let (input, _) = paths::regular(&cfg.out, name, &at)?;
+        if !paths::matches_bytes(input, &file.data, &mut scratch).unwrap_or(false) {
             return Err(at.error(
                 "NB5001",
                 format!("Published output differs from clean build: {name}"),

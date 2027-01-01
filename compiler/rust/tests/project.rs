@@ -1081,3 +1081,33 @@ fn failed_replacement_keeps_concurrent_edit_and_original_backup() {
         }
     }));
 }
+
+#[test]
+fn large_restart_checks_both_halves_before_reusing_the_manifest() {
+    let (dir, mut options) = fixture();
+    let root = dir.path();
+    for index in 0..70 {
+        put(root, &format!("src/pages/p{index:02}.html"), "before");
+    }
+    for manifest in [true, false] {
+        options.overrides.insert("manifest".into(), manifest.into());
+        let build = || Project::open(options.clone()).unwrap().build_once(Full);
+        build().unwrap();
+        assert!(build().unwrap().rebuilt.is_empty());
+        for page in ["p00", "p35", "p69"] {
+            let src = format!("src/pages/{page}.html");
+            let out = root.join(format!("dist/{page}.html"));
+            put(root, &src, "change");
+            assert!(!build().unwrap().rebuilt.is_empty());
+            let generated = fs::read(&out).unwrap();
+            assert!(String::from_utf8_lossy(&generated).contains("change"));
+            fs::write(&out, vec![b'x'; generated.len()]).unwrap();
+            assert_eq!(build().unwrap_err().code, "NB5001");
+            assert_eq!(fs::read(&out).unwrap(), vec![b'x'; generated.len()]);
+            fs::write(&out, generated).unwrap();
+            put(root, &src, "before");
+            build().unwrap();
+            assert!(build().unwrap().rebuilt.is_empty());
+        }
+    }
+}

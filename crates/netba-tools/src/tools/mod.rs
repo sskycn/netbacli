@@ -53,7 +53,17 @@ pub fn build_lines(report: &BuildReport) -> (String, Vec<String>) {
 /// Run one operation against SDK project options. Construction and validation
 /// failures are returned to the host. A completed check can report pending
 /// changes or diagnostics even when no files were written.
-pub fn execute(mut options: ProjectOptions, command: Command) -> Result<ToolReport, String> {
+pub fn execute(options: ProjectOptions, command: Command) -> Result<ToolReport, String> {
+    execute_for_output(options, command, true)
+}
+
+/// Text-only hosts can skip constructing a second copy of the build graph
+/// as JSON. Only request structured output when consuming ToolReport::data.
+pub fn execute_for_output(
+    mut options: ProjectOptions,
+    command: Command,
+    structured: bool,
+) -> Result<ToolReport, String> {
     if let Command::OpenApi(args) = command {
         // Discovery does not require an installed runtime.
         return openapi::run(args, options);
@@ -123,7 +133,11 @@ pub fn execute(mut options: ProjectOptions, command: Command) -> Result<ToolRepo
             };
             let (line, diagnostics) = build_lines(&report);
             Ok(ToolReport {
-                data: serde_json::to_value(report).map_err(|e| e.to_string())?,
+                data: if structured {
+                    serde_json::to_value(report).map_err(|e| e.to_string())?
+                } else {
+                    serde_json::Value::Null
+                },
                 output: vec![line],
                 diagnostics,
                 status,

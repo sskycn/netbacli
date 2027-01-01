@@ -1,8 +1,19 @@
 //! Validate the packaged runtime before opening a workspace.
 
-use netbaui_compiler::{ProjectOptions, UI_VERSION};
-use sha2::{Digest, Sha256};
+use netbaui_compiler::{ProjectOptions, UI_VERSION, dev_support::file_digest};
 use std::{collections::BTreeMap, env, fs, path::Path};
+
+fn open_runtime_file(dist: &Path, name: &str) -> Result<fs::File, Box<dyn std::error::Error>> {
+    let file = dist.join(name);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some((input, _)) = netbaui_compiler::dev_support::try_open_regular(&file) {
+        return Ok(input);
+    }
+    if file.canonicalize()? != file || !file.is_file() {
+        return Err(format!("Invalid UI file {name}").into());
+    }
+    Ok(fs::File::open(file)?)
+}
 
 /// Check the exact SDK runtime before any command can change a project.
 /// An explicit UI root may be a full NetbaUI package with additional files.
@@ -20,21 +31,18 @@ pub fn check_ui(options: &mut ProjectOptions) -> Result<(), String> {
         if package["version"] != UI_VERSION {
             return Err(format!("expected {UI_VERSION}, found {}", package["version"]).into());
         }
-        let lock: BTreeMap<String, String> = serde_json::from_str(include_str!("../runtime.json"))?;
+        let dist = root.join("dist");
+        let lock: BTreeMap<&str, &str> = serde_json::from_str(include_str!("../runtime.json"))?;
+        let mut scratch = vec![0; 64 * 1024];
         for (name, expected) in lock {
-            let data = if name == "exports" {
-                serde_json::to_vec(&package["exports"])?
+            let actual = if name == "exports" {
+                file_digest(
+                    serde_json::to_vec(&package["exports"])?.as_slice(),
+                    &mut scratch,
+                )?
             } else {
-                let file = root.join("dist").join(Path::new(&name));
-                if file.canonicalize()? != file || !file.is_file() {
-                    return Err(format!("Invalid UI file {name}").into());
-                }
-                fs::read(file)?
+                file_digest(open_runtime_file(&dist, name)?, &mut scratch)?
             };
-            let actual: String = Sha256::digest(data)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
             if actual != expected {
                 return Err(format!("Mismatched {name}").into());
             }

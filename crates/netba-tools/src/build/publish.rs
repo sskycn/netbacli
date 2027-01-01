@@ -6,14 +6,15 @@ use crate::{
     build::changes::{self, Edit, Request},
     designer::{
         content,
-        site::{article_entries, articles, pretty, read, sitemap, validate_routes},
+        site::{article_entries, articles, pretty, read, route_sources, sitemap},
     },
     workspace::files,
+    workspace::history,
     workspace::links,
     workspace::recovery,
-    workspace::store::{STALE, Workspace, hash},
+    workspace::store::{Plan, STALE, Workspace, hash},
 };
-use netbaui_compiler::{BuildRequest, Project, ProjectOptions};
+use netbaui_compiler::{Project, ProjectOptions};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -24,17 +25,23 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     if deep && files::source(&ws, "application.json")?.is_none() {
         let _lock = ws.lock_writes()?;
         project.reserve_output().map_err(|e| e.to_string())?;
-        let current = Workspace::open(&options)?;
-        if current.revision != ws.revision
-            || current.root != ws.root
-            || files::source(&current, "application.json")?.is_some()
-        {
-            return Err(STALE.into());
-        }
-        if files::source(&current, "application.routes.json")?.is_some() {
-            return Err("Found routes without application.json".into());
-        }
-        let report = project.build_verified().map_err(|e| e.to_string())?;
+        let validate = |project: &Project| {
+            let current = Workspace::from_project(project)?;
+            if current.revision != ws.revision
+                || current.root != ws.root
+                || files::source(&current, "application.json")?.is_some()
+            {
+                return Err(STALE.into());
+            }
+            if files::source(&current, "application.routes.json")?.is_some() {
+                return Err("Found routes without application.json".into());
+            }
+            Ok(())
+        };
+        validate(&project)?;
+        let report = project
+            .build_guarded(true, |project, _, _| validate(project))
+            .map_err(|e| e.to_string())?;
         return Ok(ToolReport {
             data: json!({"changes":[],"write":true,"rebuilt":report.rebuilt,"verified":true}),
             output: vec![format!(
@@ -46,13 +53,14 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     }
     let config = read(&ws, "application.json")?;
     let mut app: Value = serde_json::from_str(&config).map_err(|e| e.to_string())?;
-    let site = serde_json::from_value(app.clone()).map_err(|e| e.to_string())?;
+    let site: content::Site = serde_json::from_value(app.clone()).map_err(|e| e.to_string())?;
     let inventory = deep && app["template"] == "inventory";
-    let old: BTreeSet<String> = if inventory {
-        BTreeSet::new()
+    let old = if inventory {
+        &BTreeSet::new()
     } else {
-        serde_json::from_value(app["collection"].clone())
-            .map_err(|_| "Regenerate the collection in Studio once to establish ownership")?
+        site.collection
+            .as_ref()
+            .ok_or("Regenerate the collection in Studio once to establish ownership")?
     };
     let (docs, mut inputs) = if inventory {
         Default::default()
@@ -91,26 +99,18 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     let entries = routes["routes"]
         .as_array_mut()
         .ok_or("Invalid route list")?;
+    // Only replace the automatic mappings of the previous collection.
+    // A named or remapped route must participate in conflict detection.
     entries.retain(|r| {
-        !old.contains(&format!(
-            "{pages}{}",
-            r["file"].as_str().unwrap_or_default()
-        ))
+        !r["file"].as_str().is_some_and(|file| {
+            old.contains(&format!("{pages}{file}"))
+                && r.get("name").is_none()
+                && r["path"] == format!("/{file}")
+                && (r.get("mode").is_none() || r["mode"] == "static")
+        })
     });
-    let mut reserved = BTreeSet::new();
-    for r in entries.iter() {
-        let path = r["path"].as_str().ok_or("Invalid route")?;
-        reserved.insert(path.trim_end_matches('/').to_lowercase());
-        reserved.insert(
-            format!("/{}", r["file"].as_str().ok_or("Invalid route output")?).to_lowercase(),
-        );
-    }
     for file in files.keys().filter_map(|k| k.strip_prefix(&pages)) {
-        let path = format!("/{file}");
-        if reserved.contains(&path) || reserved.contains(path.trim_end_matches(".html")) {
-            return Err(format!("Conflicting route {path}"));
-        }
-        entries.push(json!({"path":path,"file":file,"mode":"static"}));
+        entries.push(json!({"path":format!("/{file}"),"file":file,"mode":"static"}));
     }
     if !entries.iter().any(|v| v["file"] == app["entry"]) {
         return Err("Missing application entry".into());
@@ -123,29 +123,15 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
         }
     });
     let mut route_inputs = Vec::new();
-    if deep {
-        validate_routes(entries)?;
-        let available: BTreeSet<_> = files::walk(&ws, &ws.pages, false)?
-            .into_iter()
-            .filter(|(_, dir)| !dir)
-            .map(|(p, _)| p)
-            .filter(|k| !retire.contains(k))
-            .collect();
-        for r in entries.iter() {
-            let file = r["file"].as_str().ok_or("Missing file")?;
-            let path = format!("{}/{file}", ws.pages);
-            if files.contains_key(&path) {
-                continue; // Generated sources are guarded by the change plan.
-            }
-            let source = if available.contains(&path) {
-                path
-            } else {
-                path.strip_suffix(".html")
-                    .map(|stem| format!("{stem}.nbhtml"))
-                    .filter(|entry| available.contains(entry))
-                    .ok_or_else(|| format!("Missing route source: {file}"))?
-            };
+    let mut expected_pages = files
+        .keys()
+        .filter(|path| path.starts_with(&pages))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for source in route_sources(&ws, entries, files.keys(), &retire)? {
+        if write {
             let digest = project.source_digest(&source).map_err(|e| e.to_string())?;
+            expected_pages.insert(source.clone());
             route_inputs.push((source, digest));
         }
     }
@@ -201,46 +187,60 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
         let _lock = ws.lock_writes()?;
         let _guard = recovery::verify(&ws, &stamp)?;
         project.reserve_output().map_err(|e| e.to_string())?;
+        let validate = |project: &Project, current: &Workspace| -> Result<()> {
+            if current.root != ws.root || current.revision != ws.revision {
+                return Err(STALE.into());
+            }
+            for entry in &absent {
+                if files::source(current, entry)?.is_some() {
+                    return Err(STALE.into());
+                }
+            }
+            for (entry, digest) in &route_inputs {
+                if project.source_digest(entry).as_ref().ok() != Some(digest) {
+                    return Err(STALE.into());
+                }
+            }
+            // Individual digests cannot detect an article added after review.
+            if !inventory
+                && article_entries(current)?
+                    .into_iter()
+                    .map(|entry| format!("{}/{entry}", current.src))
+                    .ne(reviewed_articles.iter().cloned())
+            {
+                return Err(STALE.into());
+            }
+            Ok(())
+        };
         let current = Workspace::open(&options)?;
-        if current.root != ws.root || current.revision != ws.revision {
-            return Err(STALE.into());
-        }
-        for entry in absent {
-            if files::source(&current, &entry)?.is_some() {
-                return Err(STALE.into());
-            }
-        }
-        for (entry, digest) in route_inputs {
-            if project.source_digest(&entry).as_ref().ok() != Some(&digest) {
-                return Err(STALE.into());
-            }
-        }
-        // Individual digests cannot detect an article added after review.
-        if !inventory
-            && article_entries(&current)?
-                .into_iter()
-                .map(|entry| format!("{}/{entry}", current.src))
-                .ne(reviewed_articles)
-        {
-            return Err(STALE.into());
-        }
-        let publish = || {
-            rebuilt = if deep {
-                project.build_verified()
-            } else {
-                project.build_once(BuildRequest::Full)
-            }
-            .map_err(|e| e.to_string())?
-            .rebuilt;
+        validate(&project, &current)?;
+        let mut publish = |plan: &Plan| {
+            rebuilt = project
+                .build_guarded(deep, |project, manifest, _| {
+                    if manifest.pages.len() != expected_pages.len()
+                        || manifest
+                            .pages
+                            .iter()
+                            .any(|p| !expected_pages.contains(&p.entry))
+                    {
+                        return Err(STALE.into());
+                    }
+                    let latest = Workspace::from_project(project)?;
+                    validate(project, &latest)?;
+                    plan.verify_inputs(&latest, true)
+                })
+                .map_err(|e| e.to_string())?
+                .rebuilt;
             Ok(())
         };
         if changes.is_empty() {
-            plan.verify_inputs(&current)?;
-            publish()?;
+            history::cleanup_pending(&current);
+            plan.verify_inputs(&current, false)?;
+            publish(&plan)?;
         } else {
-            plan.apply(&current, publish)?;
-            warnings = current.take_warnings();
+            plan.apply_reviewed(&current, publish)?;
         }
+        warnings = current.take_warnings();
     }
     let mut output = ToolReport {
         data: json!({"changes":changes,"write":write,"rebuilt":rebuilt,"verified":deep}),

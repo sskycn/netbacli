@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "editor-api")]
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 #[derive(Deserialize)]
@@ -19,6 +19,8 @@ pub struct Site {
     description: String,
     origin: String,
     page_size: usize,
+    #[serde(default)]
+    pub(crate) collection: Option<BTreeSet<String>>,
 }
 
 #[derive(Serialize)]
@@ -234,6 +236,46 @@ fn list<'a>(posts: impl IntoIterator<Item = &'a Post>, prefix: &str) -> String {
 }
 type Files = BTreeMap<String, String>;
 
+const PAGE_PREFIX: &str = "page-";
+const NEWS: &str = "news";
+const TOPICS: &str = "topics";
+const SEARCH: &str = "search";
+
+// Page one is the list itself. Only canonical decimal suffixes from two
+// onwards can be emitted by pagination (e.g. page-02 remains an article).
+fn pagination(slug: &str) -> Option<usize> {
+    let number = slug.strip_prefix(PAGE_PREFIX)?;
+    if number.starts_with('0') || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Avoid architecture-dependent acceptance of a long decimal slug.
+    (!number.is_empty() && number != "1").then(|| number.parse().unwrap_or(usize::MAX))
+}
+
+fn check_names(site: &Site, pages: &str, posts: &[Post], count: usize) -> Result<()> {
+    let mut seen = HashSet::new();
+    for post in posts {
+        let slug = post.slug.as_str();
+        let reserved = match slug {
+            "index" | "404" | "error" => true,
+            NEWS => site.template == "company",
+            TOPICS | SEARCH => site.template == "journal",
+            _ => pagination(slug).is_some_and(|n| {
+                // Honor previously published URLs until a real page needs them.
+                n <= count
+                    || !site
+                        .collection
+                        .as_ref()
+                        .is_some_and(|old| old.contains(&format!("{pages}/{slug}.html")))
+            }),
+        };
+        if reserved || !seen.insert(slug) {
+            return Err(format!("重复页面或系统保留名称 · {slug}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn render(c: &Site, docs: &[String]) -> Result<Files> {
     render_in(c, docs, "pages", "layouts")
 }
@@ -252,16 +294,21 @@ fn render_in(c: &Site, docs: &[String], pages: &str, layouts: &str) -> Result<Fi
         return Err("请填写站点源地址".into());
     }
     let company = c.template == "company";
-    let home = if company { "news.html" } else { "index.html" };
+    let home = if company {
+        format!("{NEWS}.html")
+    } else {
+        "index.html".into()
+    };
     let title = escape(&c.title);
     let origin = escape(&c.origin);
     let mut posts = docs.iter().map(|s| parse(s)).collect::<Result<Vec<_>>>()?;
-    let mut seen = HashSet::new();
-    for p in &posts {
-        if !seen.insert(&p.slug) || matches!(p.slug.as_str(), "index" | "404" | "error") {
-            return Err(format!("重复页面 · {}", p.slug));
-        }
-    }
+    let count = posts
+        .iter()
+        .filter(|p| !p.draft)
+        .count()
+        .div_ceil(c.page_size)
+        .max(1);
+    check_names(c, pages, &posts, count)?;
     posts.retain(|p| !p.draft);
     posts.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug)));
     if company {
@@ -331,12 +378,11 @@ fn render_in(c: &Site, docs: &[String], pages: &str, layouts: &str) -> Result<Fi
             "",
         )?;
     }
-    let count = posts.len().div_ceil(c.page_size).max(1);
     let path = |i: usize| {
         if i == 0 {
             home.to_owned()
         } else {
-            format!("page-{}.html", i + 1)
+            format!("{PAGE_PREFIX}{}.html", i + 1)
         }
     };
     for i in 0..count {
@@ -362,9 +408,15 @@ fn render_in(c: &Site, docs: &[String], pages: &str, layouts: &str) -> Result<Fi
         for (group, entries) in groups {
             write!(topics, "<h2>{}</h2>{}", escape(&group), list(entries, "./")).unwrap();
         }
-        page("topics.html", "分类与标签", topics, &c.description, "")?;
         page(
-            "search.html",
+            &format!("{TOPICS}.html"),
+            "分类与标签",
+            topics,
+            &c.description,
+            "",
+        )?;
+        page(
+            &format!("{SEARCH}.html"),
             "搜索",
             format!(
                 r#"<h1>搜索文章</h1><label>标题或摘要<input type="search"></label><output aria-live="polite"></output>{}"#,
@@ -431,4 +483,54 @@ fn repeated_tags_preserve_order_and_list_each_story_once_per_topic() {
     );
     assert!(files["web/news/pages/search.html"].contains("../../../scripts/search.js"));
     assert!(files["web/news/pages/story.html"].contains("../../layouts/footer.html"));
+}
+
+#[test]
+fn reserved_article_names_are_checked_before_rendering() {
+    for (template, reserved, compatible) in [
+        ("company", "news", "search"),
+        ("journal", "search", "news"),
+        ("journal", "topics", "news"),
+    ] {
+        let site: Site = serde_json::from_value(serde_json::json!({"template":template,"title":"A","description":"B","origin":"https://example.com","pageSize":5})).unwrap();
+        let doc = |slug: &str, draft: bool| {
+            format!("---\ntitle: Story\nslug: {slug}\ndate: 2026-01-01\ndraft: {draft}\n---\nHello")
+        };
+        for slug in [
+            "index",
+            "404",
+            "error",
+            reserved,
+            "page-2",
+            "page-999",
+            "page-999999999999999999999999",
+        ] {
+            assert!(
+                render(&site, &[doc(slug, true)]).is_err(),
+                "{template} {slug}"
+            );
+        }
+        for slug in [compatible, "page-1", "page-02", "page-one", "new-page-2"] {
+            assert!(
+                render(&site, &[doc(slug, false)]).is_ok(),
+                "{template} {slug}"
+            );
+        }
+    }
+}
+
+#[test]
+fn previously_published_numbered_article_survives_until_pagination_needs_its_url() {
+    let site: Site = serde_json::from_value(serde_json::json!({
+        "template":"journal","title":"A","description":"B","origin":"https://example.com",
+        "pageSize":1,"collection":["web/pages/page-2.html"]
+    }))
+    .unwrap();
+    let doc = "---\ntitle: Story\nslug: page-2\ndate: 2026-01-01\n---\nBody".to_owned();
+    let existing = render_in(&site, std::slice::from_ref(&doc), "web/pages", "layouts").unwrap();
+    assert!(existing["web/pages/page-2.html"].contains("<article "));
+    assert!(render(&site, std::slice::from_ref(&doc)).is_err());
+    let second = doc.replace("page-2", "other");
+    let error = render_in(&site, &[doc, second], "web/pages", "layouts").unwrap_err();
+    assert!(error.contains("page-2"));
 }

@@ -5,7 +5,7 @@ mod ssr;
 mod stamp;
 
 use netbaui_compiler::media::{index_path, mime, negotiate, request_path};
-use netbaui_compiler::{BuildRequest, Project, ProjectOptions};
+use netbaui_compiler::{Project, ProjectOptions, PublicationPhase};
 use release::{Asset, Site};
 use std::{
     io,
@@ -237,18 +237,22 @@ pub fn publish(
         "outDir".into(),
         site.to_str().ok_or("Expected a UTF-8 output path")?.into(),
     );
-    let report = Project::production(options.clone())
-        .and_then(|project| project.build_once(BuildRequest::Full))
+    let mut project = Project::production(options.clone()).map_err(|e| e.to_string())?;
+    // Validate the private release before the compiler's final input check.
+    // The only remaining operation before reporting success is the rename.
+    let report = project
+        .build_guarded(false, |_, _, phase| {
+            if phase == PublicationPhase::Installed {
+                Site::load(options.clone(), routes.clone(), true, None)?;
+            }
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
-    if !json {
-        super::report(&report);
-    }
-    let verified = Site::load(options, routes, true, None)?;
-    drop(verified);
     install_release(&site, &target).map_err(|e| format!("NB5001 Cannot install release: {e}"))?;
     if json {
         outln!("{}", serde_json::to_string(&report).unwrap());
     } else {
+        super::report(&report);
         outln!("Verified release at {}", target.display());
     }
     Ok(())

@@ -1,4 +1,5 @@
 mod transaction;
+use super::PublicationPhase as Phase;
 #[cfg(test)]
 use transaction::write_stage;
 use transaction::{apply, install, publish_new};
@@ -408,6 +409,13 @@ fn same_entry(old: &Path, new: &Path) -> bool {
     matches!((old.canonicalize(), new.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+fn install_error(error: io::Error) -> Box<Diagnostic> {
+    match error.downcast::<Diagnostic>() {
+        Ok(diagnostic) => Box::new(diagnostic),
+        Err(error) => conflict(error),
+    }
+}
+
 pub(super) fn publish(
     cfg: &Config,
     files: &Files,
@@ -415,6 +423,7 @@ pub(super) fn publish(
     last: Option<&Publication>,
     graph: Option<serde_json::Value>,
     lock: Option<&netba_lock::Lock>,
+    validate: impl Fn(Phase) -> CompileResult<()>,
 ) -> CompileResult<Publication> {
     let parent = cfg.out.parent().unwrap();
     let state = state_path(&cfg.out);
@@ -593,7 +602,10 @@ pub(super) fn publish(
             });
         }
     }
-    verify_lock(&cfg.out, lock)?;
+    let check = |phase| {
+        validate(phase)?;
+        verify_lock(&cfg.out, lock)
+    };
     if dry_run
         || (exists
             && changes.is_empty()
@@ -607,6 +619,7 @@ pub(super) fn publish(
                 .chain(&next.gzip)
                 .all(|p| variants.contains(p)))
     {
+        check(Phase::Installed)?;
         return Ok(Publication {
             verified: snapshots,
             canonical: last
@@ -638,13 +651,16 @@ pub(super) fn publish(
             .out
             .symlink_metadata()
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-    if !fresh || !publish_new(&cfg.out, files, &state, &data).map_err(conflict)? {
+    // Delay discarding backups until the installed bytes and all inputs
+    // have passed the final check, including on the two-rename fast path.
+    let check = |phase| check(phase).map_err(|e| io::Error::other(*e));
+    if !fresh || !publish_new(&cfg.out, files, &state, &data, &check).map_err(install_error)? {
         changes.push(Change {
             dest: state.clone(),
             existed: exists,
             data: Some(&data),
         });
-        apply(parent, &changes, install).map_err(conflict)?;
+        apply(parent, &changes, install, &check).map_err(install_error)?;
     }
     if last.is_none() {
         return Ok(Publication::default());
@@ -690,7 +706,7 @@ pub(super) fn publish_distribution(
     }
     if !changes.is_empty() {
         verify_lock(&out, guard.as_ref())?;
-        apply(root, &changes, install).map_err(conflict)?;
+        apply(root, &changes, install, &|_| Ok(())).map_err(conflict)?;
     }
     Ok(())
 }
@@ -699,14 +715,14 @@ pub(super) fn publish_distribution(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn new_site_never_replaces_an_existing_tree_or_state() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = tmp.path().join("site");
+    let out = tmp.path().canonicalize().unwrap().join("site");
     let state = state_path(&out);
     let files = Files::from([(
         "nested/post.html".into(),
         super::File::new("page".into(), b"post".as_slice()),
     )]);
     fs::write(&state, b"other writer").unwrap();
-    match publish_new(&out, &files, &state, b"next") {
+    match publish_new(&out, &files, &state, b"next", &|_| Ok(())) {
         Ok(false) => return, // Filesystem does not support exclusive rename.
         Err(e) => assert_eq!(e.kind(), io::ErrorKind::AlreadyExists),
         Ok(true) => panic!("replaced another writer's state"),
@@ -714,10 +730,10 @@ fn new_site_never_replaces_an_existing_tree_or_state() {
     assert_eq!(fs::read(&state).unwrap(), b"other writer");
     assert!(!out.exists());
     fs::remove_file(&state).unwrap();
-    assert!(publish_new(&out, &files, &state, b"next").unwrap());
+    assert!(publish_new(&out, &files, &state, b"next", &|_| Ok(())).unwrap());
     assert_eq!(fs::read(out.join("nested/post.html")).unwrap(), b"post");
     assert_eq!(fs::read(&state).unwrap(), b"next");
-    assert!(publish_new(&out, &files, &state, b"later").is_err());
+    assert!(publish_new(&out, &files, &state, b"later", &|_| Ok(())).is_err());
     assert_eq!(fs::read(&state).unwrap(), b"next");
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
 }
@@ -748,7 +764,7 @@ fn distribution_preflights_all_paths_and_preserves_unrelated_files() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn small_replacements_restore_originals_on_a_late_error() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &tmp.path().canonicalize().unwrap();
     let changes = ["page", "manifest", "state"].map(|name| {
         let dest = root.join(name);
         fs::write(&dest, name).unwrap();
@@ -758,23 +774,33 @@ fn small_replacements_restore_originals_on_a_late_error() {
             data: Some(b"new"),
         }
     });
-    let result = apply(root, &changes, |from, to, exchange| {
-        if to == root.join("state") {
-            return Err(io::Error::other("simulated failure"));
-        }
-        install(from, to, exchange)
-    });
+    let result = apply(
+        root,
+        &changes,
+        |from, to, exchange| {
+            if to == root.join("state") {
+                return Err(io::Error::other("simulated failure"));
+            }
+            install(from, to, exchange)
+        },
+        &|_| Ok(()),
+    );
     assert!(result.is_err());
     for name in ["page", "manifest", "state"] {
         assert_eq!(fs::read_to_string(root.join(name)).unwrap(), name);
     }
     assert_eq!(fs::read_dir(root).unwrap().count(), 3);
-    apply(root, &changes, |from, to, exchange| {
-        if exchange {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        install(from, to, false)
-    })
+    apply(
+        root,
+        &changes,
+        |from, to, exchange| {
+            if exchange {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            install(from, to, false)
+        },
+        &|_| Ok(()),
+    )
     .unwrap();
     for change in changes {
         assert_eq!(fs::read(change.dest).unwrap(), b"new");
@@ -785,7 +811,7 @@ fn small_replacements_restore_originals_on_a_late_error() {
 #[test]
 fn failed_install_restores_replaced_and_retired_files() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &tmp.path().canonicalize().unwrap();
     let mut changes = vec![];
     for name in ["a", "retired", "b", "state"] {
         let dest = root.join(name);
@@ -797,15 +823,20 @@ fn failed_install_restores_replaced_and_retired_files() {
         });
     }
     for allow_exchange in [false, true] {
-        let failed = apply(root, &changes, |from, to, exchange| {
-            if to == root.join("state") {
-                return Err(io::Error::other("simulated failure"));
-            }
-            if exchange && !allow_exchange {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-            install(from, to, exchange)
-        });
+        let failed = apply(
+            root,
+            &changes,
+            |from, to, exchange| {
+                if to == root.join("state") {
+                    return Err(io::Error::other("simulated failure"));
+                }
+                if exchange && !allow_exchange {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                install(from, to, exchange)
+            },
+            &|_| Ok(()),
+        );
         assert!(failed.is_err());
         for name in ["a", "retired", "b", "state"] {
             assert_eq!(fs::read_to_string(root.join(name)).unwrap(), name);

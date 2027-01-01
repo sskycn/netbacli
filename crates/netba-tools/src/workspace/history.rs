@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +34,8 @@ struct Record {
     files: Vec<File>,
     folders: Vec<(String, bool)>,
     version: Option<String>,
+    #[serde(default, rename = "rollbackIncomplete")]
+    rollback_incomplete: bool,
 }
 fn location(ws: &Workspace, id: &str) -> Result<PathBuf> {
     let bare = id.strip_suffix(".pending").unwrap_or(id);
@@ -127,7 +129,12 @@ pub fn inspect(ws: &Workspace, body: &[u8]) -> Result<Value> {
                 return Ok(json!({"text":f.before,"digest":f.after}));
             }
         }
-        list.push(json!({"id":id,"version":record.version,"files":record.files.iter().map(|f|&f.entry).collect::<Vec<_>>(),"interrupted":id.ends_with(".pending")}));
+        list.push(json!({
+            "id":id,"version":record.version,
+            "files":record.files.iter().map(|f|&f.entry).collect::<Vec<_>>(),
+            "interrupted":id.ends_with(".pending"),
+            "rollbackIncomplete":record.rollback_incomplete
+        }));
     }
     Ok(json!(list))
 }
@@ -151,25 +158,114 @@ pub fn prepare(ws: &Workspace, plan: &Plan) -> Result<Option<PathBuf>> {
         files,
         folders: plan.folders.clone(),
         version: plan.version.clone(),
+        rollback_incomplete: false,
     };
-    let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX {
-        return Err("历史记录超过 64 MiB，请分批保存".into());
-    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis();
     let path = location(ws, &format!("{now}-{}.pending", plan.id))?;
-    let dir = path.parent().unwrap();
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    stage(&path, &record)?
+        .persist_noclobber(&path)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(path))
+}
+
+fn stage(path: &Path, record: &Record) -> Result<tempfile::NamedTempFile> {
+    let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX {
+        return Err("历史记录超过 64 MiB，请分批保存".into());
+    }
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
     tmp.write_all(&bytes)
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|e| e.to_string())?;
-    tmp.persist_noclobber(&path).map_err(|e| e.to_string())?;
-    Ok(Some(path))
+    Ok(tmp)
 }
+
+fn pending_id(path: &Path) -> Result<&str> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| s.ends_with(".pending"))
+        .ok_or_else(|| "无效历史编号".into())
+}
+
+// Replace only a valid journal from this workspace. If marking the conflict
+// fails (e.g. disk full), the original interruption record stays recoverable.
+fn mark_partial(ws: &Workspace, path: &Path) -> Result<()> {
+    let id = pending_id(path)?;
+    let mut record = read(ws, id)?;
+    if record.src.as_ref() != Some(&ws.src) || location(ws, id)? != path {
+        return Err("历史记录不属于当前工作区".into());
+    }
+    record.rollback_incomplete = true;
+    stage(path, &record)?
+        .persist(path)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// A crash can happen before the first edit or after the last undo. Only
+// positive evidence of the original tree permits removing an orphan journal.
+fn restored(ws: &Workspace, id: &str) -> Result<bool> {
+    let record = read(ws, id)?;
+    if record.src.as_deref() != Some(&ws.src)
+        || (record.files.is_empty() && record.folders.is_empty())
+    {
+        return Ok(false);
+    }
+    for file in record.files {
+        if files::source(ws, &file.entry)? != file.before {
+            return Ok(false);
+        }
+    }
+    let prefix = format!("{}/", ws.src);
+    for (folder, created) in record.folders {
+        let entry = folder.strip_prefix(&prefix).ok_or("目录无效")?;
+        let path = files::path(ws, entry)?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !created && meta.is_dir() => (),
+            Err(e) if created && e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn discard(ws: &Workspace, path: PathBuf) -> Result<()> {
+    let id = pending_id(&path)?;
+    if !restored(ws, id).unwrap_or(false) {
+        return Err(format!(
+            "警告 · 无法确认回滚，已保留历史记录 · {}",
+            path.display()
+        ));
+    }
+    fs::remove_file(&path)
+        .map_err(|e| format!("警告 · 回滚后清理历史记录失败 · {} · {e}", path.display()))
+}
+
+// Run under the workspace write lock, before a later edit can obscure a
+// completed rollback. Unknown, damaged and foreign records stay untouched.
+pub(crate) fn cleanup_pending(ws: &Workspace) {
+    let cleanup = || -> Result<()> {
+        for id in records(ws)?
+            .into_iter()
+            .filter(|id| id.ends_with(".pending"))
+        {
+            if restored(ws, &id).unwrap_or(false) {
+                let path = location(ws, &id)?;
+                fs::remove_file(&path).map_err(|e| format!("{} · {e}", path.display()))?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = cleanup() {
+        ws.warn(format!("警告 · 清理已恢复的历史记录失败 · {e}"));
+    }
+}
+
 fn prune(ws: &Workspace) -> Result<()> {
     let mut size = 0;
     for (i, id) in records(ws)?
@@ -189,8 +285,14 @@ fn prune(ws: &Workspace) -> Result<()> {
 pub fn finish(ws: &Workspace, path: PathBuf, success: bool) -> Result<()> {
     // Never discard a journal that might still be needed for recovery.
     if !success {
+        if let Err(e) = mark_partial(ws, &path) {
+            return Err(format!(
+                "警告 · 无法标记部分回滚 · {e}。请保留并检查 {}",
+                path.display()
+            ));
+        }
         return Err(format!(
-            "警告 · 已保留待恢复的历史记录 · {}",
+            "警告 · 回滚不完整，已保留待恢复的历史记录 · {}",
             path.display()
         ));
     }
@@ -248,6 +350,9 @@ pub fn restore(ws: &Workspace, plan: &mut Plan, id: &str) -> Result<()> {
             f.before.unwrap_or_default(),
             kind,
         )?;
+    }
+    if id.ends_with(".pending") && record.src.is_some() {
+        plan.restoring = Some(location(ws, id)?);
     }
     Ok(())
 }

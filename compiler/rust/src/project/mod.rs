@@ -166,6 +166,17 @@ pub struct ProjectConfig<'a> {
     pub port: u16,
 }
 
+/// Validation points within a reversible publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationPhase {
+    /// All proposed files have been written to private staging.
+    Staged,
+    /// Installed or unchanged output is available for final verification.
+    Installed,
+}
+
+type Review<'a> = dyn Fn(&Project, &Manifest, PublicationPhase) -> Result<(), String> + 'a;
+
 /// One independently configured project. Only successful publications replace its graph.
 pub struct Project {
     options: ProjectOptions,
@@ -224,6 +235,7 @@ impl Project {
             None,
             None,
             lock.as_ref().or(self.output_lock.as_ref()),
+            |_| Ok(()),
         )?;
         Ok(files.into_keys().collect())
     }
@@ -332,7 +344,7 @@ impl Project {
     /// Compare a fresh plan with the published project without writing files.
     pub fn verify(mut self) -> Result<BuildReport, Diagnostic> {
         self.full = true;
-        self.run(true, false, true).map_err(|e| *e)
+        self.run(true, false, true, None).map_err(|e| *e)
     }
 
     /// Publish with an explanation of this build. Replay planning to retain
@@ -349,14 +361,42 @@ impl Project {
         self.update(request, false)
     }
 
-    /// Compare a fresh plan with the just-published files under the same lock.
+    /// Publish a clean build and verify installed bytes before releasing backups.
     pub fn build_verified(mut self) -> Result<BuildReport, Diagnostic> {
+        self.build_guarded(true, |_, _, _| Ok(()))
+    }
+
+    /// Keep the output reserved until the caller finishes its source transaction
+    /// and drops this project. The read-only review can run more than once,
+    /// including for an unchanged publication. An error aborts both transactions.
+    pub fn build_guarded(
+        &mut self,
+        deep: bool,
+        review: impl Fn(&Project, &Manifest, PublicationPhase) -> Result<(), String>,
+    ) -> Result<BuildReport, Diagnostic> {
         self.reserve_output()?;
-        let report = self.update(BuildRequest::Full, false)?;
         self.refresh_config()?;
         self.graph = Graph::default();
-        self.verify()?;
-        Ok(report)
+        self.full = true;
+        self.run(false, false, deep, Some(&review)).map_err(|e| *e)
+    }
+
+    fn check_publication(
+        &self,
+        review: &Review<'_>,
+        entries: &IndexMap<String, String>,
+        inputs: &Inputs,
+        manifest: &Manifest,
+        phase: PublicationPhase,
+    ) -> CompileResult<()> {
+        let at = Location::project();
+        review(self, manifest, phase).map_err(|message| at.error("NB5001", message))?;
+        if !inputs.current(&self.config, &mut vec![0; paths::VERIFY_BUFFER])
+            || self.entries()? != *entries
+        {
+            return Err(at.error("NB5001", "Build inputs changed during publication"));
+        }
+        self.check_locked_config()
     }
 
     fn refresh_config(&mut self) -> Result<(), Diagnostic> {
@@ -389,7 +429,8 @@ impl Project {
             self.full = true;
         }
         let check = request == BuildRequest::Check;
-        self.run(check, retain && !check, false).map_err(|e| *e)
+        self.run(check, retain && !check, false, None)
+            .map_err(|e| *e)
     }
 
     fn entries(&self) -> CompileResult<IndexMap<String, String>> {
@@ -586,12 +627,18 @@ impl Project {
         })
     }
 
-    fn run(&mut self, check: bool, retain: bool, deep: bool) -> CompileResult<BuildReport> {
+    fn run(
+        &mut self,
+        check: bool,
+        retain: bool,
+        deep: bool,
+        review: Option<&Review<'_>>,
+    ) -> CompileResult<BuildReport> {
         let cfg = &self.config;
         let mut clock = std::time::Instant::now();
         let mut analysis = self.analysis.take();
         // Only one-shot builds can finish entirely from a verified disk cache.
-        let persistent = !deep && !retain && !self.audit && cfg.single.is_none();
+        let persistent = !(check && deep) && !retain && !self.audit && cfg.single.is_none();
         let probe = persistent && analysis.is_none();
         let mut shared = probe && !check && self.output_lock.is_none();
         let mut lock = self.lock_output(check || shared)?;
@@ -599,6 +646,7 @@ impl Project {
             self.check_locked_config()?;
         }
         let mut missed = None;
+        let mut verified_hit = false;
         let (entries, disk) = loop {
             if !shared || lock.is_some() {
                 let entries = self.entries()?;
@@ -613,9 +661,29 @@ impl Project {
                 let disk = journal
                     .as_deref()
                     .and_then(|bytes| output::saved(cfg, bytes));
-                if let Some(report) = disk.as_ref().and_then(|s| s.unchanged(cfg, &entries)) {
+                if let Some(saved) = &disk
+                    && let Some(report) = saved.unchanged(cfg, &entries)
+                {
+                    if deep {
+                        // Replay from source even on a verified hit. Compare with
+                        // the live bytes without replacing an unchanged journal.
+                        verified_hit = true;
+                        break (entries, None);
+                    }
+                    if let Some(review) = review {
+                        self.check_publication(
+                            review,
+                            &entries,
+                            &saved.graph.inputs,
+                            &report.manifest,
+                            PublicationPhase::Installed,
+                        )?;
+                    }
                     output::verify_lock(&cfg.out, lock.as_ref().or(self.output_lock.as_ref()))?;
                     return Ok(report);
+                }
+                if deep {
+                    break (entries, None);
                 }
                 if !shared {
                     break (entries, disk);
@@ -635,7 +703,7 @@ impl Project {
         // Source edits evict their own cache records. Page-specific option
         // imports are always resolved in the context of the current entry.
         let mut next = Graph::default();
-        if persistent && !check {
+        if (persistent && !check) || review.is_some() {
             templates.inputs = Some(Default::default());
         }
         let mut resources = assets::Resources::new(
@@ -844,14 +912,13 @@ impl Project {
             &mut warnings,
         )?;
         next.verify(&pages, &files)?;
-        let restart = next
-            .inputs
-            .take()
-            .filter(|_| warnings.is_empty())
-            .map(|mut inputs| {
-                inputs.ui = std::mem::take(&mut next.ui).into_iter().collect();
-                (inputs, next.bundle.as_deref().map(chunks::Linked::save))
-            });
+        let mut inputs = next.inputs.take();
+        if let Some(inputs) = &mut inputs {
+            inputs.ui = std::mem::take(&mut next.ui).into_iter().collect();
+        }
+        let bundle = (persistent && !verified_hit && warnings.is_empty())
+            .then(|| next.bundle.as_deref().map(chunks::Linked::save))
+            .flatten();
         // A one-shot CLI build only needs the planned bytes and any encodings
         // already tried by the packer. Free the trees before peak encoder use.
         if !retain {
@@ -883,7 +950,8 @@ impl Project {
             gzip,
             ssr,
         };
-        let managed = if deep { output::managed(cfg)? } else { None };
+        let compare = deep && (check || verified_hit);
+        let managed = if compare { output::managed(cfg)? } else { None };
         if cfg.settings.manifest
             || managed.as_ref().is_some_and(|m| {
                 m.contains_key("netbaui-manifest.json")
@@ -913,24 +981,52 @@ impl Project {
         } else {
             &self.graph.published
         };
-        let saved = restart
-            .and_then(|(inputs, bundle)| restart::save(cfg, inputs, bundle, &files, &manifest));
         let guard = lock.as_ref().or(self.output_lock.as_ref());
-        if deep {
-            verify::published(cfg, &files, &manifest)?;
-            if let Some(managed) = managed
-                && (managed.len() != files.len()
-                    || files
-                        .iter()
-                        .any(|(name, file)| managed.get(name) != Some(&file.hash)))
-            {
-                return Err(Location::project()
-                    .error("NB5001", "Managed output list differs from clean build"));
+        let validate = |phase| {
+            if deep && phase == PublicationPhase::Installed {
+                if compare {
+                    verify::published(cfg, &files, managed.as_ref())?;
+                } else {
+                    let installed = output::managed(cfg)?.ok_or_else(|| {
+                        Location::project().error("NB5001", "Missing publication state")
+                    })?;
+                    verify::published(cfg, &files, Some(&installed))?;
+                }
             }
+            if let Some(review) = review {
+                self.check_publication(
+                    review,
+                    &entries,
+                    inputs.as_ref().unwrap(),
+                    &manifest,
+                    phase,
+                )?;
+            }
+            Ok(())
+        };
+        if deep {
+            verify::planned(cfg, &files, &manifest)?;
+        }
+        if compare {
+            validate(PublicationPhase::Installed)?;
             output::verify_lock(&cfg.out, guard)?;
+            if verified_hit {
+                rebuilt.clear();
+            }
         } else {
-            next.published =
-                output::publish(cfg, &files, check, retain.then_some(last), saved, guard)?;
+            let saved = inputs
+                .as_ref()
+                .filter(|_| persistent && warnings.is_empty())
+                .and_then(|inputs| restart::save(cfg, inputs, bundle, &files, &manifest));
+            next.published = output::publish(
+                cfg,
+                &files,
+                check,
+                retain.then_some(last),
+                saved,
+                guard,
+                validate,
+            )?;
         }
         if retain {
             if !self.full {

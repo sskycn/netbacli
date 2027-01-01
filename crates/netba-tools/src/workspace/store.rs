@@ -303,6 +303,7 @@ impl Workspace {
             folders: vec![],
             copies: vec![],
             draft_stamp: None,
+            restoring: None,
             version: None,
             preserved: Vec::new(),
             notes: Vec::new(),
@@ -428,6 +429,8 @@ pub struct Plan {
     #[serde(skip)]
     pub draft_stamp: Option<String>,
     #[serde(skip)]
+    pub(super) restoring: Option<PathBuf>,
+    #[serde(skip)]
     pub version: Option<String>,
     preserved: Vec<String>,
     pub notes: Vec<String>,
@@ -530,12 +533,17 @@ impl Plan {
         })).collect()
     }
 
-    pub(crate) fn verify_inputs(&self, ws: &Workspace) -> Result<()> {
+    pub(crate) fn verify_inputs(&self, ws: &Workspace, applied: bool) -> Result<()> {
         if ws.revision != self.revision || self.conflicts() {
             return Err(STALE.into());
         }
         for change in &self.changes {
-            if read(&ws.root, &change.file)? != change.before {
+            let expected = if applied {
+                change.output()
+            } else {
+                change.before.as_deref()
+            };
+            if read(&ws.root, &change.file)?.as_deref() != expected {
                 return Err(STALE.into());
             }
         }
@@ -548,6 +556,14 @@ impl Plan {
     }
 
     pub fn apply(self, ws: &Workspace, build: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.apply_reviewed(ws, |_| build())
+    }
+
+    pub(crate) fn apply_reviewed(
+        self,
+        ws: &Workspace,
+        build: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
         if self.changes.is_empty() && self.folders.is_empty() {
             return Err(STALE.into());
         }
@@ -569,8 +585,12 @@ impl Plan {
         } else {
             None
         };
-        self.verify_inputs(ws)?;
-        let history = crate::workspace::history::prepare(ws, &self)
+        use crate::workspace::history;
+        if self.draft_stamp.is_some() {
+            history::cleanup_pending(ws);
+        }
+        self.verify_inputs(ws, false)?;
+        let history = history::prepare(ws, &self)
             .map_err(|e| format!("无法保存历史记录，未写入更改 · {e}"))?;
         let mut removed = vec![];
         let mut completed = 0;
@@ -612,8 +632,9 @@ impl Plan {
                     removed.push(name);
                 }
             }
-            build()
+            build(&self)
         })();
+        let mut rolled_back = false;
         if let Err(message) = &mut result {
             let mut conflicts = Vec::new();
             for name in removed.into_iter().rev() {
@@ -636,21 +657,37 @@ impl Plan {
                 }
             }
             for dir in dirs.iter().rev() {
-                let _ = fs::remove_dir(dir);
+                if let Err(e) = fs::remove_dir(dir)
+                    && e.kind() != ErrorKind::NotFound
+                {
+                    conflicts.push(dir.display().to_string());
+                }
             }
-            if !conflicts.is_empty() {
+            rolled_back = conflicts.is_empty();
+            if !rolled_back {
                 message.push_str(&format!("\n回滚发生冲突，请检查 {}", conflicts.join(", ")));
             }
         }
-        if let Some(path) = history
-            && let Err(warning) = crate::workspace::history::finish(ws, path, result.is_ok())
-        {
-            if let Err(message) = &mut result {
-                message.push('\n');
-                message.push_str(&warning);
+        if let Some(path) = history {
+            let finished = if rolled_back {
+                history::discard(ws, path)
             } else {
-                ws.warn(warning);
+                history::finish(ws, path, result.is_ok())
+            };
+            if let Err(warning) = finished {
+                if let Err(message) = &mut result {
+                    message.push('\n');
+                    message.push_str(&warning);
+                } else {
+                    ws.warn(warning);
+                }
             }
+        }
+        if result.is_ok()
+            && let Some(path) = self.restoring
+            && let Err(warning) = history::discard(ws, path)
+        {
+            ws.warn(warning);
         }
         result
     }
@@ -732,6 +769,7 @@ mod tests {
             folders: vec![],
             copies: vec![],
             draft_stamp: None,
+            restoring: None,
             version: None,
             preserved: Vec::new(),
             notes: Vec::new(),

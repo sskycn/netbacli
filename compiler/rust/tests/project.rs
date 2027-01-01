@@ -915,3 +915,169 @@ fn retained_minified_chunks_track_renames_exports_and_lazy_reachability() {
         compare(&["aa.js"]);
     }
 }
+
+#[test]
+fn guarded_install_restores_fresh_replaced_and_retired_outputs() {
+    for scenario in ["fresh", "replace", "retire"] {
+        let (dir, options) = fixture();
+        let root = dir.path();
+        let state = root.join(".dist.netbaui-state.json");
+        if scenario != "fresh" {
+            Project::open(options.clone())
+                .unwrap()
+                .build_verified()
+                .unwrap();
+            put(root, "dist/handwritten.txt", "keep");
+        }
+        let snapshot = || {
+            [
+                "dist/a.html",
+                "dist/c.html",
+                "dist/netbaui-manifest.json",
+                "dist/new/page.html",
+                "dist/handwritten.txt",
+                ".dist.netbaui-state.json",
+            ]
+            .map(|path| fs::read(root.join(path)).ok())
+        };
+        let before = snapshot();
+        put(root, "src/pages/a.html", "replacement");
+        if scenario == "retire" {
+            fs::remove_file(root.join("src/pages/c.html")).unwrap();
+            put(root, "src/pages/new/page.html", "added");
+        }
+        let mut project = Project::open(options).unwrap();
+        let error = project
+            .build_guarded(true, |_, _, phase| {
+                if phase == netbaui_compiler::PublicationPhase::Installed {
+                    assert_ne!(fs::read(&state).ok(), before[5]);
+                    assert!(
+                        fs::read_to_string(root.join("dist/a.html"))
+                            .unwrap()
+                            .contains("replacement")
+                    );
+                    return Err("late validation failure".into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            error.message.contains("late validation failure"),
+            "{scenario}: {error}"
+        );
+        assert_eq!(snapshot(), before, "{scenario}");
+        assert_eq!(root.join("dist").exists(), scenario != "fresh");
+        assert!(!root.join("dist/new").exists());
+        assert!(fs::read_dir(root).unwrap().all(|f| {
+            !f.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".netbaui-stage-")
+        }));
+    }
+}
+
+#[test]
+fn guarded_build_rechecks_dependencies_configuration_and_cache_hits() {
+    for edit in [
+        "fragment",
+        "installed",
+        "entry",
+        "config",
+        "cache",
+        "deep-cache",
+    ] {
+        let (dir, options) = fixture();
+        let root = dir.path();
+        let mut project = Project::open(options).unwrap();
+        project.build_guarded(true, |_, _, _| Ok(())).unwrap();
+        let before = fs::read(root.join(".dist.netbaui-state.json")).unwrap();
+        let page = fs::read(root.join("dist/c.html")).unwrap();
+        if !edit.ends_with("cache") {
+            put(root, "src/pages/c.html", "candidate");
+        }
+        // The review callback is a deterministic synchronization point after
+        // staging. A writer outside the advisory lock can still modify inputs.
+        let result =
+            project.build_guarded(!matches!(edit, "cache" | "installed"), |_, _, phase| {
+                match edit {
+                    "installed" if phase == netbaui_compiler::PublicationPhase::Staged => (),
+                    "installed" => put(root, "src/pages/c.html", "late edit"),
+                    "fragment" => put(root, "src/parts/nav.html", "changed"),
+                    "entry" => put(root, "src/pages/new.html", "new"),
+                    "config" => put(root, "netbaui.config.json", r#"{"outDir":"other"}"#),
+                    _ => return Err("review changed".into()),
+                }
+                Ok(())
+            });
+        assert!(result.is_err(), "{edit}");
+        assert_eq!(
+            fs::read(root.join(".dist.netbaui-state.json")).unwrap(),
+            before
+        );
+        assert_eq!(fs::read(root.join("dist/c.html")).unwrap(), page);
+        assert!(!root.join("other").exists());
+    }
+}
+
+#[test]
+fn failed_first_publication_preserves_unmanaged_concurrent_additions() {
+    let (dir, options) = fixture();
+    let root = dir.path();
+    let err = Project::open(options)
+        .unwrap()
+        .build_guarded(true, |_, _, phase| {
+            if phase == netbaui_compiler::PublicationPhase::Installed {
+                put(root, "dist/data/manual.txt", "external");
+                return Err("cancelled".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.message.contains("cancelled"), "{err}");
+    assert!(!root.join(".dist.netbaui-state.json").exists());
+    assert!(!root.join("dist/a.html").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("dist/data/manual.txt")).unwrap(),
+        "external"
+    );
+}
+
+#[test]
+fn failed_replacement_keeps_concurrent_edit_and_original_backup() {
+    let (dir, options) = fixture();
+    let root = dir.path();
+    let mut project = Project::open(options).unwrap();
+    project.build_guarded(true, |_, _, _| Ok(())).unwrap();
+    let old = fs::read(root.join("dist/a.html")).unwrap();
+    put(root, "src/pages/a.html", "candidate");
+    let err = project
+        .build_guarded(true, |_, _, phase| {
+            if phase == netbaui_compiler::PublicationPhase::Installed {
+                put(root, "dist/a.html", "external");
+                return Err("cancelled".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.message.contains("Rollback incomplete"), "{err}");
+    assert_eq!(fs::read(root.join("dist/a.html")).unwrap(), b"external");
+    assert!(fs::read_dir(root).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".netbaui-stage-")
+        {
+            return false;
+        }
+        if path.is_dir() {
+            fs::read_dir(path)
+                .unwrap()
+                .any(|item| fs::read(item.unwrap().path()).ok().as_ref() == Some(&old))
+        } else {
+            fs::read(path).unwrap() == old
+        }
+    }));
+}

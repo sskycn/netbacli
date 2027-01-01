@@ -1,10 +1,45 @@
 //! Commit validated changes in order and roll back a failed install.
-use super::{Change, Files};
+use super::{Change, Files, Phase};
 use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
 };
+
+type Check<'a> = dyn Fn(Phase) -> io::Result<()> + 'a;
+
+// An external edit may be the very reason verification failed. Leave it
+// in place and keep any backup instead of overwriting it during rollback.
+fn can_undo(dest: &Path, data: Option<&[u8]>) -> bool {
+    match super::inspect(dest, &mut HashSet::new()) {
+        Ok(None) => true,
+        Ok(Some(_)) => data.is_some_and(|bytes| {
+            super::paths::matches_bytes(dest, bytes, &mut [0; 8192]).unwrap_or(false)
+        }),
+        Err(_) => false,
+    }
+}
+
+// Reverse path order visits children before parents. Only remove empty
+// directories, leaving any concurrent additions in place.
+fn prune(created: std::collections::BTreeSet<PathBuf>) -> bool {
+    let mut failed = false;
+    for folder in created.into_iter().rev() {
+        if super::check_directory(&folder, &mut HashSet::new()).is_err() {
+            failed = true;
+            continue;
+        }
+        if let Err(e) = fs::remove_dir(folder)
+            && !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            )
+        {
+            failed = true;
+        }
+    }
+    failed
+}
 
 // Stage independent files together for large sites. Only the private stage
 // is written concurrently. Destination checks, commit and rollback stay ordered.
@@ -31,6 +66,7 @@ pub(super) fn publish_new(
     files: &Files,
     state: &Path,
     data: &[u8],
+    check: &Check<'_>,
 ) -> io::Result<bool> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     let parent = out.parent().unwrap();
@@ -56,21 +92,57 @@ pub(super) fn publish_new(
     let install = |a: &Path, b: &Path| {
         renameat_with(CWD, a, CWD, b, RenameFlags::NOREPLACE).map_err(io::Error::from)
     };
+    check(Phase::Staged)?;
     if let Err(e) = install(&tree, out) {
         return match e.kind() {
             io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput => Ok(false),
             _ => Err(e),
         };
     }
-    if let Err(e) = install(&record, state) {
-        install(out, &tree)?;
+    let installed = install(&record, state);
+    let owns_state = installed.is_ok();
+    if let Err(e) = installed.and_then(|_| check(Phase::Installed)) {
+        let remove = |dest: &Path, bytes: &[u8]| {
+            can_undo(dest, Some(bytes))
+                && match fs::remove_file(dest) {
+                    Ok(()) => true,
+                    Err(e) => e.kind() == io::ErrorKind::NotFound,
+                }
+        };
+        let mut failed = owns_state && !remove(state, data);
+        // The directory has been public. Never recursively remove files
+        // another writer may have added while the final check was running.
+        let mut folders = std::collections::BTreeSet::new();
+        for (name, file) in files {
+            let dest = out.join(name);
+            failed |= !remove(&dest, &file.data);
+            folders.extend(
+                dest.ancestors()
+                    .skip(1)
+                    .take_while(|d| d.starts_with(out))
+                    .map(Path::to_owned),
+            );
+        }
+        failed |= prune(folders);
+        if failed {
+            return Err(io::Error::other(format!(
+                "{e}. Rollback incomplete. Check {}",
+                out.display()
+            )));
+        }
         return Err(e);
     }
     Ok(true)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn publish_new(_: &Path, _: &Files, _: &Path, _: &[u8]) -> io::Result<bool> {
+pub(super) fn publish_new(
+    _: &Path,
+    _: &Files,
+    _: &Path,
+    _: &[u8],
+    _: &Check<'_>,
+) -> io::Result<bool> {
     Ok(false)
 }
 
@@ -94,6 +166,7 @@ fn replace_batch(
     parent: &Path,
     changes: &[Change<'_>],
     rename: &impl Fn(&Path, &Path, bool) -> io::Result<()>,
+    check: &Check<'_>,
 ) -> io::Result<bool> {
     use std::{io::Write, os::unix::fs::PermissionsExt};
     let mut staged = Vec::with_capacity(changes.len());
@@ -105,22 +178,29 @@ fn replace_batch(
         file.write_all(change.data.unwrap())?;
         staged.push(file.into_temp_path());
     }
-    for (i, change) in changes.iter().enumerate() {
-        if let Err(e) = rename(&staged[i], &change.dest, true) {
-            let mut failed = vec![];
-            for (mut backup, old) in staged.into_iter().zip(&changes[..i]).rev() {
-                if fs::rename(&backup, &old.dest).is_err() {
-                    backup.disable_cleanup(true);
-                    failed.push(backup.to_path_buf());
-                }
-            }
-            if !failed.is_empty() {
-                return Err(io::Error::other(format!(
-                    "{e}. Rollback incomplete. Backups at {failed:?}"
-                )));
-            }
-            return if i == 0 { Ok(false) } else { Err(e) };
+    check(Phase::Staged)?;
+    let mut applied = 0;
+    let result = (|| {
+        for (i, change) in changes.iter().enumerate() {
+            rename(&staged[i], &change.dest, true)?;
+            applied += 1;
         }
+        check(Phase::Installed)
+    })();
+    if let Err(e) = result {
+        let mut failed = vec![];
+        for (mut backup, old) in staged.into_iter().zip(&changes[..applied]).rev() {
+            if !can_undo(&old.dest, old.data) || fs::rename(&backup, &old.dest).is_err() {
+                backup.disable_cleanup(true);
+                failed.push(backup.to_path_buf());
+            }
+        }
+        if !failed.is_empty() {
+            return Err(io::Error::other(format!(
+                "{e}. Rollback incomplete. Backups at {failed:?}"
+            )));
+        }
+        return if applied == 0 { Ok(false) } else { Err(e) };
     }
     Ok(true)
 }
@@ -129,11 +209,12 @@ pub(super) fn apply(
     parent: &Path,
     changes: &[Change<'_>],
     rename: impl Fn(&Path, &Path, bool) -> io::Result<()>,
+    check: &Check<'_>,
 ) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if changes.len() <= 8
         && changes.iter().all(|c| c.existed && c.data.is_some())
-        && replace_batch(parent, changes, &rename)?
+        && replace_batch(parent, changes, &rename, check)?
     {
         return Ok(());
     }
@@ -152,8 +233,9 @@ pub(super) fn apply(
     )?;
     let mut applied = 0;
     let mut exchanged = vec![false; changes.len()];
-    let mut created = vec![];
+    let mut created = std::collections::BTreeSet::new();
     let mut prepared = HashSet::new();
+    check(Phase::Staged)?;
     let result = (|| {
         for (i, c) in changes.iter().enumerate() {
             let folder = c.dest.parent().unwrap();
@@ -181,11 +263,15 @@ pub(super) fn apply(
                 rename(&stage(i), &c.dest, false)?;
             }
         }
-        Ok(())
+        check(Phase::Installed)
     })();
     if let Err(error) = result {
         let mut failed = false;
         for (i, c) in changes[..applied].iter().enumerate().rev() {
+            if !can_undo(&c.dest, c.data) {
+                failed = true;
+                continue;
+            }
             if exchanged[i] {
                 failed |= fs::rename(stage(i), &c.dest).is_err();
                 continue;
@@ -197,9 +283,7 @@ pub(super) fn apply(
                 failed = true;
             }
         }
-        for dir in created {
-            let _ = fs::remove_dir(dir);
-        }
+        failed |= prune(created);
         if failed {
             return Err(io::Error::other(format!(
                 "{error}. Rollback incomplete. Backups at {}",

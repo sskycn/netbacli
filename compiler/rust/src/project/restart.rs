@@ -16,6 +16,19 @@ pub(crate) struct Inputs {
 }
 
 impl Inputs {
+    pub(super) fn current(&self, cfg: &Config, buffer: &mut [u8]) -> bool {
+        !self.inconsistent
+            && [(&cfg.src, &self.source), (&cfg.dist, &self.ui)]
+                .into_iter()
+                .all(|(root, names)| {
+                    names.iter().all(|(name, hash)| {
+                        paths::regular(root, name, &Location::project()).is_ok_and(|(path, _)| {
+                            paths::file_digest(&path, buffer).as_ref().ok() == Some(hash)
+                        })
+                    })
+                })
+    }
+
     pub fn record(&mut self, name: &str, hash: String) {
         if let Some(old) = self.source.get(name) {
             self.inconsistent |= old != &hash;
@@ -26,10 +39,10 @@ impl Inputs {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Record {
+pub(super) struct Record<I = Inputs> {
     version: u8,
     signature: String,
-    inputs: Inputs,
+    pub inputs: I,
     pub bundle: Option<chunks::Linked>,
     // A default build has no public manifest. Keep its non-SSR page and
     // file metadata private so a cache hit can return the same report.
@@ -62,7 +75,7 @@ fn signature(
 
 pub(super) fn save(
     cfg: &Config,
-    inputs: Inputs,
+    inputs: &Inputs,
     bundle: Option<chunks::Linked>,
     files: &Files,
     manifest: &Manifest,
@@ -89,7 +102,7 @@ pub(super) fn save(
         }
         Some(serde_json::to_value(manifest).ok()?)
     };
-    let signature = signature(cfg, &inputs, &bundle, &outputs, &index);
+    let signature = signature(cfg, inputs, &bundle, &outputs, &index);
     serde_json::to_value(Record {
         version: 1,
         signature,
@@ -150,19 +163,11 @@ impl Saved {
             return None;
         }
         let mut buffer = vec![0; paths::VERIFY_BUFFER];
-        let mut verify = |root: &std::path::Path, name: &str, hash: &str| {
-            let (path, _) = paths::regular(root, name, &Location::project()).ok()?;
-            (paths::file_digest(&path, &mut buffer).ok()? == hash).then_some(())
-        };
-        let inputs = &self.graph.inputs;
-        for (root, names) in [(&cfg.src, &inputs.source), (&cfg.dist, &inputs.ui)] {
-            for (name, hash) in names {
-                verify(root, name, hash)?;
-            }
-        }
+        self.graph.inputs.current(cfg, &mut buffer).then_some(())?;
         for (name, hash) in &self.files {
             if !cfg.settings.manifest || name != "netbaui-manifest.json" {
-                verify(&self.root, name, hash)?;
+                let (path, _) = paths::regular(&self.root, name, &Location::project()).ok()?;
+                (paths::file_digest(&path, &mut buffer).ok()? == *hash).then_some(())?;
             }
         }
         Some(BuildReport {

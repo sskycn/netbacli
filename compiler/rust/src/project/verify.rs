@@ -81,11 +81,22 @@ fn references(name: &str, bytes: &[u8], base: &str) -> CompileResult<HashSet<Str
     Ok(edges)
 }
 
-pub(super) fn published(cfg: &Config, files: &Files, manifest: &Manifest) -> CompileResult<()> {
+pub(super) fn published(
+    cfg: &Config,
+    files: &Files,
+    managed: Option<&indexmap::IndexMap<String, String>>,
+) -> CompileResult<()> {
     let at = Location::project();
+    if let Some(managed) = managed
+        && (managed.len() != files.len()
+            || files
+                .iter()
+                .any(|(name, file)| managed.get(name) != Some(&file.hash)))
+    {
+        return Err(at.error("NB5001", "Managed output list differs from clean build"));
+    }
     let mut scratch = vec![0; paths::VERIFY_BUFFER];
-    // Compare byte-for-byte first. Parse those same bytes without loading
-    // another full copy of the publication, including large binary downloads.
+    // Compare byte-for-byte without loading another copy of large downloads.
     for (name, file) in files {
         let (path, _) = paths::regular(&cfg.out, name, &at)?;
         if !paths::matches_bytes(&path, &file.data, &mut scratch).unwrap_or(false) {
@@ -95,6 +106,12 @@ pub(super) fn published(cfg: &Config, files: &Files, manifest: &Manifest) -> Com
             ));
         }
     }
+    Ok(())
+}
+
+// Reject a broken graph or encoding before any output becomes visible.
+pub(super) fn planned(cfg: &Config, files: &Files, manifest: &Manifest) -> CompileResult<()> {
+    let at = Location::project();
     for (variants, suffix) in [(&manifest.brotli, ".br"), (&manifest.gzip, ".gz")] {
         for record in variants {
             let name = &record.path;

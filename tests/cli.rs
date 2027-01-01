@@ -957,3 +957,134 @@ fn publication_rechecks_inputs_and_article_membership_after_waiting_for_writer()
         assert!(!kit.file("elsewhere").exists());
     }
 }
+
+fn set_routes(kit: &Kit, routes: Value) {
+    let config = kit.file("src/application.json");
+    let mut app: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let text = serde_json::json!({"routes":routes}).to_string();
+    app["generated"]["application.routes.json"] = netba_tools::workspace::store::hash(&text).into();
+    fs::write(config, app.to_string()).unwrap();
+    fs::write(kit.file("src/application.routes.json"), text).unwrap();
+}
+
+#[test]
+fn route_checks_match_across_content_and_publish() {
+    for args in [&["content"][..], &["content", "--write"], &["publish"]] {
+        for path in ["/news/", "/:slug", "/blog/:x/:x", "/bad%2Fpath"] {
+            let kit = company();
+            set_routes(
+                &kit,
+                serde_json::json!([
+                    {"path":path, "file":"index.html","name":"home","mode":"csr"}
+                ]),
+            );
+            let before = fs::read(kit.file("src/application.json")).unwrap();
+            kit.invoke("netba", args, 1);
+            assert_eq!(fs::read(kit.file("src/application.json")).unwrap(), before);
+            assert!(!kit.file("src/pages/news.html").exists());
+            assert!(!kit.file("dist").exists());
+        }
+    }
+}
+
+#[test]
+fn deep_failure_restores_sources_state_and_outputs() {
+    let kit = company();
+    fs::write(
+        kit.file("netbaui.config.json"),
+        r#"{"base":"/","manifest":true}"#,
+    )
+    .unwrap();
+    fs::write(kit.file("src/content/a.md"), ARTICLE).unwrap();
+    kit.run(&["publish"]);
+    let snapshot = || {
+        [
+            "src/application.json",
+            "src/application.routes.json",
+            "src/pages/story.html",
+            "src/feed.xml",
+            "dist/story.html",
+            "dist/netbaui-manifest.json",
+            ".dist.netbaui-state.json",
+        ]
+        .map(|path| fs::read(kit.file(path)).unwrap())
+    };
+    let before = snapshot();
+    fs::write(
+        kit.file("src/content/a.md"),
+        ARTICLE.replace("First", "Second"),
+    )
+    .unwrap();
+    fs::write(
+        kit.file("src/content/b.md"),
+        ARTICLE.replace("story", "added"),
+    )
+    .unwrap();
+    fs::write(
+        kit.file("src/pages/index.html"),
+        r#"<a href="/missing.html">broken</a>"#,
+    )
+    .unwrap();
+    let result = kit.invoke("netba", &["publish"], 1);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("missing output"),
+        "{result:?}"
+    );
+    assert!(!kit.file("src/pages/added.html").exists());
+    assert!(!kit.file("dist/added.html").exists());
+    assert_eq!(before, snapshot());
+}
+
+#[test]
+fn concurrent_article_edit_after_source_writes_aborts_publication() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    for args in [&["publish"][..], &["content", "--write"]] {
+        let kit = company();
+        let article = kit.file("src/content/a.md");
+        fs::write(&article, ARTICLE).unwrap();
+        kit.run(&["publish"]);
+        let original = fs::read(kit.file("src/application.json")).unwrap();
+        let state = fs::read(kit.file(".dist.netbaui-state.json")).unwrap();
+        for i in 0..40 {
+            fs::write(
+                kit.file(&format!("src/content/post-{i}.md")),
+                ARTICLE.replace("story", &format!("extra-{i}")),
+            )
+            .unwrap();
+        }
+        let mut child = kit
+            .command("netba")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let generated = kit.file("src/pages/extra-0.html");
+        while !generated.exists() {
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        fs::write(&article, ARTICLE.replace("First", "Concurrent")).unwrap();
+        let result = finish_with_timeout(child);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("变化"),
+            "{result:?}"
+        );
+        assert!(!generated.exists());
+        assert_eq!(
+            fs::read(kit.file("src/application.json")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read(kit.file(".dist.netbaui-state.json")).unwrap(),
+            state
+        );
+        assert!(!kit.file("dist/extra-0.html").exists());
+        assert!(fs::read_to_string(article).unwrap().contains("Concurrent"));
+    }
+}

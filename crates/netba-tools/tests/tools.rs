@@ -330,6 +330,7 @@ fn failed_history_finalization_retains_a_restorable_record_and_warns() {
     let mut undo = ws.empty_plan().unwrap();
     history::restore(&ws, &mut undo, id).unwrap();
     undo.apply(&ws, || Ok(())).unwrap();
+    assert!(!pending.exists());
     assert_eq!(ws.source(entry).unwrap().unwrap(), before);
     assert!(ws.take_warnings().is_empty());
 }
@@ -359,13 +360,104 @@ fn journal_failures_do_not_leave_unreported_changes() {
     let error = plan()
         .apply(&ws, || Err("build failed".into()))
         .unwrap_err();
-    assert!(error.contains("build failed") && error.contains(".pending.json"));
+    assert!(error.contains("build failed") && !error.contains(".pending.json"));
     assert_eq!(ws.source(entry).unwrap().unwrap(), before);
-    let record = fs::read_dir(history)
+    assert_eq!(fs::read_dir(history).unwrap().count(), 0);
+}
+
+#[test]
+fn partial_rollback_keeps_evidence_and_never_overwrites_external_changes() {
+    use netba_tools::workspace::{history, store::Workspace};
+    let (_dir, options) = fixture();
+    let ws = Workspace::open(&options).unwrap();
+    let entry = "pages/index.html";
+    let before = ws.source(entry).unwrap().unwrap();
+    let mut plan = ws.empty_plan().unwrap();
+    plan.draft_stamp = Some("reviewed".into());
+    plan.patch(&ws, entry, before.clone(), "candidate".into())
+        .unwrap();
+    plan.record("src/pages/new.html".into(), None, "new".into(), "create")
+        .unwrap();
+    let new = ws.root.join("src/pages/new.html");
+    let error = plan
+        .apply(&ws, || {
+            fs::write(&new, "external").unwrap();
+            Err("build failed".into())
+        })
+        .unwrap_err();
+    assert!(error.contains("回滚") && error.contains(".pending.json"));
+    assert_eq!(ws.source(entry).unwrap().unwrap(), before);
+    assert_eq!(fs::read_to_string(&new).unwrap(), "external");
+    let record = fs::read_dir(ws.root.join(".netbaui/history"))
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    assert!(record.to_str().unwrap().ends_with(".pending.json"));
+    let id = record.file_stem().unwrap().to_str().unwrap();
+    assert!(id.ends_with(".pending"));
+    #[cfg(feature = "editor-api")]
+    assert_eq!(
+        history::inspect(&ws, b"{}").unwrap()[0]["rollbackIncomplete"],
+        true
+    );
+    assert!(history::restore(&ws, &mut ws.empty_plan().unwrap(), id).is_err());
+    assert!(record.is_file());
+}
+
+#[test]
+fn interrupted_prefix_can_be_undone_and_only_resolved_records_are_pruned() {
+    use netba_tools::workspace::{history, store::Workspace};
+    let (_dir, options) = fixture();
+    let ws = Workspace::open(&options).unwrap();
+    let mut plan = ws.empty_plan().unwrap();
+    plan.draft_stamp = Some("reviewed".into());
+    for name in ["one", "two"] {
+        plan.record(
+            format!("src/pages/{name}.html"),
+            None,
+            name.into(),
+            "create",
+        )
+        .unwrap();
+    }
+    // Simulate an interruption immediately after a single rename.
+    let pending = history::prepare(&ws, &plan).unwrap().unwrap();
+    let id = pending.file_stem().unwrap().to_str().unwrap();
+    let first = ws.root.join("src/pages/one.html");
+    fs::write(&first, "one").unwrap();
+    #[cfg(feature = "editor-api")]
+    {
+        let pending = history::inspect(&ws, b"{}").unwrap();
+        assert_eq!(pending[0]["interrupted"], true);
+        assert_eq!(pending[0]["rollbackIncomplete"], false);
+    }
+    let dir = pending.parent().unwrap();
+    let damaged = dir.join(format!("111-{}.pending.json", "b".repeat(48)));
+    fs::write(&damaged, "{").unwrap();
+    let folder = dir.join(format!("112-{}.pending.json", "c".repeat(48)));
+    fs::write(
+        &folder,
+        r#"{"src":"src","files":[],"folders":[["src/pages",true]]}"#,
+    )
+    .unwrap();
+    let foreign = dir.join(format!("113-{}.pending.json", "d".repeat(48)));
+    fs::write(&foreign, r#"{"src":"other","files":[{"entry":"pages/other.html","before":null,"after":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"folders":[]}"#).unwrap();
+    let untouched = dir.join(format!("114-{}.pending.json", "e".repeat(48)));
+    fs::write(
+        &untouched,
+        r#"{"src":"src","files":[],"folders":[["src/unused",true]]}"#,
+    )
+    .unwrap();
+    let mut undo = ws.empty_plan().unwrap();
+    undo.draft_stamp = Some("reviewed".into());
+    history::restore(&ws, &mut undo, id).unwrap();
+    assert_eq!(undo.changes.len(), 1);
+    assert!(pending.is_file());
+    undo.apply(&ws, || Ok(())).unwrap();
+    assert!(!first.exists());
+    assert!(!pending.exists());
+    assert!(!untouched.exists());
+    assert!(damaged.is_file() && folder.is_file() && foreign.is_file());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 4);
 }

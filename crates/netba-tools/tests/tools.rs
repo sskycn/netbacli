@@ -188,6 +188,33 @@ fn recovered_draft_index_cannot_authorize_a_reviewed_write() {
 }
 
 #[test]
+fn incomplete_journal_must_not_turn_an_edit_into_a_deletion() {
+    use netba_tools::workspace::{
+        history,
+        store::{Workspace, hash},
+    };
+    let (_dir, options) = fixture();
+    let ws = Workspace::open(&options).unwrap();
+    let entry = "pages/index.html";
+    let text = ws.source(entry).unwrap().unwrap();
+    let id = format!("123-{}.pending", "a".repeat(48));
+    let dir = ws.root.join(".netbaui/history");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.json"));
+    for file in [
+        serde_json::json!({"entry":entry, "after":hash(&text)}),
+        serde_json::json!({"entry":"pages/missing.html", "before":"lost"}),
+    ] {
+        let invalid = serde_json::json!({"files":[file], "folders":[]});
+        fs::write(&path, invalid.to_string()).unwrap();
+        let mut plan = ws.empty_plan().unwrap();
+        assert!(history::restore(&ws, &mut plan, &id).is_err());
+        assert!(plan.changes.is_empty());
+        assert!(path.exists());
+    }
+}
+
+#[test]
 fn recovery_is_scoped_to_the_original_source_directory() {
     use netba_tools::workspace::{history, store::Workspace};
     let (_dir, options) = fixture();

@@ -73,13 +73,7 @@ impl Registry {
     // themselves serialize writers across an update or uninstall.
     fn lock_writes(&self) -> io::Result<fs::File> {
         fs::create_dir_all(&self.0)?;
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.0.join(".lock"))?;
-        lock.lock()?;
-        Ok(lock)
+        Ok(netba_lock::exclusive(&self.0.join(".lock"))?.file)
     }
 
     fn path(&self, name: &str) -> io::Result<PathBuf> {
@@ -87,8 +81,7 @@ impl Registry {
         Ok(self.0.join(format!("{name}.json")))
     }
     pub fn get(&self, name: &str) -> io::Result<Product> {
-        let _guard = self.lock_reads()?;
-        self.read_product(name)
+        self.read_snapshot(|| self.read_product(name))
     }
     fn read_product(&self, name: &str) -> io::Result<Product> {
         let path = self.path(name)?;
@@ -101,19 +94,23 @@ impl Registry {
         }
         Ok(product)
     }
-    fn lock_reads(&self) -> io::Result<Option<fs::File>> {
-        // Existing read-only registries may predate the lock file.
-        match fs::File::open(self.0.join(".lock")) {
-            Ok(lock) => {
-                lock.lock_shared()?;
-                Ok(Some(lock))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    // A first writer can create the lock while a legacy directory is being
+    // read. Retry that read under the new lock, including a transient error.
+    fn read_snapshot<T>(&self, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        let path = self.0.join(".lock");
+        let guard = netba_lock::shared(&path)?;
+        let result = read();
+        if guard.is_none()
+            && let Some(_guard) = netba_lock::shared(&path)?
+        {
+            return read();
         }
+        result
     }
     pub fn list(&self) -> io::Result<Vec<Product>> {
-        let _guard = self.lock_reads()?;
+        self.read_snapshot(|| self.read_list())
+    }
+    fn read_list(&self) -> io::Result<Vec<Product>> {
         let entries = match fs::read_dir(&self.0) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
             result => result?,
@@ -135,8 +132,23 @@ impl Registry {
         Ok(products)
     }
     pub fn register(&self, file: &Path, update: bool) -> io::Result<Product> {
+        // A pipe can wait for its producer indefinitely. Consume that stream
+        // before locking, but always read ordinary descriptors under the lock.
+        let stream = if fs::metadata(file).is_ok_and(|m| !m.is_file()) {
+            Some(Product::read(file)?)
+        } else {
+            None
+        };
         let _guard = self.lock_writes()?;
-        let product = Product::read(file)?;
+        let product = match stream {
+            Some(product) => product,
+            None if file.metadata()?.is_file() => Product::read(file)?,
+            None => {
+                return Err(invalid(
+                    "Descriptor changed while waiting for registry lock",
+                ));
+            }
+        };
         if !product.executable.is_file() {
             return Err(invalid("Product executable is missing"));
         }

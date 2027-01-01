@@ -1,5 +1,5 @@
 [workspace]
-members = ["compiler/rust", "compiler/rust/encoding", "crates/netba-tools", "crates/netba-manager"]
+members = ["compiler/rust", "compiler/rust/encoding", "crates/netba-tools", "crates/netba-manager", "crates/netba-lock"]
 resolver = "3"
 
 [package]

@@ -100,29 +100,38 @@ fn state_path(out: &Path) -> PathBuf {
 
 // The ownership journal is itself replaced by rename. Lock its stable sibling
 // across both the previous-state check and commit (including rollback).
-pub(super) fn lock(out: &Path, read_only: bool) -> CompileResult<Option<fs::File>> {
+pub(super) fn lock(out: &Path, read_only: bool) -> CompileResult<Option<netba_lock::Lock>> {
     let path = state_path(out).with_extension("lock");
     let exists = inspect(&path, &mut HashSet::new())?.is_some();
+    if read_only {
+        return netba_lock::shared(&path).map_err(conflict);
+    }
     if !exists {
-        if read_only {
-            return Ok(None);
-        }
         fs::create_dir_all(path.parent().unwrap()).map_err(conflict)?;
     }
-    let file = fs::File::options()
-        .read(true)
-        .write(!read_only)
-        .create(!read_only)
-        .truncate(false)
-        .open(&path)
-        .map_err(conflict)?;
-    if read_only {
-        file.lock_shared()
-    } else {
-        file.lock()
+    netba_lock::exclusive(&path).map(Some).map_err(conflict)
+}
+
+pub(super) fn verify_lock(out: &Path, lock: Option<&netba_lock::Lock>) -> CompileResult<()> {
+    let path = state_path(out).with_extension("lock");
+    if let Some(guard) = lock {
+        netba_lock::verify(&guard.file, &path).map_err(conflict)?;
+    } else if path.try_exists().map_err(conflict)? {
+        // A read-only check of an older release raced the very first writer.
+        return Err(conflict("New output lock appeared during verification"));
     }
-    .map_err(conflict)?;
-    Ok(Some(file))
+    Ok(())
+}
+
+// A clean on a project that has never been built should not create a lock
+// or its parent. A first build starting after this point can run after clean.
+pub(super) fn unbuilt(out: &Path) -> CompileResult<bool> {
+    let mut checked = HashSet::new();
+    let state = state_path(out);
+    Ok(
+        inspect(&state.with_extension("lock"), &mut checked)?.is_none()
+            && inspect(&state, &mut checked)?.is_none(),
+    )
 }
 
 // UI modules live outside the watched source tree. Check their canonical
@@ -277,11 +286,16 @@ pub(super) fn managed(cfg: &Config) -> CompileResult<Option<IndexMap<String, Str
     Ok(Some(read_state(&bytes, &path, &owner)?.files))
 }
 
-pub(super) fn saved(cfg: &Config) -> Option<super::restart::Saved> {
+pub(super) fn journal(cfg: &Config) -> Option<Vec<u8>> {
     let path = state_path(&cfg.out);
     inspect(&path, &mut HashSet::new()).ok()??;
+    fs::read(path).ok()
+}
+
+pub(super) fn saved(cfg: &Config, bytes: &[u8]) -> Option<super::restart::Saved> {
+    let path = state_path(&cfg.out);
     let owner = paths::relative(cfg.out.parent()?, &cfg.src).ok()?;
-    let old = read_state(&fs::read(&path).ok()?, &path, &owner).ok()?;
+    let old = read_state(bytes, &path, &owner).ok()?;
     if cfg.settings.precompress && old.encoder != env!("NETBA_ENCODER") {
         return None;
     }
@@ -400,6 +414,7 @@ pub(super) fn publish(
     dry_run: bool,
     last: Option<&Publication>,
     graph: Option<serde_json::Value>,
+    lock: Option<&netba_lock::Lock>,
 ) -> CompileResult<Publication> {
     let parent = cfg.out.parent().unwrap();
     let state = state_path(&cfg.out);
@@ -578,6 +593,7 @@ pub(super) fn publish(
             });
         }
     }
+    verify_lock(&cfg.out, lock)?;
     if dry_run
         || (exists
             && changes.is_empty()
@@ -654,7 +670,7 @@ pub(super) fn publish_distribution(
     files: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> CompileResult<()> {
     let out = root.join("dist");
-    let _lock = lock(&out, false)?;
+    let guard = lock(&out, false)?;
     let mut checked = HashSet::new();
     let mut changes = vec![];
     for (name, data) in files {
@@ -673,6 +689,7 @@ pub(super) fn publish_distribution(
         });
     }
     if !changes.is_empty() {
+        verify_lock(&out, guard.as_ref())?;
         apply(root, &changes, install).map_err(conflict)?;
     }
     Ok(())

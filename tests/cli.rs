@@ -65,6 +65,139 @@ impl Kit {
     }
 }
 
+fn finish_with_timeout(mut child: std::process::Child) -> Output {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("command stalled while waiting for a lock");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn cached_builds_share_reads_but_concurrent_misses_serialize() {
+    use std::{process::Stdio, thread, time::Duration};
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    kit.run(&["build"]);
+    let reader = fs::File::open(kit.file(".dist.netbaui-state.lock")).unwrap();
+    reader.lock_shared().unwrap();
+    let build = || {
+        kit.command("netba")
+            .args(["build", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let finish = |child| {
+        let result = finish_with_timeout(child);
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["rebuilt"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(finish(build()), 0);
+    let before = fs::read(kit.file("dist/index.html")).unwrap();
+    fs::write(kit.file("src/pages/index.html"), "<p>Changed</p>").unwrap();
+    let mut a = build();
+    let mut b = build();
+    thread::sleep(Duration::from_millis(200));
+    assert!(a.try_wait().unwrap().is_none() && b.try_wait().unwrap().is_none());
+    assert_eq!(fs::read(kit.file("dist/index.html")).unwrap(), before);
+    reader.unlock().unwrap();
+    assert_eq!(finish(a) + finish(b), 1);
+    kit.run(&["check", "--deep"]);
+}
+
+#[test]
+fn stale_output_lock_waiters_leave_the_previous_build_intact() {
+    use std::{process::Stdio, thread, time::Duration};
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    let config = kit.file("netbaui.config.json");
+    let original = fs::read(&config).unwrap();
+    kit.run(&["build"]);
+    let path = kit.file(".dist.netbaui-state.lock");
+    let index = kit.file("dist/index.html");
+    let before = fs::read(&index).unwrap();
+    for action in ["clean", "build", "check", "verify", "replace"] {
+        if action == "replace" && !cfg!(unix) {
+            continue; // Windows denies replacement while a lock handle is open.
+        }
+        let lock = fs::File::options().write(true).open(&path).unwrap();
+        lock.lock().unwrap();
+        let mut command = kit.command("netba");
+        match action {
+            "replace" => command.arg("clean"),
+            "verify" => command.args(["check", "--deep"]),
+            _ => command.arg(action),
+        };
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert!(child.try_wait().unwrap().is_none());
+        if action == "replace" {
+            fs::rename(&path, kit.file("retired.lock")).unwrap();
+            fs::File::create_new(&path).unwrap();
+        } else {
+            fs::write(&config, r#"{"outDir":"other"}"#).unwrap();
+        }
+        lock.unlock().unwrap();
+        let result = finish_with_timeout(child);
+        assert_eq!(result.status.code(), Some(1), "{action}: {result:?}");
+        assert_eq!(fs::read(&index).unwrap(), before);
+        assert!(!kit.file("other").exists());
+        fs::write(&config, &original).unwrap();
+    }
+}
+
+#[test]
+fn aliased_publication_locks_fail_without_deadlocking() {
+    use std::process::Stdio;
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    kit.run(&["publish"]);
+    let output = kit.file(".dist.netbaui-state.lock");
+    fs::remove_file(&output).unwrap();
+    fs::hard_link(kit.file(".netbaui/drafts/write.lock"), &output).unwrap();
+    let child = kit
+        .command("netba")
+        .arg("publish")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let result = finish_with_timeout(child);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(kit.file("dist/index.html").is_file());
+}
+
+#[test]
+fn clean_does_not_create_missing_build_directories() {
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    fs::write(
+        kit.file("netbaui.config.json"),
+        r#"{"outDir":"never/built"}"#,
+    )
+    .unwrap();
+    kit.run(&["clean"]);
+    assert!(!kit.file("never").exists());
+}
+
 #[test]
 fn builds_and_cleanup_serialize_on_the_output_directory() {
     use std::{process::Stdio, thread, time::Duration};
@@ -89,10 +222,64 @@ fn builds_and_cleanup_serialize_on_the_output_directory() {
         assert!(child.try_wait().unwrap().is_none());
         assert!(kit.file("dist/index.html").exists());
         lock.unlock().unwrap();
-        let result = child.wait_with_output().unwrap();
+        let result = finish_with_timeout(child);
         assert!(result.status.success(), "{result:?}");
     }
     assert!(!kit.file("dist/index.html").exists());
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn a_slow_descriptor_pipe_does_not_block_registry_readers() {
+    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, openat};
+    use std::{
+        io::Write,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let kit = Kit::new();
+    let path = kit.file("descriptor");
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let products = kit.file(".test-products/products");
+    fs::create_dir_all(&products).unwrap();
+    let lock = fs::File::create_new(products.join(".lock")).unwrap();
+    let mut child = kit
+        .command("netba")
+        .args(["install", "descriptor"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Opening the writer succeeds only after the installer has opened its reader.
+    let start = Instant::now();
+    let mut pipe = loop {
+        match openat(CWD, &path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(fd) => break fs::File::from(fd),
+            Err(rustix::io::Errno::NXIO)
+                if start.elapsed() < Duration::from_secs(5)
+                    && child.try_wait().unwrap().is_none() =>
+            {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("installer did not open the descriptor: {e}");
+            }
+        }
+    };
+    let available = lock.try_lock();
+    if available.is_ok() {
+        lock.unlock().unwrap();
+    }
+    let descriptor = serde_json::json!({"schema":1,"name":"db","version":"1.0",
+        "executable":kit.root.path().join(exe("netba"))});
+    pipe.write_all(descriptor.to_string().as_bytes()).unwrap();
+    drop(pipe);
+    let result = finish_with_timeout(child);
+    assert!(result.status.success(), "{result:?}");
+    available.unwrap();
 }
 
 #[test]
@@ -123,7 +310,7 @@ fn registry_readers_and_writers_wait_for_the_same_lock_before_checking_state() {
         if child.try_wait().unwrap().is_some() {
             panic!(
                 "{action} exited while locked: {:?}",
-                child.wait_with_output().unwrap()
+                finish_with_timeout(child)
             );
         }
         // Both the input descriptor and the registry can change while waiting.
@@ -136,7 +323,7 @@ fn registry_readers_and_writers_wait_for_the_same_lock_before_checking_state() {
             fs::remove_file(registry.join("db.json")).unwrap();
         }
         lock.unlock().unwrap();
-        let output = child.wait_with_output().unwrap();
+        let output = finish_with_timeout(child);
         assert_eq!(output.status.success(), action != "update", "{output:?}");
         if matches!(action, "install" | "info") {
             assert_eq!(

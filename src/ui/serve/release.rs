@@ -164,7 +164,9 @@ impl Variant {
         }
         if remaining != 0
             || self.etag != format!("\"{}\"", hex_digest(&digest.finalize()))
-            || Stamp::read(&input) != stamp
+            // An ancestor directory may have been swapped while the open
+            // handle continued to point at an unchanged old file.
+            || Stamp::read(&self.open()?) != stamp
         {
             return Err(mismatch());
         }
@@ -483,12 +485,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn replacement_during_verification_invalidates_the_copy() {
-        struct Swap(PathBuf);
+        struct Swap(PathBuf, bool);
         impl Write for Swap {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                let next = self.0.with_extension("tmp");
-                fs::write(&next, b"new")?;
-                fs::rename(next, &self.0)?;
+                if self.1 {
+                    let parent = self.0.parent().unwrap();
+                    fs::rename(parent, parent.with_extension("previous"))?;
+                    fs::create_dir(parent)?;
+                    fs::write(&self.0, b"new")?;
+                    fs::hard_link(&self.0, parent.join("alias"))?;
+                } else {
+                    let next = self.0.with_extension("tmp");
+                    fs::write(&next, b"new")?;
+                    fs::rename(next, &self.0)?;
+                }
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -496,23 +506,30 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap().join("public");
+        fs::create_dir(&root).unwrap();
         let path = root.join("site.css");
-        fs::write(&path, b"old").unwrap();
         let record = FileRecord {
             path: "site.css".into(),
             bytes: 3,
             hash: hex_digest(&Sha256::digest(b"old")),
         };
-        let variant = Variant::verify(&root, &record, None, &mut 3, None).unwrap();
-        assert_eq!(
-            variant
-                .copy_verified(&mut Swap(path), None)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(variant.response_body(false).is_err());
+        for directory in [false, true] {
+            fs::write(&path, b"old").unwrap();
+            if directory {
+                fs::hard_link(&path, root.join("alias")).unwrap();
+                assert!(!Stamp::read(&File::open(&path).unwrap()).unwrap().reusable());
+            }
+            let variant = Variant::verify(&root, &record, None, &mut 3, None).unwrap();
+            assert_eq!(
+                variant
+                    .copy_verified(&mut Swap(path.clone(), directory), None)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(variant.response_body(false).is_err());
+        }
     }
 
     #[test]

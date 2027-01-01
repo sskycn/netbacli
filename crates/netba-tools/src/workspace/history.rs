@@ -20,7 +20,11 @@ const MAX: u64 = 64 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 struct File {
     entry: String,
+    // Explicit null means creation or removal. An omitted field is damage,
+    // and must never authorize deleting or recreating a user's file.
+    #[serde(deserialize_with = "Option::deserialize")]
     before: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     after: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
@@ -67,10 +71,22 @@ fn records(ws: &Workspace) -> Result<Vec<String>> {
 }
 fn read(ws: &Workspace, id: &str) -> Result<Record> {
     let file = location(ws, id)?;
-    if fs::metadata(&file).map_err(|e| e.to_string())?.len() > MAX {
+    let info = fs::symlink_metadata(&file).map_err(|e| e.to_string())?;
+    if !info.is_file() {
+        return Err("历史记录必须是普通文件".into());
+    }
+    if info.len() > MAX {
         return Err("历史记录过大".into());
     }
-    serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let record: Record = serde_json::from_slice(&fs::read(file).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if record.files.iter().any(|f| match &f.after {
+        Some(digest) => digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => f.before.is_none(),
+    }) {
+        return Err("无效的历史记录".into());
+    }
+    Ok(record)
 }
 #[cfg(feature = "editor-api")]
 pub fn inspect(ws: &Workspace, body: &[u8]) -> Result<Value> {

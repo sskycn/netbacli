@@ -960,6 +960,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "indexmap",
+ "netba-lock",
  "netbaui-encoding",
  "notify",
  "percent-encoding",
@@ -993,9 +994,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "netba-lock"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "winapi-util",
+]
+
+[[package]]
 name = "netba-manager"
 version = "0.1.0"
 dependencies = [
+ "netba-lock",
  "serde",
  "serde_json",
  "tempfile",
@@ -1009,6 +1019,7 @@ dependencies = [
  "getrandom 0.4.4",
  "indexmap",
  "netba-compiler",
+ "netba-lock",
  "percent-encoding",
  "saphyr-parser",
  "serde",

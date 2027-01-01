@@ -14,7 +14,7 @@ required-features = ["project"]
 
 [features]
 project = [
-    "dep:netbaui-encoding", "dep:base64",
+    "dep:netbaui-encoding", "dep:netba-lock", "dep:base64",
     "dep:swc_html_codegen", "dep:swc_html_minifier",
     "dep:swc_css_ast", "dep:swc_css_parser", "dep:swc_css_minifier", "dep:swc_css_codegen",
     "dep:swc_ecma_ast", "dep:swc_ecma_parser", "dep:swc_ecma_minifier",
@@ -47,6 +47,7 @@ swc_ecma_utils = { version = "37", optional = true }
 swc_ecma_transforms_typescript = { version = "=59.0.0", optional = true }
 base64 = { version = "0.23", optional = true }
 netbaui-encoding = { path = "encoding", optional = true }
+netba-lock = { path = "../../crates/netba-lock", optional = true }
 notify = { version = "8.2", optional = true }
 tiny_http = { version = "0.12", optional = true }
 saphyr-parser = { version = "0.5", optional = true }

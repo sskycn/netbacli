@@ -170,7 +170,7 @@ pub struct ProjectConfig<'a> {
 pub struct Project {
     options: ProjectOptions,
     config: Config,
-    output_lock: Option<fs::File>,
+    output_lock: Option<netba_lock::Lock>,
     graph: Graph,
     full: bool,
     production: bool,
@@ -180,7 +180,8 @@ pub struct Project {
 
 impl Project {
     /// Reserve the output before rechecking a reviewed source transaction.
-    /// Hold the reservation through the final build and verification.
+    /// The next build consumes the reservation, including any verification
+    /// performed by build_verified. Dropping the project also releases it.
     pub fn reserve_output(&mut self) -> Result<(), Diagnostic> {
         if self.output_lock.is_none() {
             self.output_lock = output::lock(&self.config.out, false).map_err(|e| *e)?;
@@ -188,22 +189,42 @@ impl Project {
         Ok(())
     }
 
-    fn lock_output(&self, read_only: bool) -> CompileResult<Option<fs::File>> {
+    fn lock_output(&self, read_only: bool) -> CompileResult<Option<netba_lock::Lock>> {
         if self.output_lock.is_some() {
             return Ok(None);
         }
         output::lock(&self.config.out, read_only)
     }
 
+    // Never switch outputs while holding a lock for the previous path.
+    fn check_locked_config(&self) -> CompileResult<()> {
+        if self.config != Config::load(self.options.clone(), self.production)? {
+            return Err(Location::project()
+                .error("NB5001", "Configuration changed before output transaction"));
+        }
+        Ok(())
+    }
+
     /// Retire only unchanged files owned by this project, using the same
     /// verified, reversible transaction as a build that drops an output.
     pub fn clean(self, dry_run: bool) -> CompileResult<Vec<String>> {
         let cfg = &self.config;
-        let _lock = self.lock_output(dry_run)?;
+        if output::unbuilt(&cfg.out)? {
+            return Ok(Vec::new());
+        }
+        let lock = self.lock_output(dry_run)?;
+        self.check_locked_config()?;
         let Some(files) = output::managed(cfg)? else {
             return Ok(Vec::new());
         };
-        output::publish(cfg, &Files::new(), dry_run, None, None)?;
+        output::publish(
+            cfg,
+            &Files::new(),
+            dry_run,
+            None,
+            None,
+            lock.as_ref().or(self.output_lock.as_ref()),
+        )?;
         Ok(files.into_keys().collect())
     }
 
@@ -296,7 +317,9 @@ impl Project {
     }
 
     pub fn build(&mut self, request: BuildRequest) -> Result<BuildReport, Diagnostic> {
-        self.update(request, true)
+        let result = self.update(request, true);
+        self.output_lock = None;
+        result
     }
 
     /// Run the read-only project check with additional static page diagnostics.
@@ -567,17 +590,45 @@ impl Project {
         let cfg = &self.config;
         let mut clock = std::time::Instant::now();
         let mut analysis = self.analysis.take();
-        let _lock = self.lock_output(check)?;
-        let entries = self.entries()?;
-        // Audits need the expanded tree and source locations. Watchers own
-        // their richer in-memory graph and must subscribe before compiling.
+        // Only one-shot builds can finish entirely from a verified disk cache.
         let persistent = !deep && !retain && !self.audit && cfg.single.is_none();
-        let disk = (persistent && analysis.is_none())
-            .then(|| output::saved(cfg))
-            .flatten();
-        if let Some(report) = disk.as_ref().and_then(|s| s.unchanged(cfg, &entries)) {
-            return Ok(report);
+        let probe = persistent && analysis.is_none();
+        let mut shared = probe && !check && self.output_lock.is_none();
+        let mut lock = self.lock_output(check || shared)?;
+        if lock.as_ref().is_some_and(|lock| lock.waited) || (deep && self.output_lock.is_none()) {
+            self.check_locked_config()?;
         }
+        let mut missed = None;
+        let (entries, disk) = loop {
+            if !shared || lock.is_some() {
+                let entries = self.entries()?;
+                let journal = probe.then(|| output::journal(cfg)).flatten();
+                // If the journal is byte-identical, go straight to compilation.
+                // Only reuse the parsed metadata, never a prior cache hit.
+                if let Some((previous, disk)) = missed.take()
+                    && journal.as_ref() == Some(&previous)
+                {
+                    break (entries, Some(disk));
+                }
+                let disk = journal
+                    .as_deref()
+                    .and_then(|bytes| output::saved(cfg, bytes));
+                if let Some(report) = disk.as_ref().and_then(|s| s.unchanged(cfg, &entries)) {
+                    output::verify_lock(&cfg.out, lock.as_ref().or(self.output_lock.as_ref()))?;
+                    return Ok(report);
+                }
+                if !shared {
+                    break (entries, disk);
+                }
+                missed = journal.zip(disk);
+            }
+            // Drop the read lock before waiting for a writer. Never upgrade
+            // in place or reuse entries, config or journal from before the gap.
+            drop(lock);
+            lock = output::lock(&cfg.out, false)?;
+            self.check_locked_config()?;
+            shared = false;
+        };
         let mut files = Files::with_capacity(entries.len());
         let mut templates = compose::Templates::new(cfg.src.clone());
         // Incremental builds have verified every retained UI input against disk.
@@ -864,6 +915,7 @@ impl Project {
         };
         let saved = restart
             .and_then(|(inputs, bundle)| restart::save(cfg, inputs, bundle, &files, &manifest));
+        let guard = lock.as_ref().or(self.output_lock.as_ref());
         if deep {
             verify::published(cfg, &files, &manifest)?;
             if let Some(managed) = managed
@@ -875,8 +927,10 @@ impl Project {
                 return Err(Location::project()
                     .error("NB5001", "Managed output list differs from clean build"));
             }
+            output::verify_lock(&cfg.out, guard)?;
         } else {
-            next.published = output::publish(cfg, &files, check, retain.then_some(last), saved)?;
+            next.published =
+                output::publish(cfg, &files, check, retain.then_some(last), saved, guard)?;
         }
         if retain {
             if !self.full {

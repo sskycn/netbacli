@@ -66,14 +66,9 @@ pub fn locked(ws: &Workspace) -> Result<(fs::File, std::path::PathBuf, Index, bo
         }
     }
     let dir = target(&ws.root, &folder)?;
-    let guard = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(target(&dir, "lock")?)
-        .map_err(failure)?;
-    guard.lock().map_err(failure)?;
+    let guard = netba_lock::exclusive(&target(&dir, "lock")?)
+        .map_err(failure)?
+        .file;
     let mut recovered = false;
     let index = if !target(&dir, "index.json")?.try_exists().map_err(failure)?
         && !target(&dir, "previous.json")?

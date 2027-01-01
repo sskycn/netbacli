@@ -106,14 +106,9 @@ impl Workspace {
         fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         let _ = fs::File::create_new(target(&self.root, ".netbaui/drafts/.gitignore")?)
             .and_then(|mut f| f.write_all(b"*\n"));
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        lock.lock().map_err(|e| e.to_string())?;
-        Ok(lock)
+        netba_lock::exclusive(&path)
+            .map(|lock| lock.file)
+            .map_err(|e| e.to_string())
     }
 
     /// Non-fatal post-commit diagnostics for CLI and editor hosts.

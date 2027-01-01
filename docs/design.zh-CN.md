@@ -2,15 +2,18 @@
 
 [English](design.md) · [迁移明细](migration.zh-CN.md) · [命令](commands.zh-CN.md)
 
-Workspace 按依赖边界划分为五个包。项目配置、构建、资源优化和开发预览共用一张增量依赖图，因此保留在同一 crate 内。诊断随着编译结果传递，避免不同宿主重新解析错误文本。
+Workspace 按依赖边界划分为六个包。项目配置、构建、资源优化和开发预览共用一张增量依赖图，因此保留在同一 crate 内。诊断随着编译结果传递，避免不同宿主重新解析错误文本。
 
 | 包 | 职责 | 仓库内依赖 |
 | --- | --- | --- |
 | netba-cli | netba 入口、参数、信号、输出、发布站点、部署和编辑器启动 | tools、compiler、manager |
-| netba-tools | 共享命令、元数据、代码生成、OpenAPI、审阅、升级、发布、运行库校验 | compiler |
-| netba-compiler | HTML 组件、SWC 转换、项目配置、构建图、缓存、资源、SSR 模板、监听与预览 | 可选 encoding |
+| netba-tools | 共享命令、元数据、代码生成、OpenAPI、审阅、升级、发布、运行库校验 | compiler、lock |
+| netba-compiler | HTML 组件、SWC 转换、项目配置、构建图、缓存、资源、SSR 模板、监听与预览 | 可选 encoding、lock |
 | netbaui-encoding | 压缩与编码 | 无 |
-| netba-manager | 描述文件校验、本地注册、构造产品调用 | 无 |
+| netba-manager | 描述文件校验、本地注册、构造产品调用 | lock |
+| netba-lock | 跨进程共享锁、独占锁、锁文件身份检查 | 无 |
+
+发布依次获取工作区写锁、必要的草稿索引锁和输出目录锁。产品注册使用独立锁。单次构建可以在共享锁下校验缓存。若未命中，会先释放共享锁，再获取独占锁并重新核对配置、页面和产物清单。`build_verified` 持有输出锁直到验证结束。长驻项目每次调用 `build` 结束后都会释放预留的输出锁，包括构建失败时。
 
 ## 共享库
 

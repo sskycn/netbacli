@@ -51,6 +51,43 @@ fn fixture() -> (tempfile::TempDir, ProjectOptions) {
 }
 
 #[test]
+#[cfg(unix)]
+fn replacing_a_reserved_lock_blocks_the_commit() {
+    let (dir, options) = fixture();
+    let mut project = Project::open(options).unwrap();
+    project.reserve_output().unwrap();
+    let path = dir.path().join(".dist.netbaui-state.lock");
+    fs::rename(&path, dir.path().join("old.lock")).unwrap();
+    fs::File::create_new(&path).unwrap();
+    assert_eq!(project.build(Full).unwrap_err().code, "NB5001");
+    assert!(!dir.path().join("dist").exists());
+    assert!(!dir.path().join(".dist.netbaui-state.json").exists());
+}
+
+#[test]
+fn a_retained_project_releases_its_reservation_after_each_build_attempt() {
+    let (dir, options) = fixture();
+    let mut project = Project::open(options).unwrap();
+    for ok in [true, false] {
+        if !ok {
+            put(
+                dir.path(),
+                "src/pages/a.html",
+                r#"<nb-include src="../missing.html"></nb-include>"#,
+            );
+        }
+        project.reserve_output().unwrap();
+        let lock = fs::File::options()
+            .write(true)
+            .open(dir.path().join(".dist.netbaui-state.lock"))
+            .unwrap();
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(project.build(Full).is_ok(), ok);
+        lock.try_lock().unwrap();
+    }
+}
+
+#[test]
 fn incremental_graph_keeps_failed_edits_and_matches_clean_publication() {
     let (dir, mut options) = fixture();
     let root = dir.path();

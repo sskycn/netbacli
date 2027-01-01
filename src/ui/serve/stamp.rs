@@ -10,12 +10,13 @@ pub(super) struct Stamp {
     size: u64,
     modified: SystemTime,
     changed: (i64, i64),
+    single_link: bool,
 }
 
 impl Stamp {
     pub fn read(file: &File) -> Option<Self> {
         let info = file.metadata().ok()?;
-        let (device, id, changed) = identity(file, &info)?;
+        let (device, id, changed, single_link) = identity(file, &info)?;
         if !info.is_file() || id == 0 || changed.0 <= 0 {
             return None;
         }
@@ -25,26 +26,37 @@ impl Stamp {
             size: info.len(),
             modified: info.modified().ok()?,
             changed,
+            single_link,
         })
     }
 
     // Same-tick stamps can detect a replacement during a read, but cannot
     // establish that two requests saw identical bytes on a coarse clock.
     pub fn reusable(&self) -> bool {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .is_ok_and(|now| self.changed.0 < now.as_secs() as i64)
+        self.single_link
+            && SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|now| self.changed.0 < now.as_secs() as i64)
     }
 }
 
+// A hard-linked file still has an identity for in-flight checks. Its
+// content always needs a fresh digest on the next request.
+type Identity = (u64, u64, (i64, i64), bool);
+
 #[cfg(unix)]
-fn identity(_: &File, info: &std::fs::Metadata) -> Option<(u64, u64, (i64, i64))> {
+fn identity(_: &File, info: &std::fs::Metadata) -> Option<Identity> {
     use std::os::unix::fs::MetadataExt;
-    (info.nlink() == 1).then(|| (info.dev(), info.ino(), (info.ctime(), info.ctime_nsec())))
+    Some((
+        info.dev(),
+        info.ino(),
+        (info.ctime(), info.ctime_nsec()),
+        info.nlink() == 1,
+    ))
 }
 
 #[cfg(windows)]
-fn identity(file: &File, _: &std::fs::Metadata) -> Option<(u64, u64, (i64, i64))> {
+fn identity(file: &File, _: &std::fs::Metadata) -> Option<Identity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
@@ -64,7 +76,7 @@ fn identity(file: &File, _: &std::fs::Metadata) -> Option<(u64, u64, (i64, i64))
                 size_of::<FILE_BASIC_INFO>() as u32,
             ) != 0
     };
-    if !ok || id.nNumberOfLinks != 1 || basic.ChangeTime <= 0 {
+    if !ok || basic.ChangeTime <= 0 {
         return None;
     }
     // Windows file times count 100 ns intervals since 1601.
@@ -73,10 +85,11 @@ fn identity(file: &File, _: &std::fs::Metadata) -> Option<(u64, u64, (i64, i64))
         id.dwVolumeSerialNumber.into(),
         (u64::from(id.nFileIndexHigh) << 32) | u64::from(id.nFileIndexLow),
         (seconds, basic.ChangeTime % 10_000_000),
+        id.nNumberOfLinks == 1,
     ))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn identity(_: &File, _: &std::fs::Metadata) -> Option<(u64, u64, (i64, i64))> {
+fn identity(_: &File, _: &std::fs::Metadata) -> Option<Identity> {
     None
 }

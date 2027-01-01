@@ -48,4 +48,6 @@ The build stages a new kit, tests it with an empty PATH and replaces the generat
 
 With `--pack`, the build verifies the staged archive and its SHA-256 file before replacing the kit and archive pair. If interrupted, rerun the build or package check with the same variant. Packaging and verification take an exclusive file lock in `.kit-locks/`. Leave those files in place. Recovery checks the directory listing and file digests before rolling back. If the installed tree changed or the journal predates these checks, keep the installation and `.kit-*.pending/previous/` backups for manual review.
 
+On macOS, repeated package checks keep one tested executable per kit directory in `.kit-locks/*.checked/`. Each run extracts the archive and verifies its full contents. Reuse requires the same archive digest, matching executable bytes and permissions, and a private single-link file. The runtime and test project are fresh on every run. The first check of a new archive still pays the system launch cost.
+
 See the [command reference](docs/commands.md) for product registration, compatibility and automation. The first version registers existing local programs and delegates management actions. It does not download or remove product software.

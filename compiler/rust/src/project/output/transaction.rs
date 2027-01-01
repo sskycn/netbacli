@@ -43,21 +43,67 @@ fn prune(created: std::collections::BTreeSet<PathBuf>) -> bool {
     failed
 }
 
-// Stage independent files together for large sites. Only the private stage
-// is written concurrently. Destination checks, commit and rollback stay ordered.
-pub(super) fn write_stage(writes: Vec<(PathBuf, &[u8])>) -> io::Result<()> {
-    use std::io::Write;
-    let write = |(path, bytes): &(PathBuf, &[u8])| fs::File::create_new(path)?.write_all(bytes);
-    if writes.len() < 32 {
-        return writes.iter().try_for_each(write);
+const BATCH_MIN: usize = 32;
+
+// Large batches use the caller and up to three workers. Stop on the first
+// error and join every worker before inspecting the per-path rollback steps.
+fn batch<T: Send>(
+    items: &mut [T],
+    work: impl Fn(usize, &mut T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+    };
+    let max = if items.len() >= 256 { 4 } else { 2 };
+    let workers = if items.len() < BATCH_MIN {
+        1
+    } else {
+        thread::available_parallelism().map_or(1, |n| n.get().min(max))
+    };
+    if workers == 1 {
+        return items
+            .iter_mut()
+            .enumerate()
+            .try_for_each(|(i, item)| work(i, item));
     }
-    let (left, right) = writes.split_at(writes.len() / 2);
-    let mut halves = [(left, Ok(())), (right, Ok(()))];
-    let (a, b) = halves.split_at_mut(1);
-    super::super::together(a, b, |(items, result)| {
-        *result = items.iter().try_for_each(write)
+    let stop = AtomicBool::new(false);
+    let run = |start: usize, slice: &mut [T]| {
+        for (i, item) in slice.iter_mut().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Err(e) = work(start + i, item) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
+        Ok(())
+    };
+    let size = items.len().div_ceil(workers);
+    let mut jobs: Vec<_> = items
+        .chunks_mut(size)
+        .enumerate()
+        .map(|(i, chunk)| (i * size, chunk, None))
+        .collect();
+    thread::scope(|scope| {
+        let (first, rest) = jobs.split_first_mut().unwrap();
+        for (start, slice, result) in rest {
+            let _ =
+                thread::Builder::new().spawn_scoped(scope, || *result = Some(run(*start, slice)));
+        }
+        first.2 = Some(run(0, first.1));
     });
-    halves.into_iter().try_for_each(|(_, result)| result)
+    // A failed spawn leaves an unstarted chunk for the caller.
+    jobs.into_iter()
+        .try_for_each(|(start, slice, result)| result.unwrap_or_else(|| run(start, slice)))
+}
+
+pub(super) fn write_stage(mut writes: Vec<(PathBuf, &[u8])>) -> io::Result<()> {
+    use std::io::Write;
+    batch(&mut writes, |_, (path, bytes)| {
+        fs::File::create_new(path)?.write_all(bytes)
+    })
 }
 
 // A new site can be installed in two renames, independent of file count.
@@ -207,10 +253,17 @@ fn replace_batch(
     Ok(true)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Pending,
+    Exchanged,
+    Renamed,
+}
+
 pub(super) fn apply(
     parent: &Path,
     changes: &[Change<'_>],
-    rename: impl Fn(&Path, &Path, bool) -> io::Result<()>,
+    rename: impl Fn(&Path, &Path, bool) -> io::Result<()> + Sync,
     check: &Check<'_>,
 ) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -233,13 +286,57 @@ pub(super) fn apply(
             .filter_map(|(i, c)| c.data.map(|data| (stage(i), data)))
             .collect(),
     )?;
-    let mut applied = 0;
-    let mut exchanged = vec![false; changes.len()];
+    let mut steps = vec![Step::Pending; changes.len()];
     let mut created = std::collections::BTreeSet::new();
     let mut prepared = HashSet::new();
     check(Phase::Staged)?;
     let result = (|| {
+        // Exchange independent managed replacements only. Publish the
+        // manifest and ownership journal after every worker has finished.
+        let count = changes.len().saturating_sub(1);
+        let bulk = cfg!(any(target_os = "macos", target_os = "linux"))
+            && count >= BATCH_MIN
+            && changes[..count]
+                .iter()
+                .all(|c| c.previous.is_some() && c.data.is_some());
+        // An outside writer may edit a destination during staging. Check
+        // the actual displaced bytes before discarding any backup.
+        let verify = |c: &Change<'_>, original: &Path| -> io::Result<()> {
+            if bulk
+                && let Some(expected) = c.previous
+                && (!original.symlink_metadata()?.is_file()
+                    || super::paths::file_digest(fs::File::open(original)?, &mut [0; 8192])?
+                        != expected)
+            {
+                return Err(io::Error::other(format!(
+                    "Output changed during publication: {}",
+                    c.dest.display()
+                )));
+            }
+            Ok(())
+        };
+        if bulk {
+            batch(&mut steps[..count], |i, step| {
+                let c = &changes[i];
+                if c.dest.ends_with("netbaui-manifest.json") {
+                    return Ok(());
+                }
+                let original = stage(i);
+                if let Err(e) = rename(&original, &c.dest, true) {
+                    // The ordered path below handles filesystems without exchange.
+                    return match e.kind() {
+                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput => Ok(()),
+                        _ => Err(e),
+                    };
+                }
+                *step = Step::Exchanged;
+                verify(c, &original)
+            })?;
+        }
         for (i, c) in changes.iter().enumerate() {
+            if steps[i] == Step::Exchanged {
+                continue;
+            }
             let folder = c.dest.parent().unwrap();
             if prepared.insert(folder) && !folder.exists() {
                 created.extend(
@@ -254,27 +351,34 @@ pub(super) fn apply(
                 // A successful exchange leaves the original in the staging
                 // slot. Unsupported filesystems keep the two-rename path.
                 if c.data.is_some() && rename(&stage(i), &c.dest, true).is_ok() {
-                    exchanged[i] = true;
-                    applied += 1;
+                    steps[i] = Step::Exchanged;
+                    verify(c, &stage(i))?;
                     continue;
                 }
                 rename(&c.dest, &backup(i), false)?;
             }
-            applied += 1;
+            steps[i] = Step::Renamed;
             if c.data.is_some() {
                 rename(&stage(i), &c.dest, false)?;
+            }
+            if bulk && c.existed {
+                verify(c, &backup(i))?;
             }
         }
         check(Phase::Installed)
     })();
     if let Err(error) = result {
         let mut failed = false;
-        for (i, c) in changes[..applied].iter().enumerate().rev() {
+        // A failed batch can leave non-contiguous exchanges in either half.
+        for (i, c) in changes.iter().enumerate().rev() {
+            if steps[i] == Step::Pending {
+                continue;
+            }
             if !can_undo(&c.dest, c.data) {
                 failed = true;
                 continue;
             }
-            if exchanged[i] {
+            if steps[i] == Step::Exchanged {
                 failed |= fs::rename(stage(i), &c.dest).is_err();
                 continue;
             }
@@ -296,14 +400,91 @@ pub(super) fn apply(
     }
     // The backup names are already known. Avoid walking the staging tree
     // again on every edit. TempDir still cleans up if anything remains.
-    for (i, change) in changes.iter().enumerate() {
-        if change.existed {
-            let original = if exchanged[i] { stage(i) } else { backup(i) };
+    batch(&mut steps, |i, step| {
+        if changes[i].existed {
+            let original = if *step == Step::Exchanged {
+                stage(i)
+            } else {
+                backup(i)
+            };
             let _ = fs::remove_file(original);
         }
-    }
+        Ok(())
+    })?;
     if fs::remove_dir(staging.path()).is_ok() {
         let _ = staging.keep();
     }
     Ok(())
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_replacements_restore_sparse_failures_and_commit_metadata_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let hash = super::super::digest(b"old");
+        let changes: Vec<_> = (0..256)
+            .map(|i| format!("page-{i}"))
+            .chain(["netbaui-manifest.json".into(), "state".into()])
+            .map(|name| {
+                let dest = root.join(name);
+                fs::write(&dest, b"old").unwrap();
+                Change {
+                    dest,
+                    existed: true,
+                    previous: Some(&hash),
+                    data: Some(b"new"),
+                }
+            })
+            .collect();
+        let verify = |expected: &[u8]| {
+            for change in &changes {
+                assert_eq!(fs::read(&change.dest).unwrap(), expected);
+            }
+            assert_eq!(fs::read_dir(&root).unwrap().count(), changes.len());
+        };
+        for fault in ["page-5", "page-247", "state", "installed", "unsupported"] {
+            let result = apply(
+                &root,
+                &changes,
+                |from, to, exchange| {
+                    if fault == "unsupported" && exchange {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                    if to.ends_with(fault) {
+                        return Err(io::Error::other("injected failure"));
+                    }
+                    if to.ends_with("netbaui-manifest.json") {
+                        for page in &changes[..256] {
+                            assert_eq!(fs::read(&page.dest).unwrap(), b"new");
+                        }
+                        assert_eq!(fs::read(root.join("state")).unwrap(), b"old");
+                    }
+                    if to.ends_with("state") {
+                        assert_eq!(
+                            fs::read(root.join("netbaui-manifest.json")).unwrap(),
+                            b"new"
+                        );
+                    }
+                    install(from, to, exchange)
+                },
+                &|phase| {
+                    if phase == Phase::Installed && fault == "installed" {
+                        return Err(io::Error::other("late rejection"));
+                    }
+                    Ok(())
+                },
+            );
+            if fault == "unsupported" {
+                result.unwrap();
+                verify(b"new");
+            } else {
+                assert!(result.is_err(), "{fault}");
+                verify(b"old");
+            }
+        }
+    }
 }

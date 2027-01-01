@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawn, spawnSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, unlinkSync} from 'node:fs';
+import {chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, unlinkSync} from 'node:fs';
 import {once} from 'node:events';
 import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
@@ -206,4 +206,71 @@ test('large file SHA-256 uses bounded reads and includes a short final chunk', t
   assert.equal(result.digest, createHash('sha256').update(data).digest('hex'));
   writeFileSync(file, '');
   assert.equal(sha(file), createHash('sha256').digest('hex'));
+});
+
+test('macOS checks reuse only a successful, isolated executable from the exact archive',
+    {skip: process.platform !== 'darwin'}, t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'netba-package-check-'));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const kit = join(cwd, 'kit-headless');
+  const cache = join(cwd, '.kit-locks', 'kit-headless.checked');
+  const cached = join(cache, bin);
+  mkdirSync(join(cwd, 'scripts'));
+  for (const script of ['check-package.mjs', 'package.mjs']) {
+    copyFileSync(new URL('../scripts/' + script, import.meta.url), join(cwd, 'scripts', script));
+  }
+  mkdirSync(join(cwd, 'artifacts'));
+  mkdirSync(join(kit, 'ui'), {recursive: true});
+  const cli = join(kit, bin);
+  writeFileSync(cli, `#!/bin/sh
+set -e
+test -z "$PATH"
+test -f ui/runtime
+case "$1" in
+  doctor) echo '{"ok":true}' ;;
+  new) /bin/mkdir -p demo/dist ;;
+  build) echo '<html></html>' >demo/dist/index.html ;;
+  check) test -z "$FAIL_CHECK" ;;
+esac
+`, {mode: 0o755});
+  const info = {...manifest, binarySha256: sha(cli)};
+  writeFileSync(join(kit, 'manifest.json'), JSON.stringify(info));
+  const {filename, files} = layout(true, info);
+  const file = join(cwd, 'artifacts', filename);
+  const pack = value => {
+    writeFileSync(join(kit, 'ui/runtime'), value);
+    execFileSync('tar', ['-czf', file, '-C', kit, ...files], {env: {...process.env, COPYFILE_DISABLE: '1'}});
+    writeFileSync(file + '.sha256', sha(file) + '  ' + filename);
+  };
+  const check = (status = 0, fail = '') => {
+    const child = spawnSync(process.execPath, ['scripts/check-package.mjs', '--headless'],
+      {cwd, env: {...process.env, FAIL_CHECK: fail}, encoding: 'utf8'});
+    assert.equal(child.status, status, child.stderr);
+    assert.ok(!readdirSync(cwd).some(name => name.startsWith('.kit-verify-')));
+  };
+  const inode = () => lstatSync(cached).ino;
+  pack('first');
+  check();
+  const first = inode();
+  assert.notEqual(first, lstatSync(cli).ino);
+  check();
+  assert.equal(inode(), first);
+  writeFileSync(join(kit, 'ui/runtime'), 'wrong');
+  check(1);
+  assert.equal(inode(), first);
+  pack('second');
+  check();
+  assert.notEqual(inode(), first);
+  assert.deepEqual(readdirSync(cache).sort(), [bin, sha(file)].sort());
+  writeFileSync(cached, Buffer.alloc(lstatSync(cli).size));
+  check();
+  assert.equal(sha(cached), info.binarySha256);
+  chmodSync(cached, 0o600);
+  check();
+  const alias = join(cwd, 'alias');
+  linkSync(cached, alias);
+  check();
+  assert.notEqual(inode(), lstatSync(alias).ino);
+  check(1, 'reject');
+  assert.equal(lstatSync(cache, {throwIfNoEntry: false}), undefined);
 });

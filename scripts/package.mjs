@@ -45,13 +45,20 @@ export function layout(headless, manifest) {
 
 export function extract(archive, headless, manifest, kit, cwd) {
   const {filename, files} = layout(headless, manifest);
-  assert.equal(readFileSync(archive + '.sha256', 'utf8').trim(), sha(archive) + '  ' + filename);
+  const digest = sha(archive);
+  assert.equal(readFileSync(archive + '.sha256', 'utf8').trim(), digest + '  ' + filename);
   execFileSync('tar', ['-xzf', archive, '-C', cwd]);
   assert.deepEqual(readdirSync(cwd).sort(), files.sort());
+  for (const name of files) {
+    const info = stat(join(cwd, name));
+    assert.ok(name === 'ui' ? info.isDirectory() : info.isFile() && info.nlink === 1n,
+      'Invalid package entry: ' + name);
+  }
   assert.deepEqual(readJson(join(cwd, 'manifest.json')), manifest);
   assert.equal(sha(join(cwd, bin)), manifest.binarySha256);
   checkContents(join(cwd, 'ui'), inventory(join(kit, 'ui')));
   if (manifest.studio) assert.equal(sha(join(cwd, editor)), sha(join(kit, editor)));
+  return digest;
 }
 
 // Keep the journal and its backups together across interrupted renames.

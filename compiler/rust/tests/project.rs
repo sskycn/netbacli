@@ -1111,3 +1111,72 @@ fn large_restart_checks_both_halves_before_reusing_the_manifest() {
         }
     }
 }
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn broad_layout_edit_preserves_concurrent_edits_and_rolls_back_publication() {
+    use netbaui_compiler::PublicationPhase::{Installed, Staged};
+    for (phase, target) in [
+        (Staged, "dist/p53.html"),
+        (Staged, "dist/netbaui-manifest.json"),
+        (Staged, ".dist.netbaui-state.json"),
+        (Installed, "dist/p53.html"),
+    ] {
+        let (dir, options) = fixture();
+        let root = dir.path();
+        for page in 0..72 {
+            put(
+                root,
+                &format!("src/pages/p{page}.html"),
+                r#"<nb-include src="../parts/nav.html"></nb-include>"#,
+            );
+        }
+        let mut project = Project::open(options).unwrap();
+        project.build_guarded(true, |_, _, _| Ok(())).unwrap();
+        let victim = root.join(target);
+        let old = fs::read(&victim).unwrap();
+        let paths = [
+            "dist/p0.html",
+            "dist/p71.html",
+            "dist/netbaui-manifest.json",
+            ".dist.netbaui-state.json",
+        ];
+        let snapshot =
+            || paths.map(|name| (name != target).then(|| fs::read(root.join(name)).unwrap()));
+        let before = snapshot();
+        put(root, "dist/manual.txt", "unmanaged");
+        put(root, "src/parts/nav.html", "<p>new layout</p>");
+        let err = project
+            .build_guarded(true, |_, _, current| {
+                if phase == current {
+                    fs::write(&victim, b"external").unwrap();
+                    if phase == Installed {
+                        return Err("reject".into());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(fs::read(&victim).unwrap(), b"external");
+        assert_eq!(
+            fs::read(root.join("dist/manual.txt")).unwrap(),
+            b"unmanaged"
+        );
+        assert_eq!(snapshot(), before);
+        if phase == Installed {
+            assert!(err.message.contains("Rollback incomplete"), "{err}");
+            assert!(fs::read_dir(root).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".netbaui-stage-")
+                    && fs::read_dir(entry.path())
+                        .unwrap()
+                        .flatten()
+                        .any(|backup| fs::read(backup.path()).unwrap() == old)
+            }));
+        } else {
+            assert!(err.message.contains("Output changed"), "{err}");
+        }
+    }
+}

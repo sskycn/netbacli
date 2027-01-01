@@ -390,6 +390,7 @@ fn published_pairs_are_consumed_once_by_original_content() {
 struct Change<'a> {
     dest: PathBuf,
     existed: bool,
+    previous: Option<&'a str>,
     data: Option<&'a [u8]>,
 }
 
@@ -435,15 +436,17 @@ pub(super) fn publish(
     let state_info = inspect(&state, &mut checked)?;
     let exists = state_info.is_some();
     let prior_state;
+    let mut state_digest = None;
     let mut unchanged_names = false;
     let mut same_order = false;
     let old = if exists {
         // Always read the ownership file. Only the exact bytes we published
         // can vouch for a previously checked set of paths and their order.
         let bytes = fs::read(&state).map_err(|_| conflict(state.display()))?;
+        state_digest = Some(digest(&bytes));
         if let Some((hash, cached)) = last.and_then(|p| p.canonical.as_ref())
             && cached.source == owner
-            && digest(&bytes) == *hash
+            && state_digest.as_ref() == Some(hash)
         {
             same_order = cached.files.len() == files.len() && cached.files.keys().eq(files.keys());
             unchanged_names = same_order
@@ -602,6 +605,7 @@ pub(super) fn publish(
             changes.push(Change {
                 dest,
                 existed,
+                previous: current.map(String::as_str),
                 data: file.map(|f| f.data.as_ref()),
             });
         }
@@ -659,9 +663,19 @@ pub(super) fn publish(
     // have passed the final check, including on the two-rename fast path.
     let check = |phase| check(phase).map_err(|e| io::Error::other(*e));
     if !fresh || !publish_new(&cfg.out, files, &state, &data, &check).map_err(install_error)? {
+        // Keep the public manifest behind its files, including when a
+        // filesystem falls back to ordered two-rename replacements.
+        if cfg.settings.manifest {
+            let manifest = cfg.out.join("netbaui-manifest.json");
+            if let Some(index) = changes.iter().position(|c| c.dest == manifest) {
+                let change = changes.remove(index);
+                changes.push(change);
+            }
+        }
         changes.push(Change {
             dest: state.clone(),
             existed: exists,
+            previous: state_digest.as_deref(),
             data: Some(&data),
         });
         apply(parent, &changes, install, &check).map_err(install_error)?;
@@ -705,6 +719,7 @@ pub(super) fn publish_distribution(
         changes.push(Change {
             dest,
             existed,
+            previous: None,
             data: Some(data),
         });
     }
@@ -775,6 +790,7 @@ fn small_replacements_restore_originals_on_a_late_error() {
         Change {
             dest,
             existed: true,
+            previous: None,
             data: Some(b"new"),
         }
     });
@@ -823,6 +839,7 @@ fn failed_install_restores_replaced_and_retired_files() {
         changes.push(Change {
             dest,
             existed: true,
+            previous: None,
             data: (name != "retired").then_some(b"new"),
         });
     }

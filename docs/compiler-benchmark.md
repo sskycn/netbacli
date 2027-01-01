@@ -42,6 +42,25 @@ Local release medians in milliseconds on macOS arm64 with Rust 1.100.0 and Netba
 
 The in-process SDK benchmark exercises a different workload. Its 1,000-page full build measured 103.01 and 102.54 ms respectively. The shared layout edit measured 236.54 and 242.11 ms. Replacing every output still requires checking prior contents and retaining rollback copies.
 
+## Shared layout and package verification
+
+Paired release runs on macOS arm64 with Rust 1.100.0, NetbaUI 0.13.0 and Node 24.22.3. All times are milliseconds. Each SDK row is the median of five benchmark invocations per revision, alternating execution order. Each invocation takes five samples and checks the final manifest and page bytes against a clean build.
+
+| Workload | 0495383 | Updated |
+| --- | ---: | ---: |
+| 1,000 pages, shared layout edit | 250.39 | 172.11 |
+| 1,000 pages, fresh build | 103.56 | 97.31 |
+| 1,000 pages, single page edit | 4.13 | 4.37 |
+| 1,000 pages, unchanged | 3.33 | 3.37 |
+| 200 SSG pages, shared model edit | 39.29 | 31.11 |
+| Headless check, first run (one sample) | 610.87 | 1,979.76 |
+| Headless check, repeat median | 639.88 | 138.14 |
+| Headless check, repeat P95 | 3,156.79 | 145.24 |
+
+The layout change still rebuilds all 1,000 pages. Profiling the baseline attributed about 93 ms to file replacement and 42 ms to backup cleanup. Large batches now use up to four threads under the output lock. On macOS and Linux, independent replacements can use atomic file exchanges. The manifest and ownership state follow the pages.
+
+For the package rows, copy the same Headless kit, archive and checksum to two clean workspaces. Alternate the order of `node scripts/check-package.mjs --headless` for 41 pairs, including process startup. Report the first pair separately and take the nearest-rank P95 of the remaining 40 checks. The first launch of a freshly extracted executable dominated the variance on macOS. Repeat checks can reuse the executable after verifying the fresh extraction and the cached bytes. First launches still vary widely.
+
 ## Migration sample
 
 Apple M4, macOS arm64, Rust 1.100.0, Node 24.22.3. The previous CLI was 9c7f876 with the editor linked. The current column measures the standalone launcher, excluding the optional editor host. These are local samples, not budgets.

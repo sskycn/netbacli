@@ -98,6 +98,33 @@ fn state_path(out: &Path) -> PathBuf {
     ))
 }
 
+// The ownership journal is itself replaced by rename. Lock its stable sibling
+// across both the previous-state check and commit (including rollback).
+pub(super) fn lock(out: &Path, read_only: bool) -> CompileResult<Option<fs::File>> {
+    let path = state_path(out).with_extension("lock");
+    let exists = inspect(&path, &mut HashSet::new())?.is_some();
+    if !exists {
+        if read_only {
+            return Ok(None);
+        }
+        fs::create_dir_all(path.parent().unwrap()).map_err(conflict)?;
+    }
+    let file = fs::File::options()
+        .read(true)
+        .write(!read_only)
+        .create(!read_only)
+        .truncate(false)
+        .open(&path)
+        .map_err(conflict)?;
+    if read_only {
+        file.lock_shared()
+    } else {
+        file.lock()
+    }
+    .map_err(conflict)?;
+    Ok(Some(file))
+}
+
 // UI modules live outside the watched source tree. Check their canonical
 // paths on every edit, but avoid reading and hashing unchanged regular files.
 // The same clock and inode conditions as for published files apply here.
@@ -627,6 +654,7 @@ pub(super) fn publish_distribution(
     files: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> CompileResult<()> {
     let out = root.join("dist");
+    let _lock = lock(&out, false)?;
     let mut checked = HashSet::new();
     let mut changes = vec![];
     for (name, data) in files {

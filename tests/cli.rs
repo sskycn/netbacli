@@ -66,7 +66,37 @@ impl Kit {
 }
 
 #[test]
-fn registry_writers_wait_for_the_same_lock_before_checking_state() {
+fn builds_and_cleanup_serialize_on_the_output_directory() {
+    use std::{process::Stdio, thread, time::Duration};
+    let kit = Kit::new();
+    kit.run(&["init"]);
+    let path = kit.file(".dist.netbaui-state.lock");
+    kit.run(&["check"]);
+    kit.run(&["clean", "--check"]);
+    assert!(!path.exists());
+    kit.run(&["build"]);
+    let lock = fs::File::options().write(true).open(path).unwrap();
+    for action in ["build", "clean"] {
+        lock.lock().unwrap();
+        let mut child = kit
+            .command("netba")
+            .arg(action)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(kit.file("dist/index.html").exists());
+        lock.unlock().unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    assert!(!kit.file("dist/index.html").exists());
+}
+
+#[test]
+fn registry_readers_and_writers_wait_for_the_same_lock_before_checking_state() {
     use std::{process::Stdio, thread, time::Duration};
     let kit = Kit::new();
     let registry = kit.file(".test-products/products");
@@ -77,6 +107,7 @@ fn registry_writers_wait_for_the_same_lock_before_checking_state() {
     fs::write(kit.file("db.json"), descriptor.to_string()).unwrap();
     for (action, arg) in [
         ("install", "db.json"),
+        ("info", "db"),
         ("update", "db.json"),
         ("uninstall", "db"),
     ] {
@@ -95,13 +126,24 @@ fn registry_writers_wait_for_the_same_lock_before_checking_state() {
                 child.wait_with_output().unwrap()
             );
         }
-        // Emulate another writer uninstalling the product while update waits.
+        // Both the input descriptor and the registry can change while waiting.
+        if action == "install" {
+            let mut newer = descriptor.clone();
+            newer["version"] = "2.0".into();
+            fs::write(kit.file("db.json"), newer.to_string()).unwrap();
+        }
         if action == "update" {
             fs::remove_file(registry.join("db.json")).unwrap();
         }
         lock.unlock().unwrap();
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.success(), action != "update", "{output:?}");
+        if matches!(action, "install" | "info") {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap()["product"]["version"],
+                "2.0"
+            );
+        }
         if action == "update" {
             assert!(!registry.join("db.json").exists());
             kit.run(&["install", "db.json"]);
@@ -420,6 +462,40 @@ fn company() -> Kit {
 }
 
 #[test]
+fn inventory_publish_keeps_route_ownership_after_formatting() {
+    let kit = company();
+    let config = kit.file("src/application.json");
+    let mut app: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    app["template"] = "inventory".into();
+    fs::write(&config, app.to_string()).unwrap();
+    kit.run(&["publish"]);
+    let before = fs::read(&config).unwrap();
+    assert_eq!(
+        kit.json(&["publish", "--json"], 0)["changes"],
+        serde_json::json!([])
+    );
+    assert_eq!(fs::read(config).unwrap(), before);
+}
+
+#[test]
+fn nbhtml_route_in_directory_containing_html_extension() {
+    let kit = company();
+    fs::rename(kit.file("src/pages"), kit.file("src/views.html")).unwrap();
+    fs::rename(
+        kit.file("src/views.html/index.html"),
+        kit.file("src/views.html/index.nbhtml"),
+    )
+    .unwrap();
+    fs::write(
+        kit.file("netbaui.config.json"),
+        r#"{"pages":"views.html","manifest":true,"base":"/"}"#,
+    )
+    .unwrap();
+    kit.run(&["publish"]);
+    assert!(kit.file("dist/index.html").is_file());
+}
+
+#[test]
 fn content_review_protects_user_edits() {
     let kit = company();
     let news = kit.file("src/pages/news.html");
@@ -593,6 +669,10 @@ fn publication_rechecks_inputs_and_article_membership_after_waiting_for_writer()
         "application",
         "routes",
         "generated",
+        "route-edit",
+        "route-remove",
+        "output-lock",
+        "retired-reappears",
         "first",
         "add",
         "remove",
@@ -606,6 +686,10 @@ fn publication_rechecks_inputs_and_article_membership_after_waiting_for_writer()
             fs::write(&article, ARTICLE).unwrap();
         }
         kit.run(&["content", "--write"]);
+        if edit == "retired-reappears" {
+            fs::remove_file(&article).unwrap();
+            fs::remove_file(kit.file("src/pages/story.html")).unwrap();
+        }
         if edit == "add-with-plan" {
             fs::write(&article, ARTICLE.replace("First", "Second")).unwrap();
         }
@@ -619,10 +703,12 @@ fn publication_rechecks_inputs_and_article_membership_after_waiting_for_writer()
             .unwrap()
             .join("lock");
         fs::remove_file(&stamp).unwrap();
-        let writer = fs::File::options()
-            .write(true)
-            .open(drafts.join("write.lock"))
-            .unwrap();
+        let lock = if edit == "output-lock" {
+            kit.file(".dist.netbaui-state.lock")
+        } else {
+            drafts.join("write.lock")
+        };
+        let writer = fs::File::options().write(true).open(lock).unwrap();
         writer.lock().unwrap();
         let command: &[&str] = if edit == "first" {
             &["content", "--write", "--json"]
@@ -652,6 +738,11 @@ fn publication_rechecks_inputs_and_article_membership_after_waiting_for_writer()
             "application" => fs::write(kit.file("src/application.json"), "{}").unwrap(),
             "routes" => fs::remove_file(kit.file("src/application.routes.json")).unwrap(),
             "generated" => fs::write(kit.file("src/feed.xml"), "handwritten").unwrap(),
+            "route-edit" => fs::write(kit.file("src/pages/index.html"), "<p>Later</p>").unwrap(),
+            "route-remove" => fs::remove_file(kit.file("src/pages/index.html")).unwrap(),
+            "retired-reappears" => {
+                fs::write(kit.file("src/pages/story.html"), "recreated").unwrap()
+            }
             "remove" => fs::remove_file(&article).unwrap(),
             "rename" => fs::rename(&article, kit.file("src/content/b.md")).unwrap(),
             "edit" => fs::write(&article, ARTICLE.replace("First", "Other")).unwrap(),

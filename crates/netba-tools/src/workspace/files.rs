@@ -16,7 +16,27 @@ pub fn valid(entry: &str) -> bool {
             .all(|p| !p.is_empty() && !p.starts_with('.') && !p.ends_with([' ', '.']))
 }
 
+fn under(entry: &str, dir: &str) -> bool {
+    dir.is_empty()
+        || entry
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn component(ws: &Workspace, entry: &str) -> bool {
+    under(entry, &ws.components)
+}
+
+/// Default project layout for callers without an open workspace.
 pub fn source_file(entry: &str) -> bool {
+    is_source(entry, "components")
+}
+
+pub fn source_file_in(ws: &Workspace, entry: &str) -> bool {
+    is_source(entry, &ws.components)
+}
+
+fn is_source(entry: &str, components: &str) -> bool {
     // Do not expose arbitrary JSON (environment files, exports or secrets).
     if matches!(
         entry,
@@ -25,7 +45,7 @@ pub fn source_file(entry: &str) -> bool {
             | "application.routes.json"
             | "sitemap.xml"
             | "feed.xml"
-    ) || (entry.starts_with("components/") && entry.ends_with(".html.bindings.json"))
+    ) || (under(entry, components) && entry.ends_with(".html.bindings.json"))
         || (entry.starts_with("content/") && entry.ends_with(".md"))
         || (entry.starts_with("data/routes/") && entry.ends_with(".json"))
     {
@@ -56,7 +76,7 @@ pub fn path(ws: &Workspace, entry: &str) -> Result<PathBuf> {
 
 pub fn source(ws: &Workspace, entry: &str) -> Result<Option<String>> {
     path(ws, entry)?;
-    if !source_file(entry) && media::mime(entry).is_none() {
+    if !source_file_in(ws, entry) && media::mime(entry).is_none() {
         return Err("仅支持 HTML、CSS、JS、TS、Markdown、XML、JSON 源码".into());
     }
     ws.source(entry)

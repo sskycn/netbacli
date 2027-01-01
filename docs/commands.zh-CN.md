@@ -19,9 +19,11 @@
 | 切回静态版本 | `netba ui rollback user@host:/srv/site RELEASE_ID` | 重新验证指定版本并切换远端 current 链接 |
 | 框架维护、Rust 嵌入 | `netba ui dist --manifest`、`netba ui embed` | 分别在 NetbaUI 源码根目录、设置了 OUT_DIR 的 Cargo 构建脚本中运行 |
 
-`content --write` 和 `publish` 取得写锁后会重新检查工作区版本、文章清单及输入文件摘要，即使计划没有变更也会检查。若输入已变化，请先用 `netba content --json` 重新审阅。生成页面和引用路径遵循项目的 `src`、`pages` 和 `layouts` 配置。标签去除首尾空格后按首次出现顺序去重，保留大小写差异。
+`content --write` 和 `publish` 取得写锁后会重新检查工作区版本、文章清单及输入文件摘要，即使计划没有变更也会检查。深度发布还会核对各条手写路由对应的 HTML 或 nbhtml 源文件。若输入已变化，请先用 `netba content --json` 重新审阅。生成页面和引用路径遵循项目的 `src`、`pages` 和 `layouts` 配置。标签去除首尾空格后按首次出现顺序去重，保留大小写差异。
 
-无法创建历史记录时，命令会在写入源码前停止。若源码已保存但历史归档失败，警告会输出到 stderr 或 JSON 的 `warnings` 数组。请保留提示中的 `.netbaui/history/*.pending.json` 供恢复使用，重试前先核对已保存的文件。
+构建、发布和清理共用产物清单旁的锁文件。默认输出目录对应 `.dist.netbaui-state.lock`，请保留此文件。进程退出时操作系统会释放锁。只读检查会使用已有锁，不创建锁文件。
+
+无法创建历史记录时，命令会在写入源码前停止。若源码已保存但历史归档失败，警告会输出到 stderr 或 JSON 的 `warnings` 数组。请保留提示中的 `.netbaui/history/*.pending.json` 供恢复使用，重试前先核对已保存的文件。新版历史记录绑定源码目录，恢复前请切换回原目录。旧版记录没有目录信息，恢复前请核对当前 `src`。
 
 Windows、Linux 和 macOS 的 `release` 和 `package` 都会拒绝覆盖已有目标，包括构建期间由其他进程新建的目录。发布后请保持文件不变。`serve` 在返回静态内容或 304 前，按清单校验实际选中的原文件或压缩文件。校验失败时返回 HTTP 500 和 `Cache-Control: no-store`，不附带 ETag。可恢复原文件，或发布新版本并重新启动服务。
 
@@ -78,6 +80,6 @@ netba ui upgrade --check --json
 
 执行 `netba install product.json` 新增，`netba update product.json` 更新已登记项。`netba list --json` 和 `netba info db` 查看登记。`netba uninstall db` 只删除登记文件。默认保存到用户目录的 .netba/products，可用绝对路径 NETBA_HOME 覆盖 .netba。名称以小写字母开头，后续允许小写字母、数字和连字符，最长 64 字节。Windows 使用绝对 exe 路径。
 
-注册、更新和卸载共用 `products/.lock` 文件进行跨进程互斥。进程退出时操作系统释放锁。即使已卸载最后一个产品，也请保留此文件。
+注册、更新和卸载共用 `products/.lock` 文件进行跨进程互斥。查询单个产品和列出产品时，会对已有锁文件加共享读锁。进程退出时操作系统释放锁。即使已卸载最后一个产品，也请保留此文件。
 
 `start`、`stop`、`restart`、`status` 和 `logs` 只执行已声明动作。例如 `netba logs db -- --tail 30` 按参数数组直接调用程序，输出和退出状态由产品提供。若指定 `--json`，产品也必须支持它。此版本不下载软件、不管理系统服务配置、不删除产品文件。Studio 可以用名称 studio 和空 actions 登记。

@@ -115,7 +115,7 @@ impl Variant {
             body.rewind()?;
             return Ok(Box::new(body));
         }
-        if stamp.is_none() || *self.verified.lock().unwrap() != stamp {
+        if !stamp.as_ref().is_some_and(Stamp::reusable) || *self.verified.lock().unwrap() != stamp {
             self.verify_from(input, stamp, &mut io::sink(), None)?;
         }
         if send && let Some(body) = &self.body {
@@ -142,6 +142,7 @@ impl Variant {
         output: &mut dyn Write,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
+        let reusable = stamp.filter(Stamp::reusable);
         let mut digest = Sha256::new();
         let mut buf = [0; 32768];
         let mut remaining = self.bytes;
@@ -161,12 +162,21 @@ impl Variant {
             digest.update(&buf[..n]);
             output.write_all(&buf[..n])?;
         }
-        if remaining != 0 || self.etag != format!("\"{}\"", hex_digest(&digest.finalize())) {
+        if remaining != 0
+            || self.etag != format!("\"{}\"", hex_digest(&digest.finalize()))
+            || Stamp::read(&input) != stamp
+        {
             return Err(mismatch());
         }
-        // Never associate a verified digest with a concurrent replacement.
-        *self.verified.lock().unwrap() = stamp.filter(|s| Stamp::read(&input) == Some(*s));
+        *self.verified.lock().unwrap() = reusable;
         Ok(())
+    }
+
+    fn cache_body(&mut self, bytes: Vec<u8>, budget: &mut usize) {
+        if !bytes.is_empty() && bytes.len() <= *budget && bytes.len() <= MAX_CACHED_BODY {
+            *budget -= bytes.len();
+            self.body = Some(bytes.into());
+        }
     }
 
     fn verify(
@@ -204,10 +214,7 @@ impl Variant {
                 format!("{e} for {name}. Run netba ui build --manifest again.")
             }
         })?;
-        if !cached.is_empty() {
-            *cache_budget -= cached.len();
-            file.body = Some(cached.into());
-        }
+        file.cache_body(cached, cache_budget);
         Ok(file)
     }
 }
@@ -323,7 +330,7 @@ impl Site {
         for file in release.files {
             let inspect = pages.remove(file.path.as_str()) && marked.contains_key(&file.path);
             let mut bytes = Vec::new();
-            let original = Variant::verify(
+            let mut original = Variant::verify(
                 &root,
                 &file,
                 inspect.then_some(&mut bytes),
@@ -335,6 +342,8 @@ impl Site {
                 let plan = template.verify(&file.path, &bytes)?;
                 if routes.is_some() {
                     templates.insert(file.path.clone(), plan);
+                } else {
+                    original.cache_body(bytes, &mut cache_budget);
                 }
             }
             if files
@@ -432,6 +441,79 @@ impl Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_template_preview_shares_the_site_cache() {
+        use netbaui_compiler::{BuildRequest, Project};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("ui/dist")).unwrap();
+        fs::write(root.join("ui/dist/netbaui.css"), "p{}").unwrap();
+        fs::write(
+            root.join("ui/package.json"),
+            serde_json::json!({"version":UI_VERSION,"exports":{}}).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src/pages")).unwrap();
+        fs::write(root.join("src/pages/index.nbhtml"),
+            "<!doctype html><html><head><title>Preview</title></head><body><p>@Model.one</p></body></html>").unwrap();
+        fs::write(
+            root.join("netbaui.config.json"),
+            r#"{"manifest":true,"base":"/"}"#,
+        )
+        .unwrap();
+        let options = ProjectOptions {
+            cwd: root.into(),
+            ui_root: Some("ui".into()),
+            ..Default::default()
+        };
+        Project::open(options.clone())
+            .unwrap()
+            .build_once(BuildRequest::Full)
+            .unwrap();
+        for verify_only in [true, false] {
+            let site = Site::load(options.clone(), None, verify_only, None).unwrap();
+            assert_eq!(
+                site.files["index.html"].original.body.is_some(),
+                !verify_only
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_during_verification_invalidates_the_copy() {
+        struct Swap(PathBuf);
+        impl Write for Swap {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let next = self.0.with_extension("tmp");
+                fs::write(&next, b"new")?;
+                fs::rename(next, &self.0)?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("site.css");
+        fs::write(&path, b"old").unwrap();
+        let record = FileRecord {
+            path: "site.css".into(),
+            bytes: 3,
+            hash: hex_digest(&Sha256::digest(b"old")),
+        };
+        let variant = Variant::verify(&root, &record, None, &mut 3, None).unwrap();
+        assert_eq!(
+            variant
+                .copy_verified(&mut Swap(path), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(variant.response_body(false).is_err());
+    }
 
     #[test]
     fn cached_and_uncached_bodies_are_verified_snapshots() {

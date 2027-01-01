@@ -207,7 +207,10 @@ impl Index {
         paths.extend(drafts.keys().filter(|k| files::valid(k)).cloned());
         self.0.retain(|p, _| paths.contains(p));
         let mut uses: HashMap<String, Vec<String>> = HashMap::new();
-        let mut inputs: Vec<_> = paths.iter().filter(|p| files::source_file(p)).collect();
+        let mut inputs: Vec<_> = paths
+            .iter()
+            .filter(|p| files::source_file_in(ws, p))
+            .collect();
         inputs.sort();
         let mut budget = 128 * 1024 * 1024usize;
         for entry in inputs {

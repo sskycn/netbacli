@@ -25,6 +25,8 @@ struct File {
 }
 #[derive(Serialize, Deserialize)]
 struct Record {
+    // Older journals only stored paths relative to the source tree.
+    src: Option<String>,
     files: Vec<File>,
     folders: Vec<(String, bool)>,
     version: Option<String>,
@@ -80,9 +82,19 @@ pub fn inspect(ws: &Workspace, body: &[u8]) -> Result<Value> {
         {
             continue;
         }
-        let record = read(ws, &id)?;
+        let record = match read(ws, &id) {
+            Ok(record) => record,
+            Err(error) if !req["id"].is_string() => {
+                ws.warn(format!("无法读取历史记录 {id} · {error}"));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if record.src.as_ref().is_some_and(|src| src != &ws.src) {
+            continue;
+        }
         if let Some(entry) = req["entry"].as_str() {
-            if !(entry.starts_with("components/") || entry.starts_with(&format!("{}/", ws.layouts)))
+            if !(files::component(ws, entry) || entry.starts_with(&format!("{}/", ws.layouts)))
                 || !files::valid(entry)
                 || !entry.ends_with(".html")
             {
@@ -119,6 +131,7 @@ pub fn prepare(ws: &Workspace, plan: &Plan) -> Result<Option<PathBuf>> {
         });
     }
     let record = Record {
+        src: Some(ws.src.clone()),
         files,
         folders: plan.folders.clone(),
         version: plan.version.clone(),
@@ -167,10 +180,10 @@ pub fn finish(ws: &Workspace, path: PathBuf, success: bool) -> Result<()> {
     }
     let completed = path.with_extension("").with_extension("json");
     let archive = || -> std::io::Result<()> {
-        if completed.try_exists()? {
-            return Err(std::io::ErrorKind::AlreadyExists.into());
-        }
-        fs::rename(&path, completed)
+        let mut pending = tempfile::TempPath::try_from_path(&path)?;
+        // A failed no-clobber rename must leave the recovery file in place.
+        pending.disable_cleanup(true);
+        pending.persist_noclobber(completed).map_err(|e| e.error)
     };
     archive().map_err(|e| {
         format!(
@@ -182,6 +195,9 @@ pub fn finish(ws: &Workspace, path: PathBuf, success: bool) -> Result<()> {
 }
 pub fn restore(ws: &Workspace, plan: &mut Plan, id: &str) -> Result<()> {
     let record = read(ws, id)?;
+    if record.src.as_ref().is_some_and(|src| src != &ws.src) {
+        return Err("历史记录属于其他源码目录，请先切换回原目录".into());
+    }
     let prefix = format!("{}/", ws.src);
     for (folder, created) in record.folders {
         let entry = folder.strip_prefix(&prefix).ok_or("目录无效")?;

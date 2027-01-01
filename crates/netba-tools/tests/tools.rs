@@ -170,6 +170,104 @@ fn development_serves_only_when_requested_and_releases_its_port() {
 }
 
 #[test]
+fn recovered_draft_index_cannot_authorize_a_reviewed_write() {
+    use netba_tools::workspace::{recovery, store::Workspace};
+    let (_dir, options) = fixture();
+    let ws = Workspace::open(&options).unwrap();
+    let (guard, dir, index, _) = recovery::locked(&ws).unwrap();
+    let stamp = recovery::stamp(&index).unwrap();
+    fs::write(
+        dir.join("previous.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.join("index.json"), "{").unwrap();
+    drop(guard);
+    assert_eq!(recovery::current_stamp(&ws).unwrap(), stamp);
+    assert!(recovery::verify(&ws, &stamp).is_err());
+}
+
+#[test]
+fn recovery_is_scoped_to_the_original_source_directory() {
+    use netba_tools::workspace::{history, store::Workspace};
+    let (_dir, options) = fixture();
+    let ws = Workspace::open(&options).unwrap();
+    let entry = "pages/index.html";
+    let before = ws.source(entry).unwrap().unwrap();
+    let mut plan = ws.empty_plan().unwrap();
+    plan.draft_stamp = Some("reviewed".into());
+    plan.patch(&ws, entry, before, "updated".into()).unwrap();
+    plan.apply(&ws, || Ok(())).unwrap();
+    let record = fs::read_dir(ws.root.join(".netbaui/history"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = record.file_stem().unwrap().to_str().unwrap();
+    fs::create_dir_all(ws.root.join("other/pages")).unwrap();
+    fs::write(ws.root.join("other/pages/index.html"), "updated").unwrap();
+    fs::write(ws.root.join("netbaui.config.json"), r#"{"src":"other"}"#).unwrap();
+    let other = Workspace::open(&options).unwrap();
+    let mut undo = other.empty_plan().unwrap();
+    assert!(history::restore(&other, &mut undo, id).is_err());
+    assert!(undo.changes.is_empty());
+    #[cfg(feature = "editor-api")]
+    assert_eq!(
+        history::inspect(&other, b"{}").unwrap(),
+        serde_json::json!([])
+    );
+    // Journals written by older versions still work in the original workspace.
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("src");
+    fs::write(&record, legacy.to_string()).unwrap();
+    history::restore(&ws, &mut ws.empty_plan().unwrap(), id).unwrap();
+}
+
+#[cfg(feature = "editor-api")]
+#[test]
+fn damaged_journal_does_not_hide_recoverable_component_history() {
+    use netba_tools::workspace::{files, history, store::Workspace};
+    let (_dir, options) = fixture();
+    fs::write(
+        options.cwd.join("netbaui.config.json"),
+        r#"{"components":"ui/parts"}"#,
+    )
+    .unwrap();
+    let ws = Workspace::open(&options).unwrap();
+    fs::create_dir_all(ws.root.join("src/ui/parts")).unwrap();
+    let entry = "ui/parts/button.html";
+    fs::write(ws.root.join("src").join(entry), "before").unwrap();
+    let mut plan = ws.empty_plan().unwrap();
+    plan.draft_stamp = Some("reviewed".into());
+    plan.patch(&ws, entry, "before".into(), "after".into())
+        .unwrap();
+    plan.apply(&ws, || Ok(())).unwrap();
+    let dir = ws.root.join(".netbaui/history");
+    let bad = format!("9999999999999-{}.pending", "a".repeat(48));
+    fs::write(dir.join(format!("{bad}.json")), "{").unwrap();
+    let list = history::inspect(&ws, b"{}").unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(
+        ws.take_warnings()
+            .iter()
+            .any(|message| message.contains(&bad))
+    );
+    assert!(history::restore(&ws, &mut ws.empty_plan().unwrap(), &bad).is_err());
+    let query = serde_json::json!({"entry":entry,"id":list[0]["id"]});
+    assert_eq!(
+        history::inspect(&ws, query.to_string().as_bytes()).unwrap()["text"],
+        "before"
+    );
+    assert_eq!(
+        files::source(&ws, "ui/parts/button.html.bindings.json").unwrap(),
+        None
+    );
+    assert!(files::source(&ws, "other/button.html.bindings.json").is_err());
+}
+
+#[test]
 fn failed_history_finalization_retains_a_restorable_record_and_warns() {
     use netba_tools::workspace::{history, store::Workspace};
     let (_dir, options) = fixture();

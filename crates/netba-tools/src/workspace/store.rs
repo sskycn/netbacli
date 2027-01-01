@@ -48,6 +48,7 @@ pub struct Workspace {
     pub src: String,
     pub pages: String,
     pub layouts: String,
+    pub components: String,
     pub assets: String,
     pub layout: Option<String>,
     pub state: State,
@@ -118,6 +119,10 @@ impl Workspace {
     /// Non-fatal post-commit diagnostics for CLI and editor hosts.
     pub fn take_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *self.warnings.lock().unwrap())
+    }
+
+    pub(super) fn warn(&self, warning: String) {
+        self.warnings.lock().unwrap().push(warning);
     }
 
     pub fn managed(&self, entry: &str) -> bool {
@@ -212,6 +217,12 @@ impl Workspace {
         };
         let pages = dir("pages", pages)?;
         let layouts = dir("layouts", layouts)?;
+        let components = project
+            .components_dir()
+            .strip_prefix(config.src)
+            .map_err(|_| "组件目录必须在源码目录内")?
+            .to_string_lossy()
+            .replace('\\', "/");
         let assets = dir("assets", assets)?;
         let mut layout = None;
         for filename in ["shell.html", "admin.html"] {
@@ -264,6 +275,7 @@ impl Workspace {
             src,
             pages,
             layouts,
+            components,
             assets,
             layout,
             state,
@@ -607,7 +619,7 @@ impl Plan {
             }
             build()
         })();
-        if result.is_err() {
+        if let Err(message) = &mut result {
             let mut conflicts = Vec::new();
             for name in removed.into_iter().rev() {
                 if target(&ws.root, name)
@@ -632,7 +644,7 @@ impl Plan {
                 let _ = fs::remove_dir(dir);
             }
             if !conflicts.is_empty() {
-                result = Err(format!("回滚发生冲突，请检查 {}", conflicts.join(", ")));
+                message.push_str(&format!("\n回滚发生冲突，请检查 {}", conflicts.join(", ")));
             }
         }
         if let Some(path) = history
@@ -642,7 +654,7 @@ impl Plan {
                 message.push('\n');
                 message.push_str(&warning);
             } else {
-                ws.warnings.lock().unwrap().push(warning);
+                ws.warn(warning);
             }
         }
         result
@@ -705,6 +717,7 @@ mod tests {
             src: "src".into(),
             pages: "pages".into(),
             layouts: "layouts".into(),
+            components: "components".into(),
             assets: "assets".into(),
             layout: None,
             state: State {
@@ -758,7 +771,7 @@ mod tests {
                 Err("failed".into())
             })
             .unwrap_err();
-        assert!(error.contains("concurrent"));
+        assert!(error.contains("failed") && error.contains("concurrent"));
         assert_eq!(read(&root, "added").unwrap().as_deref(), Some("generated"));
         assert_eq!(
             read(&root, "concurrent").unwrap().as_deref(),

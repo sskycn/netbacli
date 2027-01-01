@@ -170,6 +170,7 @@ pub struct ProjectConfig<'a> {
 pub struct Project {
     options: ProjectOptions,
     config: Config,
+    output_lock: Option<fs::File>,
     graph: Graph,
     full: bool,
     production: bool,
@@ -178,10 +179,27 @@ pub struct Project {
 }
 
 impl Project {
+    /// Reserve the output before rechecking a reviewed source transaction.
+    /// Hold the reservation through the final build and verification.
+    pub fn reserve_output(&mut self) -> Result<(), Diagnostic> {
+        if self.output_lock.is_none() {
+            self.output_lock = output::lock(&self.config.out, false).map_err(|e| *e)?;
+        }
+        Ok(())
+    }
+
+    fn lock_output(&self, read_only: bool) -> CompileResult<Option<fs::File>> {
+        if self.output_lock.is_some() {
+            return Ok(None);
+        }
+        output::lock(&self.config.out, read_only)
+    }
+
     /// Retire only unchanged files owned by this project, using the same
     /// verified, reversible transaction as a build that drops an output.
     pub fn clean(self, dry_run: bool) -> CompileResult<Vec<String>> {
         let cfg = &self.config;
+        let _lock = self.lock_output(dry_run)?;
         let Some(files) = output::managed(cfg)? else {
             return Ok(Vec::new());
         };
@@ -235,6 +253,19 @@ impl Project {
         (&self.config.source, [&s.pages, &s.layouts, &s.assets])
     }
 
+    /// Resolved project component directory, validated to be under src.
+    pub fn components_dir(&self) -> PathBuf {
+        paths::resolve(&self.config.src, &self.config.settings.components)
+    }
+
+    /// Hash a regular source using the same bounded reader as the build cache.
+    pub fn source_digest(&self, entry: &str) -> Result<String, Diagnostic> {
+        let at = Location::project();
+        let (path, _) = paths::regular(&self.config.src, entry, &at).map_err(|e| *e)?;
+        paths::file_digest(&path, &mut [0; paths::VERIFY_BUFFER])
+            .map_err(|e| *at.error("NB2001", format!("{entry}: {e}")))
+    }
+
     /// UI distribution used to resolve the project's browser assets.
     pub fn ui_dist(&self) -> &Path {
         &self.config.dist
@@ -253,6 +284,7 @@ impl Project {
         Config::load(options.clone(), production)
             .map(|config| Self {
                 config,
+                output_lock: None,
                 options,
                 graph: Graph::default(),
                 full: true,
@@ -294,6 +326,29 @@ impl Project {
         self.update(request, false)
     }
 
+    /// Compare a fresh plan with the just-published files under the same lock.
+    pub fn build_verified(mut self) -> Result<BuildReport, Diagnostic> {
+        self.reserve_output()?;
+        let report = self.update(BuildRequest::Full, false)?;
+        self.refresh_config()?;
+        self.graph = Graph::default();
+        self.verify()?;
+        Ok(report)
+    }
+
+    fn refresh_config(&mut self) -> Result<(), Diagnostic> {
+        let config = Config::load(self.options.clone(), self.production).map_err(|e| *e)?;
+        if self.config != config {
+            if self.output_lock.is_some() {
+                return Err(*Location::project()
+                    .error("NB5001", "Configuration changed during publication"));
+            }
+            self.full = true;
+            self.config = config;
+        }
+        Ok(())
+    }
+
     fn update(&mut self, request: BuildRequest, retain: bool) -> Result<BuildReport, Diagnostic> {
         // Record changes before reading config so a failed build cannot lose edits.
         if let BuildRequest::Changed(paths) = &request {
@@ -303,11 +358,7 @@ impl Project {
         } else {
             self.full = true;
         }
-        let config = Config::load(self.options.clone(), self.production).map_err(|e| *e)?;
-        if self.config != config {
-            self.full = true;
-            self.config = config;
-        }
+        self.refresh_config()?;
         if !self.full
             && !output::verify_ui(&self.config, &self.graph.ui, &mut self.graph.verified_ui)
         {
@@ -516,6 +567,7 @@ impl Project {
         let cfg = &self.config;
         let mut clock = std::time::Instant::now();
         let mut analysis = self.analysis.take();
+        let _lock = self.lock_output(check)?;
         let entries = self.entries()?;
         // Audits need the expanded tree and source locations. Watchers own
         // their richer in-memory graph and must subscribe before compiling.

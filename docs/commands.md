@@ -30,9 +30,11 @@ Use `netba COMMAND` or `netba ui COMMAND`. Existing `netba studio` project comma
 
 ## Content publication
 
-`content --write` and `publish` recheck the workspace revision, article list and input hashes under the write lock, including when the plan has no edits. If a check fails, review the current inputs with `netba content --json` before retrying. Generated pages and includes follow the configured `src`, `pages` and `layouts` directories. Tags are trimmed and deduplicated in first-seen order with case preserved.
+`content --write` and `publish` recheck the workspace revision, article list and input hashes under the write lock, including when the plan has no edits. A deep publication also checks the reviewed HTML or nbhtml source of each handwritten route. If a check fails, review the current inputs with `netba content --json` before retrying. Generated pages and includes follow the configured `src`, `pages` and `layouts` directories. Tags are trimmed and deduplicated in first-seen order with case preserved.
 
-If the history journal cannot be created, no source changes are written. If archiving fails after a successful write, the CLI reports a warning on stderr or in the JSON `warnings` array. Keep the indicated `.netbaui/history/*.pending.json` file for recovery. Check the saved files before retrying.
+Builds, publication and cleanup share a lock beside the ownership journal, named `.dist.netbaui-state.lock` for the default output directory. Leave it in place. The OS releases the lock when the process exits. Read-only checks use an existing lock without creating one.
+
+If the history journal cannot be created, no source changes are written. If archiving fails after a successful write, the CLI reports a warning on stderr or in the JSON `warnings` array. Keep the indicated `.netbaui/history/*.pending.json` file for recovery. Check the saved files before retrying. New records belong to the configured source directory. Switch back to that directory before restoring them. For older records without a source directory, check the current `src` before restoring.
 
 ## Releases and deployment
 
@@ -77,6 +79,6 @@ netba uninstall db
 
 Install creates a registration and update replaces an existing one. Uninstall removes only the descriptor. The registry uses the products directory under an absolute NETBA_HOME or the user's .netba directory. Names start with a lowercase letter and allow lowercase ASCII letters, digits and hyphens up to 64 bytes. Register the Studio host under studio with an empty actions object.
 
-Writers share the persistent `products/.lock` file. The OS releases the lock when the process exits. Leave the file in place, including after the last uninstall.
+Registration, updates and removal take an exclusive lock on `products/.lock`. Product lookups and listing share a read lock when the file exists. The OS releases the lock when the process exits. Leave the file in place, including after the last uninstall.
 
 Only declared start, stop, restart, status and logs actions can run. Literal arguments after `--` go directly to the program without a shell. The program controls output and exit status and must implement `--json` if requested. Download, package signing and system service installation remain future product-specific work.

@@ -48,7 +48,7 @@ pub(super) struct Settings {
     out_dir: String,
     pub pages: String,
     pub layouts: String,
-    components: String,
+    pub(super) components: String,
     pub assets: String,
     pub base: String,
     pub asset_mode: String,

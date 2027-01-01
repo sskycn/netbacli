@@ -3,7 +3,7 @@ use crate::{
     StudioResult as Result,
     workspace::store::{Plan, Workspace, hash},
     workspace::{
-        files::{path, source, source_file, walk},
+        files::{component, path, source, source_file_in, walk},
         media,
     },
 };
@@ -107,7 +107,7 @@ fn transfer(ws: &Workspace, plan: &mut Plan, from: &str, to: &str, moving: bool)
                 plan.folders.push((old, false));
             }
         } else {
-            if (!source_file(&name) && media::mime(&name).is_none())
+            if (!source_file_in(ws, &name) && media::mime(&name).is_none())
                 || media::mime(&entry) != media::mime(&name)
                 || ws.managed(&entry)
             {
@@ -136,7 +136,7 @@ fn transfer(ws: &Workspace, plan: &mut Plan, from: &str, to: &str, moving: bool)
 // Keep the optional ownership manifest in the same reviewed, reversible
 // transaction. Never turn an edited file into an upgradeable generated file.
 fn track_module(ws: &Workspace, plan: &mut Plan, from: &str, to: Option<&str>) -> Result<()> {
-    if from.starts_with("components/")
+    if component(ws, from)
         && from.ends_with(".html")
         && source(ws, &format!("{from}.bindings.json"))?.is_some()
     {
@@ -313,7 +313,7 @@ pub fn candidate(
                     all.push(entry.clone());
                     if c.kind == "remove" {
                         removed.push(entry);
-                    } else if source_file(&entry) {
+                    } else if source_file_in(ws, &entry) {
                         edits.push(Edit {
                             entry,
                             text: c.after.clone(),
@@ -349,14 +349,12 @@ pub fn candidate(
             Operation::Remove { entry, digest } => {
                 crate::designer::site::track_page(ws, &mut plan, &entry, None)?;
                 track_module(ws, &mut plan, &entry, None)?;
-                let text = if entry.starts_with("components/")
-                    && entry.ends_with(".html")
-                    && !ws.managed(&entry)
-                {
-                    source(ws, &entry)?.ok_or("找不到组件")?
-                } else {
-                    ws.handwritten(&entry)?
-                };
+                let text =
+                    if component(ws, &entry) && entry.ends_with(".html") && !ws.managed(&entry) {
+                        source(ws, &entry)?.ok_or("找不到组件")?
+                    } else {
+                        ws.handwritten(&entry)?
+                    };
                 if hash(&text) != digest || entry == format!("{}/index.html", ws.pages) {
                     return Err("首页或已变更文件不能移除".into());
                 }
@@ -410,7 +408,7 @@ pub fn candidate(
             let text = source(ws, entry)?.ok_or(CONFLICT)?;
             if kept.contains_key(entry)
                 || ws.managed(entry)
-                || !source_file(entry)
+                || !source_file_in(ws, entry)
                 || entry == "application.json"
                 || entry.starts_with("content/")
                 || ownership.get(entry).and_then(Value::as_str) != Some(hash(&text).as_str())
@@ -431,7 +429,7 @@ pub fn candidate(
         text,
     } in req.edits
     {
-        if !source_file(&entry) || ws.managed(&entry) || text.contains('\0') {
+        if !source_file_in(ws, &entry) || ws.managed(&entry) || text.contains('\0') {
             return Err("不能修改托管文件或写入无效字符".into());
         }
         let before = source(ws, &entry)?;

@@ -27,7 +27,7 @@ use std::{collections::HashSet, fs, io::Write, path::Path};
 pub fn failure(e: impl std::fmt::Display) -> String {
     format!("本地草稿不可用 · {e}")
 }
-fn load(dir: &Path, name: &str) -> Result<Index> {
+fn load(ws: &Workspace, dir: &Path, name: &str) -> Result<Index> {
     let p = target(dir, name)?;
     if p.metadata().map_err(failure)?.len() > 4 * 1024 * 1024 {
         return Err(BAD.into());
@@ -38,7 +38,7 @@ fn load(dir: &Path, name: &str) -> Result<Index> {
         || index.revision > 9_007_199_254_740_991
         || index.records.iter().any(|v| {
             !files::valid(&v.entry)
-                || !files::source_file(&v.entry)
+                || !files::source_file_in(ws, &v.entry)
                 || v.version >= index.revision
                 || !ids.insert(v.version)
                 || v.bytes > 16 * 1024 * 1024
@@ -82,9 +82,9 @@ pub fn locked(ws: &Workspace) -> Result<(fs::File, std::path::PathBuf, Index, bo
     {
         Index::default()
     } else {
-        load(&dir, "index.json").or_else(|_| {
+        load(ws, &dir, "index.json").or_else(|_| {
             recovered = true;
-            load(&dir, "previous.json")
+            load(ws, &dir, "previous.json")
         })?
     };
     Ok((guard, dir, index, recovered))
@@ -111,8 +111,8 @@ pub fn current_stamp(ws: &Workspace) -> Result<String> {
 // Hold this guard across publication so a second dev process cannot change
 // the draft heads between validation and the final file transaction.
 pub fn verify(ws: &Workspace, expected: &str) -> Result<fs::File> {
-    let (guard, _, index, _) = locked(ws)?;
-    if stamp(&index)? != expected {
+    let (guard, _, index, recovered) = locked(ws)?;
+    if recovered || stamp(&index)? != expected {
         return Err("草稿版本已变化，请刷新后重新审阅".into());
     }
     Ok(guard)

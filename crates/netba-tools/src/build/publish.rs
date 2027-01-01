@@ -19,9 +19,11 @@ use std::collections::BTreeSet;
 
 pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolReport> {
     let write = write || deep;
-    let ws = Workspace::open(&options)?;
+    let mut project = Project::production(options.clone()).map_err(|e| e.to_string())?;
+    let ws = Workspace::from_project(&project)?;
     if deep && files::source(&ws, "application.json")?.is_none() {
         let _lock = ws.lock_writes()?;
+        project.reserve_output().map_err(|e| e.to_string())?;
         let current = Workspace::open(&options)?;
         if current.revision != ws.revision
             || current.root != ws.root
@@ -32,12 +34,7 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
         if files::source(&current, "application.routes.json")?.is_some() {
             return Err("Found routes without application.json".into());
         }
-        let report = Project::production(options.clone())
-            .and_then(|p| p.build_once(BuildRequest::Full))
-            .map_err(|e| e.to_string())?;
-        Project::production(options)
-            .and_then(Project::verify)
-            .map_err(|e| e.to_string())?;
+        let report = project.build_verified().map_err(|e| e.to_string())?;
         return Ok(ToolReport {
             data: json!({"changes":[],"write":true,"rebuilt":report.rebuilt,"verified":true}),
             output: vec![format!(
@@ -70,12 +67,15 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
         content::render_project(&ws, &site, &docs)?
     };
     let mut retire = Vec::new();
+    let mut absent = Vec::new();
     for entry in old.iter().filter(|k| !files.contains_key(*k)) {
         if !entry.starts_with(&pages) || !entry.ends_with(".html") {
             return Err(format!("Unexpected collection entry {entry}"));
         }
         if files::source(&ws, entry)?.is_some() {
             retire.push(entry.clone());
+        } else {
+            absent.push(entry.clone());
         }
         app["generated"]
             .as_object_mut()
@@ -122,22 +122,31 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
             r["file"].as_str().map(str::to_owned)
         }
     });
+    let mut route_inputs = Vec::new();
     if deep {
         validate_routes(entries)?;
-        let mut available: BTreeSet<_> = files::walk(&ws, &ws.pages, false)?
+        let available: BTreeSet<_> = files::walk(&ws, &ws.pages, false)?
             .into_iter()
             .filter(|(_, dir)| !dir)
             .map(|(p, _)| p)
             .filter(|k| !retire.contains(k))
             .collect();
-        available.extend(files.keys().cloned());
         for r in entries.iter() {
             let file = r["file"].as_str().ok_or("Missing file")?;
             let path = format!("{}/{file}", ws.pages);
-            if !available.contains(&path) && !available.contains(&path.replace(".html", ".nbhtml"))
-            {
-                return Err(format!("Missing route source: {file}"));
+            if files.contains_key(&path) {
+                continue; // Generated sources are guarded by the change plan.
             }
+            let source = if available.contains(&path) {
+                path
+            } else {
+                path.strip_suffix(".html")
+                    .map(|stem| format!("{stem}.nbhtml"))
+                    .filter(|entry| available.contains(entry))
+                    .ok_or_else(|| format!("Missing route source: {file}"))?
+            };
+            let digest = project.source_digest(&source).map_err(|e| e.to_string())?;
+            route_inputs.push((source, digest));
         }
     }
     if !inventory {
@@ -165,7 +174,7 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
             inputs.push((format!("{}/{entry}", ws.src), hash(&text)));
         }
     }
-    let updated = if inventory {
+    let updated = if inventory && edits.is_empty() {
         config.clone()
     } else {
         pretty(&app)?
@@ -190,11 +199,22 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
     let mut warnings = Vec::new();
     if write {
         let _lock = ws.lock_writes()?;
+        let _guard = recovery::verify(&ws, &stamp)?;
+        project.reserve_output().map_err(|e| e.to_string())?;
         let current = Workspace::open(&options)?;
         if current.root != ws.root || current.revision != ws.revision {
             return Err(STALE.into());
         }
-        let _guard = recovery::verify(&current, &stamp)?;
+        for entry in absent {
+            if files::source(&current, &entry)?.is_some() {
+                return Err(STALE.into());
+            }
+        }
+        for (entry, digest) in route_inputs {
+            if project.source_digest(&entry).as_ref().ok() != Some(&digest) {
+                return Err(STALE.into());
+            }
+        }
         // Individual digests cannot detect an article added after review.
         if !inventory
             && article_entries(&current)?
@@ -204,16 +224,14 @@ pub fn run(options: ProjectOptions, write: bool, deep: bool) -> Result<ToolRepor
         {
             return Err(STALE.into());
         }
-        let mut publish = || {
-            rebuilt = Project::production(options.clone())
-                .and_then(|p| p.build_once(BuildRequest::Full))
-                .map_err(|e| e.to_string())?
-                .rebuilt;
-            if deep {
-                Project::production(options.clone())
-                    .and_then(Project::verify)
-                    .map_err(|e| e.to_string())?;
+        let publish = || {
+            rebuilt = if deep {
+                project.build_verified()
+            } else {
+                project.build_once(BuildRequest::Full)
             }
+            .map_err(|e| e.to_string())?
+            .rebuilt;
             Ok(())
         };
         if changes.is_empty() {

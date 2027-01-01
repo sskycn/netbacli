@@ -87,6 +87,10 @@ impl Registry {
         Ok(self.0.join(format!("{name}.json")))
     }
     pub fn get(&self, name: &str) -> io::Result<Product> {
+        let _guard = self.lock_reads()?;
+        self.read_product(name)
+    }
+    fn read_product(&self, name: &str) -> io::Result<Product> {
         let path = self.path(name)?;
         if !fs::symlink_metadata(&path)?.is_file() {
             return Err(invalid("Expected a regular descriptor"));
@@ -97,16 +101,19 @@ impl Registry {
         }
         Ok(product)
     }
-    pub fn list(&self) -> io::Result<Vec<Product>> {
+    fn lock_reads(&self) -> io::Result<Option<fs::File>> {
         // Existing read-only registries may predate the lock file.
-        let _guard = match fs::File::open(self.0.join(".lock")) {
+        match fs::File::open(self.0.join(".lock")) {
             Ok(lock) => {
                 lock.lock_shared()?;
-                Some(lock)
+                Ok(Some(lock))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn list(&self) -> io::Result<Vec<Product>> {
+        let _guard = self.lock_reads()?;
         let entries = match fs::read_dir(&self.0) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
             result => result?,
@@ -116,7 +123,7 @@ impl Registry {
             let path = entry?.path();
             if path.extension().is_some_and(|v| v == "json") {
                 products.push(
-                    self.get(
+                    self.read_product(
                         path.file_stem()
                             .and_then(|s| s.to_str())
                             .ok_or_else(|| invalid("Invalid product filename"))?,
@@ -128,14 +135,14 @@ impl Registry {
         Ok(products)
     }
     pub fn register(&self, file: &Path, update: bool) -> io::Result<Product> {
+        let _guard = self.lock_writes()?;
         let product = Product::read(file)?;
         if !product.executable.is_file() {
             return Err(invalid("Product executable is missing"));
         }
         let path = self.path(&product.name)?;
-        let _guard = self.lock_writes()?;
         if update {
-            self.get(&product.name)?;
+            self.read_product(&product.name)?;
         }
         let mut stage = tempfile::NamedTempFile::new_in(&self.0)?;
         serde_json::to_writer_pretty(&mut stage, &product)?;
@@ -151,7 +158,7 @@ impl Registry {
     pub fn unregister(&self, name: &str) -> io::Result<Product> {
         let path = self.path(name)?;
         let _guard = self.lock_writes()?;
-        let product = self.get(name)?;
+        let product = self.read_product(name)?;
         fs::remove_file(path)?;
         Ok(product)
     }

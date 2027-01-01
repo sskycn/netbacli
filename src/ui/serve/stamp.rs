@@ -16,10 +16,7 @@ impl Stamp {
     pub fn read(file: &File) -> Option<Self> {
         let info = file.metadata().ok()?;
         let (device, id, changed) = identity(file, &info)?;
-        // Exclude the current timestamp tick, including filesystems with
-        // second-resolution timestamps. An uncertain stamp forces a rehash.
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        if !info.is_file() || id == 0 || changed.0 <= 0 || changed.0 >= now.as_secs() as i64 {
+        if !info.is_file() || id == 0 || changed.0 <= 0 {
             return None;
         }
         Some(Self {
@@ -29,6 +26,14 @@ impl Stamp {
             modified: info.modified().ok()?,
             changed,
         })
+    }
+
+    // Same-tick stamps can detect a replacement during a read, but cannot
+    // establish that two requests saw identical bytes on a coarse clock.
+    pub fn reusable(&self) -> bool {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| self.changed.0 < now.as_secs() as i64)
     }
 }
 

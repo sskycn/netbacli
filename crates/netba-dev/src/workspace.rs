@@ -1,7 +1,8 @@
 //! Runtime dependencies use the build planner's graph validation, but
 //! maintain their own edges and availability for each development session.
 use crate::{
-    Options, Plan, Settings,
+    Options, Plan, Settings, Target, docker,
+    environment::Environment,
     gateway::{Gateway, Rule},
     lifecycle::{self, Availability, Restart},
 };
@@ -86,9 +87,15 @@ pub(crate) fn ip(host: Option<&str>) -> Result<IpAddr> {
     }
 }
 
+enum Source {
+    Project(Box<Project>),
+    Single(Box<Plan>),
+    Docker(Box<docker::Config>),
+}
+
 struct Entry {
     name: String,
-    project: Project,
+    source: Source,
     settings: Settings,
     role: Role,
     selected: bool,
@@ -97,8 +104,26 @@ struct Entry {
 
 // Select the transitive closure before allocating launchers. Keep entries
 // in declaration order for stable default ports and route assignments.
-fn select(projects: Vec<Project>, selection: &Selection) -> Result<Vec<Entry>> {
-    let names: BTreeSet<_> = projects.iter().filter_map(Project::name).collect();
+fn select(
+    mut entries: Vec<Entry>,
+    selection: &Selection,
+    env: &mut Environment,
+) -> Result<Vec<Entry>> {
+    for (name, mut config) in std::mem::take(&mut env.services) {
+        docker::validate_name(&name)?;
+        entries.push(Entry {
+            name,
+            settings: Settings {
+                depends_on: std::mem::take(&mut config.depends_on),
+                ..Default::default()
+            },
+            source: Source::Docker(Box::new(config)),
+            role: Role::Worker,
+            selected: false,
+            level: 0,
+        });
+    }
+    let names: BTreeSet<_> = entries.iter().map(|e| e.name.as_str()).collect();
     let mut seen = BTreeSet::new();
     for name in selection.only.iter().chain(&selection.exclude) {
         if !names.contains(name.as_str()) || !seen.insert(name) {
@@ -107,32 +132,14 @@ fn select(projects: Vec<Project>, selection: &Selection) -> Result<Vec<Entry>> {
             );
         }
     }
-    let mut entries = Vec::with_capacity(projects.len());
-    let mut needed = Vec::with_capacity(projects.len());
-    for mut project in projects {
-        let name = project.name().ok_or("Expected member name")?.to_owned();
-        let settings = Settings::read(&mut project).map_err(|e| format!("{name}: {e}"))?;
-        let role = settings.role.unwrap_or_else(|| {
-            if project.server() || matches!(project.kind, Kind::Go | Kind::Rust) {
-                Role::Backend
-            } else {
-                Role::Frontend
-            }
-        });
-        needed.push(
-            selection.role.is_none_or(|wanted| wanted == role)
-                && (selection.only.is_empty() || selection.only.contains(&name))
-                && !selection.exclude.contains(&name),
-        );
-        entries.push(Entry {
-            name,
-            project,
-            settings,
-            role,
-            selected: false,
-            level: 0,
-        });
-    }
+    let mut needed: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            selection.role.is_none_or(|wanted| wanted == e.role)
+                && (selection.only.is_empty() || selection.only.contains(&e.name))
+                && !selection.exclude.contains(&e.name)
+        })
+        .collect();
     let nodes: Vec<_> = entries
         .iter()
         .map(|e| (e.name.as_str(), e.settings.depends_on.as_slice()))
@@ -180,11 +187,81 @@ impl Workspace {
         selection: Selection,
         settings: Option<Value>,
         projects: Vec<Project>,
+        env: Environment,
     ) -> Result<Self> {
         if opts.bin.is_some() || opts.script.is_some() || opts.kind.is_some() {
             return Err("Configure bin, script and type on individual workspace members".into());
         }
         let config: Config = serde_json::from_value(settings.unwrap_or_else(|| json!({})))?;
+        let mut entries = Vec::with_capacity(projects.len());
+        for mut project in projects {
+            let name = project.name().ok_or("Expected member name")?.to_owned();
+            env.member(&mut project.settings)?;
+            let settings = Settings::read(&mut project).map_err(|e| format!("{name}: {e}"))?;
+            let role = settings.role.unwrap_or_else(|| {
+                if project.server() || matches!(project.kind, Kind::Go | Kind::Rust) {
+                    Role::Backend
+                } else {
+                    Role::Frontend
+                }
+            });
+            entries.push(Entry {
+                name,
+                source: Source::Project(Box::new(project)),
+                settings,
+                role,
+                selected: false,
+                level: 0,
+            });
+        }
+        Self::assemble(opts, selection, config, entries, env)
+    }
+
+    pub(crate) fn with_services(
+        opts: Options,
+        selection: Selection,
+        env: Environment,
+        project: Project,
+        mut settings: Settings,
+    ) -> Result<Self> {
+        let depends_on = if settings.depends_on.is_empty() {
+            env.services.keys().cloned().collect()
+        } else {
+            std::mem::take(&mut settings.depends_on)
+        };
+        let common = Options {
+            wait: opts.wait,
+            no_restart: opts.no_restart,
+            ready_timeout: opts.ready_timeout,
+            ..Default::default()
+        };
+        let role = settings.role.unwrap_or(Role::Worker);
+        let plan = opts.member(project, settings, &env)?;
+        let entry = Entry {
+            name: plan.name().to_owned(),
+            source: Source::Single(Box::new(plan)),
+            settings: Settings {
+                depends_on,
+                ..Default::default()
+            },
+            role,
+            selected: false,
+            level: 0,
+        };
+        let config = Config {
+            gateway: Some(false),
+            ..Default::default()
+        };
+        Self::assemble(common, selection, config, vec![entry], env)
+    }
+
+    fn assemble(
+        opts: Options,
+        selection: Selection,
+        config: Config,
+        entries: Vec<Entry>,
+        mut env: Environment,
+    ) -> Result<Self> {
         let jobs = selection
             .jobs
             .or(config.jobs)
@@ -200,7 +277,7 @@ impl Workspace {
         let defaults = config.restart.unwrap_or_default().validate()?;
         lifecycle::timeout(opts.ready_timeout.or(config.ready_timeout_ms))?;
         let wait = opts.wait || config.wait;
-        let entries = select(projects, &selection)?;
+        let entries = select(entries, &selection, &mut env)?;
         let states: BTreeMap<String, Availability> = entries
             .iter()
             .filter(|e| e.selected)
@@ -219,7 +296,7 @@ impl Workspace {
         let mut next_back = 9000u16;
         let mut ports = BTreeSet::new();
         for Entry {
-            project,
+            source,
             mut settings,
             name,
             role,
@@ -227,65 +304,94 @@ impl Workspace {
             level,
         } in entries
         {
-            let default = match role {
-                Role::Frontend => {
-                    frontend.get_or_insert_with(|| name.clone());
-                    Some(&mut next_front)
-                }
-                Role::Backend => {
-                    backend.get_or_insert_with(|| name.clone());
-                    Some(&mut next_back)
-                }
-                Role::Worker => None,
-            };
-            if let Some(port) = default {
-                settings.port = settings.port.or(NonZeroU16::new(*port));
-                *port = port.checked_add(1).ok_or("Too many members")?;
-            }
-            let host = ip(settings.host.as_deref())?;
-            if !host.is_loopback() {
-                return Err(format!(
-                    "{name}: member host must be loopback. Set the gateway host for external access"
-                )
-                .into());
-            }
-            let addr = settings.port.map(|p| SocketAddr::new(host, p.get()));
-            if let Some(addr) = addr {
-                targets.insert(name.clone(), selected.then_some(addr));
-                if selected && !ports.insert(addr.port()) {
-                    return Err(format!("Duplicate dev port {} for {name}", addr.port()).into());
-                }
-            }
-            if !selected {
-                continue;
-            }
-            if project.kind == Kind::Netbaui && addr.is_none() {
-                return Err("NetbaUI requires a port".into());
-            }
-            let debounce = if project.kind == Kind::Netbaui {
-                None
-            } else {
-                opts.debounce.or(settings.debounce).or(config.debounce)
-            };
             let dependencies = std::mem::take(&mut settings.depends_on);
             let required = wait || required.contains(&name);
-            if project.kind != Kind::Netbaui {
-                if required && addr.is_some() {
-                    settings.health.get_or_insert_default();
+            let (mut plan, addr) = match source {
+                Source::Single(plan) => {
+                    if !selected {
+                        continue;
+                    }
+                    let addr = plan.service.probe.as_ref().map(|probe| probe.address);
+                    (*plan, addr)
                 }
-                settings.restart.get_or_insert(defaults);
-                settings.ready_timeout_ms = settings.ready_timeout_ms.or(config.ready_timeout_ms);
+                Source::Docker(container) => {
+                    if !selected {
+                        continue;
+                    }
+                    let timeout = opts
+                        .ready_timeout
+                        .or(container.ready_timeout_ms)
+                        .or(config.ready_timeout_ms);
+                    let plan = container
+                        .plan(&name, &env, timeout, defaults, opts.no_restart)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    let addr = plan.service.probe.as_ref().map(|p| p.address);
+                    (plan, addr)
+                }
+                Source::Project(project) => {
+                    let default = match role {
+                        Role::Frontend => {
+                            frontend.get_or_insert_with(|| name.clone());
+                            Some(&mut next_front)
+                        }
+                        Role::Backend => {
+                            backend.get_or_insert_with(|| name.clone());
+                            Some(&mut next_back)
+                        }
+                        Role::Worker => None,
+                    };
+                    if let Some(port) = default {
+                        settings.port = settings.port.or(NonZeroU16::new(*port));
+                        *port = port.checked_add(1).ok_or("Too many members")?;
+                    }
+                    let host = ip(settings.host.as_deref())?;
+                    if !host.is_loopback() {
+                        return Err(format!("{name}: member host must be loopback. Set the gateway host for external access").into());
+                    }
+                    let addr = settings.port.map(|p| SocketAddr::new(host, p.get()));
+                    if let Some(addr) = addr {
+                        targets.insert(name.clone(), selected.then_some(addr));
+                    }
+                    if !selected {
+                        continue;
+                    }
+                    if project.kind == Kind::Netbaui && addr.is_none() {
+                        return Err("NetbaUI requires a port".into());
+                    }
+                    let debounce = if project.kind == Kind::Netbaui {
+                        None
+                    } else {
+                        opts.debounce.or(settings.debounce).or(config.debounce)
+                    };
+                    if project.kind != Kind::Netbaui {
+                        if required && addr.is_some() {
+                            settings.health.get_or_insert_default();
+                        }
+                        settings.restart.get_or_insert(defaults);
+                        settings.ready_timeout_ms =
+                            settings.ready_timeout_ms.or(config.ready_timeout_ms);
+                    }
+                    let mut plan = Options {
+                        ready_timeout: opts.ready_timeout,
+                        no_restart: opts.no_restart,
+                        host: Some(host.to_string()),
+                        no_watch: opts.no_watch,
+                        debounce,
+                        ..Default::default()
+                    }
+                    .member(*project, settings, &env)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                    if let (Some(addr), Target::App(launcher)) = (addr, &mut plan.target) {
+                        launcher.bind_vite(addr);
+                    }
+                    (plan, addr)
+                }
+            };
+            if let Some(port) = plan.port
+                && !ports.insert(port.get())
+            {
+                return Err(format!("Duplicate dev port {port} for {name}").into());
             }
-            let mut plan = Options {
-                ready_timeout: opts.ready_timeout,
-                no_restart: opts.no_restart,
-                host: Some(host.to_string()),
-                no_watch: opts.no_watch,
-                debounce,
-                ..Default::default()
-            }
-            .member(project, settings)
-            .map_err(|e| format!("{name}: {e}"))?;
             plan.service.level = level;
             plan.service.required = required;
             plan.service.available = states[&name].clone();
@@ -296,14 +402,38 @@ impl Workspace {
                     (dep, state)
                 })
                 .collect();
-            if let Some(addr) = addr {
-                plan.launcher.bind_vite(addr);
-            }
             members.push(Member {
                 plan,
                 role,
                 address: addr,
             });
+        }
+        // Only direct application dependencies receive connection coordinates.
+        let mut endpoints = BTreeMap::new();
+        for m in &members {
+            if m.plan.app().is_none() {
+                let key = m.plan.name().to_ascii_uppercase().replace(['.', '-'], "_");
+                endpoints.insert(m.plan.name().to_owned(), (key, m.plan.port.unwrap()));
+            }
+        }
+        for m in &mut members {
+            if m.plan.app().is_none() {
+                continue;
+            }
+            let mut keys = BTreeSet::new();
+            for dep in m.plan.service.names() {
+                if let Some((key, port)) = endpoints.get(dep) {
+                    if !keys.insert(key) {
+                        return Err("Conflicting container environment keys".into());
+                    }
+                    m.plan
+                        .vars
+                        .insert(format!("NETBA_SERVICE_{key}_HOST"), "127.0.0.1".into());
+                    m.plan
+                        .vars
+                        .insert(format!("NETBA_SERVICE_{key}_PORT"), port.to_string());
+                }
+            }
         }
         if members.is_empty() {
             return Err("No development projects selected".into());
@@ -319,22 +449,27 @@ impl Workspace {
             }
             rules
         });
-        let gateway = if enabled && !rules.is_empty() {
-            if ports.contains(&address.port()) {
-                return Err(format!("Duplicate dev port {} for gateway", address.port()).into());
-            }
-            let mut gateway = Gateway::new(address, rules, &targets)?;
-            gateway.track(&states);
-            Some(gateway)
-        } else {
-            None
-        };
+        let gateway =
+            if enabled && !rules.is_empty() && members.iter().any(|m| m.plan.app().is_some()) {
+                if ports.contains(&address.port()) {
+                    return Err(format!("Duplicate dev port {} for gateway", address.port()).into());
+                }
+                let mut gateway = Gateway::new(address, rules, &targets)?;
+                gateway.track(&states);
+                Some(gateway)
+            } else {
+                None
+            };
         Ok(Self {
             members,
             gateway,
             jobs,
             wait,
         })
+    }
+
+    pub fn environment(&self) -> Option<&str> {
+        self.members.first()?.plan.environment.as_deref()
     }
 
     pub fn preview(&self) -> Value {
@@ -347,7 +482,7 @@ impl Workspace {
                 value
             })
             .collect();
-        json!({"type":"workspace","wait":self.wait,"projects":projects,"jobs":self.jobs,"gateway":self.gateway})
+        json!({"type":"workspace","environment":self.environment(),"wait":self.wait,"projects":projects,"jobs":self.jobs,"gateway":self.gateway})
     }
 
     pub fn run(
@@ -366,6 +501,11 @@ impl Workspace {
             .map(|g| g.bind().map(|socket| (g, socket)))
             .transpose()?;
         let mut readiness = Vec::new();
+        let applications = self
+            .members
+            .iter()
+            .filter(|m| m.plan.app().is_some())
+            .count();
         for member in &self.members {
             if self.wait {
                 readiness.push(member.plan.service.available.clone());
@@ -375,9 +515,8 @@ impl Workspace {
                 session.on_stop(move || signal.wake());
             }
             if let Some(addr) = member.address {
-                TcpListener::bind(addr).map_err(|e| {
-                    format!("{} cannot bind {addr}: {e}", member.plan.launcher.name)
-                })?;
+                TcpListener::bind(addr)
+                    .map_err(|e| format!("{} cannot bind {addr}: {e}", member.plan.name()))?;
             }
         }
         let driver = self
@@ -388,13 +527,13 @@ impl Workspace {
             .transpose()?;
         let slots = crate::engine::Slots::new(self.jobs);
         let supervise = |plan: &mut Plan, local: &Session| -> Result<()> {
-            let name = plan.launcher.name.clone();
+            let name = plan.name().to_owned();
             if !plan.service.wait(&local.stopped, || {
-                emit(json!({"event":"waiting","project":name,"type":plan.launcher.kind,"dependsOn":plan.service.names()}));
+                emit(json!({"event":"waiting","project":name,"type":plan.kind(),"dependsOn":plan.service.names()}));
             }) {
                 return Ok(());
             }
-            if plan.launcher.kind == Kind::Netbaui {
+            if plan.embedded() {
                 ui(plan, &|| plan.service.set_ready(true), local)
             } else {
                 plan.supervise_with(&local.stopped, &emit, Some(&slots), driver.as_ref())
@@ -405,10 +544,14 @@ impl Workspace {
                 ctrl.manage(plan, &emit, supervise);
                 return Ok(());
             }
-            let name = plan.launcher.name.clone();
+            let name = plan.name().to_owned();
             if let Err(e) = supervise(&mut plan, session) {
                 session.stop();
                 return Err(format!("{name}: {e}").into());
+            }
+            // A foreground one-shot application owns its supporting containers.
+            if applications == 1 && plan.app().is_some() {
+                session.stop();
             }
             Ok(())
         };

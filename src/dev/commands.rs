@@ -277,6 +277,9 @@ fn display(s: &Snapshot, json: bool) -> Result<()> {
         s.root.display(),
         s.gateway.as_deref().unwrap_or("")
     );
+    if let Some(env) = &s.environment {
+        outln!("  environment={env}");
+    }
     for (name, item) in &s.services {
         outln!(
             "  {name:<18} {:<8} {:<10} pid={} port={} restarts={} {}",

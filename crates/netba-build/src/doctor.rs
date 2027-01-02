@@ -406,6 +406,20 @@ impl Need {
 }
 
 impl Report {
+    /// Check a shared workspace tool once, regardless of the number of users.
+    pub fn workspace_tool(&mut self, root: &Path, program: &str, args: &[&str]) {
+        let mut project = Project {
+            name: program.into(),
+            kind: Kind::Workspace,
+            tools: BTreeMap::new(),
+            targets: vec![],
+            errors: vec![],
+        };
+        project.version(root, program, args);
+        self.success &= project.errors.is_empty();
+        self.projects.push(project);
+    }
+
     pub fn new(projects: Vec<Project>) -> Self {
         let success = projects
             .iter()

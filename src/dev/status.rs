@@ -16,6 +16,8 @@ pub struct Snapshot {
     pub id: String,
     pub run: String,
     pub root: PathBuf,
+    #[serde(default)]
+    pub environment: Option<String>,
     pub pid: u32,
     pub started_at: u64,
     pub running: bool,
@@ -62,13 +64,14 @@ impl Snapshot {
                     probe: value["health"]["type"].as_str().map(String::from),
                     ..Default::default()
                 };
-                (p.launcher.name.clone(), item)
+                (p.name().to_owned(), item)
             })
             .collect();
         Self {
             id,
             run,
             root,
+            environment: group.environment().map(str::to_owned),
             pid: std::process::id(),
             started_at: now(),
             running: true,
@@ -172,6 +175,7 @@ mod tests {
             id: "one".into(),
             run: "1".into(),
             root: dir.into(),
+            environment: None,
             pid: std::process::id(),
             started_at: now(),
             running: true,

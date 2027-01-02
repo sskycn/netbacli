@@ -4,7 +4,9 @@ mod control;
 #[cfg(unix)]
 pub use control::detach;
 pub use control::{Controller, LogSink};
+mod docker;
 mod engine;
+mod environment;
 mod gateway;
 mod health;
 mod lifecycle;
@@ -24,6 +26,8 @@ use std::{num::NonZeroU16, path::PathBuf};
 #[derive(Default)]
 pub struct Options {
     pub root: PathBuf,
+    pub environment: Option<String>,
+    pub env_file: Option<String>,
     pub kind: Option<Kind>,
     pub host: Option<String>,
     pub port: Option<NonZeroU16>,
@@ -39,6 +43,8 @@ pub struct Options {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Settings {
+    env: Option<Value>,
+    env_file: Option<String>,
     role: Option<Role>,
     depends_on: Vec<String>,
     health: Option<health::Health>,
@@ -62,8 +68,15 @@ pub enum WatchMode {
     Off,
 }
 
+enum Target {
+    App(Launcher),
+    Container(docker::Container),
+}
+
 pub struct Plan {
-    pub launcher: Launcher,
+    target: Target,
+    vars: environment::Vars,
+    pub environment: Option<String>,
     pub host: Option<String>,
     pub port: Option<NonZeroU16>,
     pub mode: WatchMode,
@@ -107,31 +120,55 @@ impl Settings {
 }
 
 impl Options {
-    pub fn plan(self, selection: Selection) -> Result<Development> {
+    pub fn plan(mut self, selection: Selection) -> Result<Development> {
         let root = if self.root.as_os_str().is_empty() {
             std::path::Path::new(".")
         } else {
             &self.root
         };
-        match Layout::load(root, self.kind)? {
+        self.root = root.canonicalize()?;
+        match Layout::load(&self.root, self.kind)? {
             Layout::Single(mut project) => {
+                let env = environment::Environment::read(&self, &mut project.settings)?;
+                let mut settings = Settings::read(&mut project)?;
+                if self.wait
+                    && project.kind != Kind::Netbaui
+                    && (env.services.is_empty() || settings.port.or(self.port).is_some())
+                {
+                    settings.health.get_or_insert_default();
+                }
+                if !env.services.is_empty() {
+                    return Workspace::with_services(self, selection, env, *project, settings)
+                        .map(Development::Workspace);
+                }
                 if !selection.is_empty() {
                     return Err("Workspace options require projects".into());
                 }
-                let mut settings = Settings::read(&mut project)?;
-                if self.wait && project.kind != Kind::Netbaui {
-                    settings.health.get_or_insert_default();
-                }
                 Ok(Development::Single(Box::new(
-                    self.member(*project, settings)?,
+                    self.member(*project, settings, &env)?,
                 )))
             }
-            Layout::Workspace { settings, members } => Ok(Development::Workspace(Workspace::plan(
-                self, selection, settings, members,
-            )?)),
+            Layout::Workspace {
+                mut settings,
+                members,
+            } => {
+                let env = environment::Environment::read(&self, &mut settings)?;
+                Workspace::plan(self, selection, settings, members, env).map(Development::Workspace)
+            }
         }
     }
-    fn member(self, project: Project, settings: Settings) -> Result<Plan> {
+    fn member(
+        self,
+        project: Project,
+        settings: Settings,
+        env: &environment::Environment,
+    ) -> Result<Plan> {
+        let vars = env.vars(
+            &project.root,
+            settings.env_file.as_deref(),
+            settings.env,
+            false,
+        )?;
         if !settings.depends_on.is_empty() {
             return Err("dev.dependsOn requires a workspace".into());
         }
@@ -218,7 +255,9 @@ impl Options {
             .then(|| watch::patterns(kind, &settings.watch, &settings.ignore))
             .transpose()?;
         Ok(Plan {
-            launcher,
+            target: Target::App(launcher),
+            vars,
+            environment: env.name.clone(),
             host,
             port,
             service,
@@ -233,15 +272,47 @@ impl Options {
 }
 
 impl Plan {
+    pub fn name(&self) -> &str {
+        match &self.target {
+            Target::App(app) => &app.name,
+            Target::Container(c) => &c.name,
+        }
+    }
+    pub fn root(&self) -> &std::path::Path {
+        match &self.target {
+            Target::App(app) => &app.root,
+            Target::Container(c) => &c.root,
+        }
+    }
+    pub fn app(&self) -> Option<&Launcher> {
+        match &self.target {
+            Target::App(app) => Some(app),
+            Target::Container(_) => None,
+        }
+    }
+    pub fn embedded(&self) -> bool {
+        self.app().is_some_and(|app| app.kind == Kind::Netbaui)
+    }
+    pub fn kind(&self) -> Value {
+        match &self.target {
+            Target::App(app) => json!(app.kind),
+            Target::Container(c) => json!(c.kind),
+        }
+    }
+
     pub fn preview(&self) -> Value {
-        let app = &self.launcher;
-        json!({"name":app.name,"root":app.root,"type":app.kind,"steps":app.steps(),
+        let mut value = json!({"name":self.name(),"root":self.root(),"type":self.kind(),"steps":self.app().map(Launcher::steps),
+            "environment":self.environment,"envKeys":self.vars.keys().collect::<Vec<_>>(),
             "host":self.host,"port":self.port,"watchMode":self.mode,
             "debounce":(self.mode==WatchMode::Restart).then_some(self.debounce),
             "watch":self.patterns,"ignore":self.ignore,
             "dependsOn":self.service.names(),"level":self.service.level,
             "health":self.service.probe.as_ref().map(|p| &p.config),
-            "readyTimeoutMs":self.service.timeout_ms,"restart":self.service.restart})
+            "readyTimeoutMs":self.service.timeout_ms,"restart":self.service.restart});
+        if let Target::Container(c) = &self.target {
+            c.describe(&mut value);
+        }
+        value
     }
 }
 

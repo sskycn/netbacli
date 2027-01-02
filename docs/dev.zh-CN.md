@@ -14,6 +14,77 @@ netba dev --type rust --bin api --debounce 250
 netba dev --type netbaui --reload
 ```
 
+## 多环境与 Docker 开发依赖
+
+下面的单项目示例让 API 等待 MySQL 和 Redis。先在项目根目录的 `.env.local` 和 `.env.test` 中分别写入一行 `DB_PASSWORD=应用密码`，在 `.mysql.env` 中写入 `MYSQL_ROOT_PASSWORD=独立的管理员密码`。使用各自的开发密码，并把这三个文件加入项目的 `.gitignore`。API 用 `demo` 用户访问 `demo` 数据库。把下面的配置放进 `netba.json`。
+
+```json
+{
+  "name": "api",
+  "dev": {
+    "defaultEnvironment": "local",
+    "envFile": ".env.local",
+    "env": {"LOG_LEVEL": "debug"},
+    "port": 9000,
+    "services": {
+      "db": {
+        "type": "mysql",
+        "envFile": ".mysql.env",
+        "env": {
+          "MYSQL_DATABASE": "demo",
+          "MYSQL_USER": "demo",
+          "MYSQL_PASSWORD": "${DB_PASSWORD}"
+        }
+      },
+      "cache": {"type": "redis"}
+    },
+    "environments": {
+      "local": {},
+      "test": {
+        "port": 9100,
+        "envFile": ".env.test",
+        "env": {"LOG_LEVEL": "warn"},
+        "services": {
+          "db": {"port": 13306, "persist": false},
+          "cache": {"port": 16379, "persist": false}
+        }
+      }
+    }
+  }
+}
+```
+
+```sh
+netba dev --env test --check --json
+netba dev --env test --doctor
+netba dev --env test -d --wait
+netba dev status db
+netba dev logs cache -f
+netba dev restart cache
+netba dev stop
+```
+
+### 选择环境和传递变量
+
+- `--env NAME` 优先于根 `dev.defaultEnvironment`。都未设置时直接使用基础配置。所选名称须在根 `dev.environments` 中声明。将同名配置递归合并到 `dev`，对象按键合并，数组和普通值替换，`null` 删除字段。工作区成员可在自己的 `dev.environments` 中覆盖同名环境的端口、依赖、变量等。命令行启动参数优先。
+- 外部应用的变量从低到高依次来自父进程、根 `envFile`、根 `env`、成员 `envFile`、成员 `env` 和 `--env-file FILE`。最后写入会话控制变量、选定的 `NETBA_ENV`、已配置的监听地址和端口，以及直接依赖的容器地址。每个应用独立注入。编译器、内置 UI 和网关不接收这些覆盖。会话启动时读取一次，重启单服务沿用原快照。切换环境请停止并重新启动会话。
+- 根、服务及命令行文件相对项目根目录，成员文件相对成员目录。文件必须在对应目录内，为至多 1 MiB 的 UTF-8 文本。每行写 `KEY=value`，支持 `export ` 前缀和成对的单引号或双引号。忽略空行和整行 `#` 注释，重复键取最后一项。文件值原样读取，不执行脚本、转义或多行展开。
+- `env` 为字符串映射。仅 JSON 值支持 `${KEY}` 引用，依次查找命令行文件、当前层文件、已解析的根变量和父进程，不引用同一映射的其他键。缺失引用会报错。键使用英文字母、数字和下划线，不能以数字开头。Netba 控制变量、缓存令牌和依赖目录为保留项。
+- 容器只接收自身 `envFile` 和 `env` 指定的变量，可按需显式引用共享值。服务专用密码应放入独立文件。预览的 `envKeys` 只列键名。Docker CLI 使用临时变量文件，取得容器 ID 后删除。Docker 管理员仍可查看容器环境，应用和镜像输出会原样进入日志。避免在命令参数和日志中输出凭据。
+
+### 容器的启动和停止
+
+| 服务类型 | 默认镜像 | 容器端口 | 默认就绪检查 | 默认持久化目录 |
+| --- | --- | --- | --- | --- |
+| `mysql` | `mysql:8.4` | 3306 | MySQL v10 握手 | `/var/lib/mysql` |
+| `redis` | `redis:7-alpine` | 6379 | PING 返回 PONG | `/data` |
+| `docker` | 必填 `image` | 必填 `containerPort` | TCP | 指定 `dataDir` 后启用 |
+
+- 只在选中容器时需要本机 Docker CLI 和运行中的本地引擎。先确认当前 Docker 上下文指向本机。首次运行可能拉取镜像。`--check` 离线预览，`--doctor` 只查询一次 Docker 服务端版本。容器绑定 `127.0.0.1`，宿主机 `port` 默认等于 `containerPort`。容器不进入 HTTP 网关。Redis 预设无密码，适用于可信的单机开发环境。MySQL 需要非空的 `MYSQL_ROOT_PASSWORD`，握手检查不验证用户权限。
+- `dev.services` 以服务名为键。支持 `image`、`command` 字符串数组、`port`、`containerPort`、`envFile`、`env`、`dataDir`、`persist`、`dependsOn`、`health`、`restart` 和 `readyTimeoutMs`。例如 `"webtest":{"type":"docker","image":"nginx:alpine","containerPort":80,"port":8181,"health":{"type":"http"}}`。命令参数直接传给镜像入口。容器就绪默认限时 120 秒，包含镜像拉取，支持 `--ready-timeout` 和 `--no-restart`。
+- 默认启动全部服务。单项目未列出非空 `dev.dependsOn` 时等待所有容器。工作区在根 `dev.services` 定义容器，在需要它的成员上设置 `"dev":{"dependsOn":["db","cache"]}`。用 `--only api` 带上所需依赖，或 `--only db,cache` 只启动数据库和缓存。直接依赖应用可读取 `NETBA_SERVICE_DB_HOST`、`NETBA_SERVICE_DB_PORT` 和对应的缓存变量。服务名转大写，点和连字符改成下划线。
+- 状态 PID 对应本机 Docker CLI。停止服务会按本次启动取得的完整 ID 停止容器，Docker 自动删除容器。命名卷按项目路径、环境和服务名隔离，停止或重启后保留。MySQL 初始化变量只在空数据目录生效。临时测试可设 `persist:false`，每次重启都会丢弃该次数据。并行环境请使用不同的 `--session`、环境名和端口。若宿主被强制终止，请用 `docker ps -a --filter label=io.netba.dev=true` 对照计划中的容器名检查遗留实例。Netba 不会接管同名容器或删除命名卷。
+
 ## 后台会话与服务控制
 
 `netba dev` 默认在前台运行。对前后端工作区，可以在一个终端启动后台会话，再到其他终端查看状态或控制服务。以下命令假设工作区包含 `web` 和 `api`。用 Ctrl+C 结束状态监控或日志跟随，后台服务继续运行。

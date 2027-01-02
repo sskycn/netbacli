@@ -14,6 +14,77 @@ netba dev --type rust --bin api --debounce 250
 netba dev --type netbaui --reload
 ```
 
+## Environments and Docker dependencies
+
+This standalone API waits for MySQL and Redis. Add `DB_PASSWORD=your-app-password` to both `.env.local` and `.env.test` at the project root. Put `MYSQL_ROOT_PASSWORD=your-separate-admin-password` in `.mysql.env`. Use private development values and add all three files to the project’s `.gitignore`. Connect as user `demo` to database `demo`. In `netba.json` use the following settings.
+
+```json
+{
+  "name": "api",
+  "dev": {
+    "defaultEnvironment": "local",
+    "envFile": ".env.local",
+    "env": {"LOG_LEVEL": "debug"},
+    "port": 9000,
+    "services": {
+      "db": {
+        "type": "mysql",
+        "envFile": ".mysql.env",
+        "env": {
+          "MYSQL_DATABASE": "demo",
+          "MYSQL_USER": "demo",
+          "MYSQL_PASSWORD": "${DB_PASSWORD}"
+        }
+      },
+      "cache": {"type": "redis"}
+    },
+    "environments": {
+      "local": {},
+      "test": {
+        "port": 9100,
+        "envFile": ".env.test",
+        "env": {"LOG_LEVEL": "warn"},
+        "services": {
+          "db": {"port": 13306, "persist": false},
+          "cache": {"port": 16379, "persist": false}
+        }
+      }
+    }
+  }
+}
+```
+
+```sh
+netba dev --env test --check --json
+netba dev --env test --doctor
+netba dev --env test -d --wait
+netba dev status db
+netba dev logs cache -f
+netba dev restart cache
+netba dev stop
+```
+
+### Selecting settings and variables
+
+- `--env NAME` takes precedence over root `dev.defaultEnvironment`. With neither set, Netba uses the base configuration. Declare the selected name in root `dev.environments`. Its settings merge recursively into `dev`. Objects merge by key, arrays and scalar values replace previous values, and `null` removes a key. Workspace members can override their own ports, dependencies or variables in a matching member `dev.environments` entry. Launch flags take precedence.
+- External applications inherit process variables, then apply root `envFile`, root `env`, member `envFile`, member `env` and `--env-file FILE` in that order. Netba finally sets its control variables, selected `NETBA_ENV`, configured listening address and port, and direct container endpoints. Applications get independent environments. These overrides do not apply to compilers, embedded UI or the gateway. Service restarts reuse the snapshot. Relaunch the session to switch environments or reload files.
+- Resolve root, service and CLI files inside the project root, and member files inside the member directory. Use UTF-8 files up to 1 MiB with one `KEY=value` per line. Optional `export ` prefixes and matching single or double quotes are supported. Blank lines and full-line `#` comments are ignored. The last definition wins. Values are literal, with no scripting, escapes or multiline expansion.
+- Use a string map for `env`. Only JSON values expand `${KEY}` references. Lookups check the CLI file, current settings’ file, previously resolved root variables and the parent process, in order. Sibling keys in the same map are unavailable. Missing references fail planning. Keys use ASCII letters, digits and underscores and cannot start with a digit. Netba control variables, cache token and dependency directory are reserved.
+- Containers receive only their own `envFile` and `env` entries. Reference shared values explicitly. Keep service credentials in separate files. The plan lists names under `envKeys`. Netba sends values via a temporary Docker environment file and removes it after receiving the container ID. Docker administrators can inspect container variables. Application and image output goes directly to logs. Keep secrets out of arguments and output.
+
+### Running containers
+
+| Type | Default image | Container port | Readiness check | Default persistent directory |
+| --- | --- | --- | --- | --- |
+| `mysql` | `mysql:8.4` | 3306 | MySQL v10 greeting | `/var/lib/mysql` |
+| `redis` | `redis:7-alpine` | 6379 | PING returns PONG | `/data` |
+| `docker` | Set `image` | Set `containerPort` | TCP | Enabled with `dataDir` |
+
+- Only selected containers need the Docker CLI and a running local engine. Check that your Docker context points to this machine. The first launch may pull images. `--check` works offline and `--doctor` queries the Docker server version once. Published ports bind to `127.0.0.1`. The host `port` defaults to `containerPort`. Containers have no HTTP gateway routes. The Redis preset uses no password and assumes a trusted workstation. MySQL requires a nonempty `MYSQL_ROOT_PASSWORD`. Its greeting does not verify credentials.
+- Each entry in `dev.services` accepts `type`, `image`, a `command` argument array, `port`, `containerPort`, `envFile`, `env`, `dataDir`, `persist`, `dependsOn`, `health`, `restart` and `readyTimeoutMs`. For example, add `"webtest":{"type":"docker","image":"nginx:alpine","containerPort":80,"port":8181,"health":{"type":"http"}}`. Netba passes arguments directly to the image entrypoint. Container readiness defaults to 120 seconds including pulls. The usual `--ready-timeout` and `--no-restart` options apply.
+- All services start by default. A standalone application waits for all containers unless it lists a nonempty `dev.dependsOn`. In a workspace, define containers in root `dev.services` and add `"dev":{"dependsOn":["db","cache"]}` to each consuming member. Use `--only api` to include its dependencies or `--only db,cache` for just the databases. Direct consumers receive `NETBA_SERVICE_DB_HOST`, `NETBA_SERVICE_DB_PORT` and corresponding cache variables. Service names become uppercase with dots and hyphens replaced by underscores.
+- Status shows the local Docker CLI PID. Netba stops containers by the full ID from the current launch. Docker removes them on exit. Named volumes are scoped by project path, environment and service name, and survive stops and restarts. MySQL initialization settings only apply to an empty data directory. Use `persist:false` for scratch instances that discard data on each restart. Parallel environments need distinct `--session` names, environments and ports. After a forced owner exit, compare `docker ps -a --filter label=io.netba.dev=true` with the planned names. Netba never adopts a conflicting container or removes named volumes.
+
 ## Background sessions and service controls
 
 `netba dev` runs in the foreground by default. Start a managed workspace in one terminal and inspect or control it from another. The examples assume members named `web` and `api`. Ctrl+C ends a status or log viewer while background services continue running.

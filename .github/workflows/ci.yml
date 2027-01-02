@@ -38,6 +38,11 @@ jobs:
       - run: node --test tests/package.test.mjs
       - run: node scripts/build.mjs --pack
       - run: node --test tests/options.test.mjs tests/sessions.test.mjs tests/dev.test.mjs
+      - name: Exercise MySQL and Redis with Docker
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          NETBA_TEST_DOCKER: '1'
+        run: node --test --test-name-pattern='real Docker' tests/dev.test.mjs
       - run: node scripts/check-package.mjs
       - run: node scripts/build.mjs --headless --pack
       - run: node scripts/check-package.mjs --headless

@@ -1,5 +1,5 @@
 use crate::{
-    Plan,
+    Plan, Target, docker,
     health::{Driver, Monitor},
     process::Process,
     watch,
@@ -23,6 +23,7 @@ struct Program {
 
 struct Running {
     child: Process,
+    lease: Option<docker::Lease>,
     monitor: Monitor,
 }
 
@@ -46,21 +47,20 @@ impl Plan {
         slots: Option<&Slots>,
         driver: Option<&Driver>,
     ) -> Result<()> {
-        let app = &self.launcher;
         let service = &self.service;
         let check = service.probe.as_ref().zip(driver);
         let mut watcher = self
             .filter
             .clone()
             .map(|filter| {
-                watch::Monitor::start(&app.root, filter, Duration::from_millis(self.debounce))
+                watch::Monitor::start(self.root(), filter, Duration::from_millis(self.debounce))
             })
             .transpose()?;
         let start = Instant::now();
         let mut notify = |event: &str, mut data: Value| {
             data["event"] = json!(event);
-            data["project"] = json!(app.name);
-            data["type"] = json!(app.kind);
+            data["project"] = json!(self.name());
+            data["type"] = self.kind();
             data["elapsedMs"] = json!(start.elapsed().as_millis());
             emit(data);
         };
@@ -87,7 +87,9 @@ impl Plan {
                     }
                     Some(format!("Application exited ({status})"))
                 } else if let Some((probe, driver)) = check {
-                    match active.monitor.tick(probe, driver, stop) {
+                    let attached = active.monitor.ready_since.is_some()
+                        || active.lease.as_mut().is_none_or(docker::Lease::attached);
+                    match active.monitor.tick(probe, driver, stop, attached) {
                         Ok(true) => {
                             notify("ready", json!({"pid":pid,"generation":generation}));
                             service.set_ready(true);
@@ -142,7 +144,7 @@ impl Plan {
                 }));
                 continue;
             }
-            let next = if rebuild {
+            let next = if rebuild && self.app().is_some() {
                 rebuild = false;
                 let Some(next) = self.prepare(
                     stop,
@@ -173,10 +175,21 @@ impl Plan {
                 break;
             }
             retry_at = None;
-            let cmd = &mut program.as_mut().ok_or("Missing service command")?.command;
-            let child = Process::launch(cmd, &app.name, self.log.as_ref(), false).map_err(|e| {
-                format!("Cannot start {}: {e}", cmd.get_program().to_string_lossy())
-            })?;
+            rebuild = false;
+            let (child, lease) = match &self.target {
+                Target::Container(c) => {
+                    let (child, lease) = c.launch(self)?;
+                    (child, Some(lease))
+                }
+                Target::App(app) => {
+                    let cmd = &mut program.as_mut().ok_or("Missing service command")?.command;
+                    let child =
+                        Process::launch(cmd, &app.name, self.log.as_ref(), false).map_err(|e| {
+                            format!("Cannot start {}: {e}", cmd.get_program().to_string_lossy())
+                        })?;
+                    (child, None)
+                }
+            };
             generation += 1;
             let pid = child.pid();
             notify(
@@ -188,14 +201,28 @@ impl Plan {
                 json!({"pid":pid,"generation":generation}),
             );
             let mut monitor = Monitor::new(service.timeout_ms);
-            if check.is_none() && (service.restart.is_some() || self.log.is_some()) {
+            if check.is_none()
+                && (service.required || service.restart.is_some() || self.log.is_some())
+            {
                 monitor.ready_since = Some(Instant::now());
                 notify("ready", json!({"pid":pid,"generation":generation}));
                 service.set_ready(true);
             }
-            running = Some(Running { child, monitor });
+            running = Some(Running {
+                child,
+                monitor,
+                lease,
+            });
         }
         service.set_ready(false);
+        if let Some(active) = &mut running
+            && let Some(lease) = &mut active.lease
+            && active.child.status()?.is_none()
+            && let Err(e) = lease.stop()
+        {
+            notify("warning", json!({"message":e.to_string()}));
+            return Err(e);
+        }
         drop(running);
         notify("stopped", json!({}));
         Ok(())
@@ -209,7 +236,7 @@ impl Plan {
         previous: Option<u32>,
         watching: bool,
     ) -> Result<Option<Program>> {
-        let app = &self.launcher;
+        let app = self.app().ok_or("Expected application")?;
         let stage = matches!(app.kind, Kind::Rust | Kind::Go)
             .then(|| tempfile::Builder::new().prefix("netba-dev-").tempdir())
             .transpose()?;
@@ -271,8 +298,9 @@ impl Plan {
     }
 
     fn environment(&self, cmd: &mut Command) {
-        cmd.env("NETBA_DEV", "1")
-            .env("NETBA_PROJECT", &self.launcher.name)
+        cmd.envs(&self.vars)
+            .env("NETBA_DEV", "1")
+            .env("NETBA_PROJECT", self.name())
             .stdout(io::stderr());
         if let Some(port) = self.port {
             cmd.env("NETBA_PORT", port.to_string())

@@ -83,7 +83,7 @@ impl Controller {
                     .map(str::to_owned)
                     .collect();
                 (
-                    m.plan.launcher.name.clone(),
+                    m.plan.name().to_owned(),
                     Slot {
                         dependencies,
                         state: Mutex::new(State {
@@ -139,7 +139,7 @@ impl Controller {
         emit: &impl Fn(Value),
         mut run: impl FnMut(&mut Plan, &Session) -> Result<()>,
     ) {
-        let name = plan.launcher.name.clone();
+        let name = plan.name().to_owned();
         let slot = &self.slots[&name];
         plan.log = Some(self.log.clone());
         while let Some(local) = slot.next() {

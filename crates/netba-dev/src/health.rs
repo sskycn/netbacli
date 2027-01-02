@@ -21,6 +21,8 @@ enum Kind {
     #[default]
     Tcp,
     Http,
+    Mysql,
+    Redis,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -66,8 +68,10 @@ impl Health {
             );
         }
         let uri = match self.kind {
-            Kind::Tcp if self.path.is_some() => return Err("health.path requires type http".into()),
-            Kind::Tcp => None,
+            kind if kind != Kind::Http && self.path.is_some() => {
+                return Err("health.path requires type http".into());
+            }
+            Kind::Tcp | Kind::Mysql | Kind::Redis => None,
             Kind::Http => {
                 let path = self.path.as_deref().unwrap_or("/");
                 if !path.starts_with('/') || path.starts_with("//") || path.contains('#') {
@@ -117,7 +121,28 @@ impl Driver {
                         return Err(format!("HTTP {}", response.status()).into());
                     }
                 } else {
-                    tokio::net::TcpStream::connect(probe.address).await?;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut stream = tokio::net::TcpStream::connect(probe.address).await?;
+                    // A Docker port forwarder can accept connections well before
+                    // the database has finished initialization.
+                    match probe.config.kind {
+                        Kind::Redis => {
+                            stream.write_all(b"PING\r\n").await?;
+                            let mut reply = [0; 7];
+                            stream.read_exact(&mut reply).await?;
+                            if &reply != b"+PONG\r\n" {
+                                return Err("Expected Redis PONG".into());
+                            }
+                        }
+                        Kind::Mysql => {
+                            let mut header = [0; 5];
+                            stream.read_exact(&mut header).await?;
+                            if header[3..] != [0, 10] {
+                                return Err("Expected MySQL v10 greeting".into());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(())
             };
@@ -156,13 +181,19 @@ impl Monitor {
     }
 
     /// True exactly once when the service becomes available.
-    pub fn tick(&mut self, probe: &Probe, driver: &Driver, stop: &AtomicBool) -> Result<bool> {
+    pub fn tick(
+        &mut self,
+        probe: &Probe,
+        driver: &Driver,
+        stop: &AtomicBool,
+        attached: bool,
+    ) -> Result<bool> {
         let now = Instant::now();
         let starting = self.ready_since.is_none();
         if starting && now >= self.deadline {
             return Err(format!("Readiness timeout: {}", self.last).into());
         }
-        if now < self.next {
+        if !attached || now < self.next {
             return Ok(false);
         }
         let cfg = &probe.config;

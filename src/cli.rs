@@ -27,6 +27,8 @@ pub(crate) fn takes_value(flag: &str) -> bool {
                 | "--project"
                 | "--bin"
                 | "--script"
+                | "--env"
+                | "--env-file"
                 | "--session"
                 | "--tail"
                 | "--debounce"

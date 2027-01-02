@@ -322,3 +322,116 @@ fn development_graph_expands_selection_and_validates_before_launch() {
         run(root, &["--check"], false);
     }
 }
+
+#[test]
+fn profiles_select_and_redact_service_plans_without_docker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("package.json"), "{}").unwrap();
+    fs::write(root.join("index.js"), "").unwrap();
+    fs::write(root.join(".env"), "export DB_SECRET='a-private-value'\n").unwrap();
+    fs::write(root.join("netba.json"),r#"{
+      "name":"app",
+      "dev":{"defaultEnvironment":"local","envFile":".env","env":{"BASE":"hidden-value"},
+        "services":{
+           "db":{"type":"mysql","env":{"MYSQL_ROOT_PASSWORD":"${DB_SECRET}"}},
+           "cache":{"type":"redis","persist":false},
+           "other":{"type":"docker","image":"test/image:1","containerPort":8000,"command":["hidden-flag"],"dependsOn":["cache"]}
+        },
+        "environments":{"local":{},"ci":{"port":9012,"services":{"db":{"port":13306},"other":null}}}
+      }
+    }"#).unwrap();
+    let local = run(root, &["--check"], true);
+    let projects = local["projects"].as_array().unwrap();
+    assert_eq!(local["environment"], "local");
+    assert_eq!(projects.len(), 4);
+    assert_eq!(projects[0]["level"], 2);
+    assert_eq!(projects[1]["health"]["type"], "redis");
+    assert!(projects[1]["container"]["volume"].is_null());
+    assert_eq!(projects[2]["container"]["image"], "mysql:8.4");
+    assert_eq!(projects[2]["health"]["type"], "mysql");
+    assert_eq!(projects[3]["container"]["publish"], "127.0.0.1:8000:8000");
+    for secret in ["a-private-value", "hidden-value", "hidden-flag"] {
+        assert!(!local.to_string().contains(secret));
+    }
+    let ci = run(root, &["--check", "--env=ci", "--port", "9001"], true);
+    assert_eq!(ci["projects"][0]["port"], 9001);
+    assert_eq!(
+        ci["projects"][2]["container"]["publish"],
+        "127.0.0.1:13306:3306"
+    );
+    assert_ne!(
+        ci["projects"][2]["container"]["volume"],
+        projects[2]["container"]["volume"]
+    );
+    assert_eq!(ci["projects"].as_array().unwrap().len(), 3);
+    let only = run(root, &["--check", "--only", "other"], true);
+    assert_eq!(only["projects"].as_array().unwrap().len(), 2);
+    let doctor = run(root, &["--doctor", "--only", "db"], false);
+    assert_eq!(doctor["projects"][0]["name"], "docker");
+    for flags in [
+        &["--env", "unknown"][..],
+        &["--env", "local", "--env", "ci"],
+        &["--exclude", "db"],
+        &["--port", "3306"],
+    ] {
+        run(root, &[&["--check"][..], flags].concat(), false);
+    }
+}
+
+#[test]
+fn invalid_service_settings_and_environment_values_fail_before_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("package.json"), "{}").unwrap();
+    fs::write(root.join("index.js"), "").unwrap();
+    fs::write(root.join(".bad"), "TOKEN='sensitive\n").unwrap();
+    for dev in [
+        r#"{"envFile":".bad"}"#,
+        r#"{"env":{"NETBA_CACHE_TOKEN":"sensitive"}}"#,
+        r#"{"env":{"KEY":123}}"#,
+        r#"{"env":{"KEY":"${NO_SUCH_NETBA_TEST_VARIABLE}"}}"#,
+        r#"{"services":{"db":{"type":"mysql"}}}"#,
+        r#"{"services":{"app":{"type":"redis"}}}"#,
+        r#"{"services":{"db":{"type":"redis","dependsOn":["app"]}}}"#,
+        r#"{"services":{"db":{"type":"docker","image":"--privileged","containerPort":80}}}"#,
+        r#"{"services":{"db":{"type":"docker","image":"demo","containerPort":80,"persist":true}}}"#,
+        r#"{"services":{"db":{"type":"redis","host":"0.0.0.0"}}}"#,
+        r#"{"services":{"db":{"type":"redis","dataDir":"/data,src=/etc"}}}"#,
+    ] {
+        fs::write(
+            root.join("netba.json"),
+            format!(r#"{{"name":"app","dev":{dev}}}"#),
+        )
+        .unwrap();
+        let err = run(root, &["--check"], false);
+        assert!(!err.to_string().contains("sensitive"));
+    }
+}
+
+#[test]
+fn workspace_filters_transitive_containers_before_loading_their_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for member in ["api", "web"] {
+        fs::create_dir(root.join(member)).unwrap();
+        fs::write(root.join(member).join("package.json"), "{}").unwrap();
+        fs::write(root.join(member).join("index.js"), "").unwrap();
+    }
+    fs::write(root.join("netba.json"),r#"{
+      "dev":{"services":{"db":{"type":"mysql","envFile":"mysql.env"},"cache":{"type":"redis","dependsOn":["db"]}}},
+      "projects":[{"name":"api","path":"api","dev":{"role":"backend","dependsOn":["cache"]}},{"name":"web","path":"web"}]
+    }"#).unwrap();
+    let web = run(root, &["--check", "--frontend"], true);
+    assert_eq!(web["projects"].as_array().unwrap().len(), 1);
+    run(root, &["--check", "--backend"], false);
+    fs::write(root.join("mysql.env"), "MYSQL_ROOT_PASSWORD=secret").unwrap();
+    let api = run(root, &["--check", "--only", "api"], true);
+    assert_eq!(api["projects"][0]["level"], 2);
+    assert_eq!(api["projects"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        api["projects"][0]["envKeys"],
+        serde_json::json!(["NETBA_SERVICE_CACHE_HOST", "NETBA_SERVICE_CACHE_PORT"])
+    );
+    run(root, &["--check", "--backend", "--exclude", "db"], false);
+}

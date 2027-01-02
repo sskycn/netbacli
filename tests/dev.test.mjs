@@ -668,3 +668,161 @@ test('Linux inotify registers new directories and rebuilds only for source files
     await wait(()=>read('pid') && read('pid')!==first);
   });
 });
+
+test('environment snapshots apply profile, member and command file precedence without printing values',async()=>{
+  const config={
+    dev:{gateway:false,defaultEnvironment:'local',envFile:'.base',env:{SOURCE:'root',REF:'${TOKEN}'},
+      environments:{local:{},test:{env:{SOURCE:'profile'}}}},
+    projects:['a','b'].map(name=>({name,path:name,dev:{role:'worker',...(name==='a'?{
+      envFile:'member.env',env:{SOURCE:'member',FROM_CLI:'member'},
+      environments:{test:{env:{SOURCE:'selected-member'}}}
+    }:{})}}))
+  };
+  const entry=`
+    const {NETBA_ENV,NETBA_PROJECT,SOURCE,FROM_CLI,REF,TOKEN,VALUE}=process.env;
+    require('node:fs').writeFileSync('snapshot',JSON.stringify([NETBA_ENV,NETBA_PROJECT,SOURCE,FROM_CLI,REF===TOKEN,VALUE]));
+    setInterval(()=>{},1000);
+  `;
+  await background({
+    'netba.json':JSON.stringify(config),'.base':'TOKEN=from-base\nVALUE=base\n',
+    '.override':'export TOKEN="private-key"\r\nFROM_CLI=override\r\n',
+    'a/member.env':"# literal\nVALUE=' a=$HOME #1 '\n",
+    'a/package.json':'{}','a/index.js':entry,'b/package.json':'{}','b/index.js':entry
+  },async({cwd,env,run,wait,invoke,write})=>{
+    env.SOURCE='inherited';
+    const flags=['--env','test','--env-file','.override'];
+    const plan=run('--check',...flags);
+    assert.equal(plan.environment,'test');
+    const state=run('-d','--wait',...flags);
+    assert.equal(state.environment,'test');
+    const read=name=>{try{return JSON.parse(readFileSync(join(cwd,name,'snapshot'),'utf8'));}catch{return null;}};
+    await wait(()=>read('a') && read('b'));
+    assert.deepEqual(read('a'),['test','a','selected-member','override',true,' a=$HOME #1 ']);
+    assert.deepEqual(read('b'),['test','b','profile','override',true,'base']);
+    write('.override','FROM_CLI=new');
+    rmSync(join(cwd,'b','snapshot'));
+    run('restart','b');
+    await wait(()=>read('b'));
+    assert.equal(read('b')[3],'override');
+    assert.doesNotMatch(JSON.stringify([plan,state,run('list'),invoke(['logs'])]),/private-key|from-base|selected-member/);
+  });
+});
+
+// Emulate only the Docker CLI boundary. The supervisor, ports, protocol
+// probes, session mailbox, log capture and process cleanup are real.
+const dockerFixture=String.raw`#!/usr/bin/env node
+const fs=require('node:fs'),net=require('node:net');
+const args=process.argv.slice(2);
+const arg=k=>args[args.indexOf(k)+1];
+fs.appendFileSync('calls',JSON.stringify(args)+'\n');
+if(args[0]==='version'){console.log('fixture');process.exit(0);}
+if(args[0]==='stop')process.exit(0);
+if(args[0]!=='run')process.exit(2);
+const db=args.includes('mysql:8.4');
+if(db && fs.readFileSync(arg('--env-file'),'utf8')!=='MYSQL_ROOT_PASSWORD=service-only\n')process.exit(3);
+if(!db && args.includes('--env-file'))process.exit(4);
+const cid=String(process.pid).padStart(64,'0');
+fs.writeFileSync(arg('--cidfile'),cid);
+const port=Number(arg('--publish').split(':')[1]);
+let ready=false;
+net.createServer(s=>{
+  s.on('error',()=>{});
+  if(db)return s.end(Buffer.from([20,0,0,0,ready?10:255]));
+  s.once('data',data=>s.end(ready && data.toString()==='PING\r\n'?'+PONG\r\n':'-LOADING\r\n'));
+}).listen(port,'127.0.0.1',()=>{
+  console.log('container started');
+  setTimeout(()=>{fs.writeFileSync(db?'mysql.ready':'redis.ready','1');ready=true;},350);
+});
+`;
+
+test('Docker dependencies gate startup on protocol, retry and stop by private ID', {skip:process.platform==='win32'},async()=>{
+  const [db,cache]=await ports();
+  const config={name:'app',dev:{services:{
+    db:{type:'mysql',port:db,envFile:'mysql.env'},
+    cache:{type:'redis',port:cache,persist:false}
+  }}};
+  await background({
+    'netba.json':JSON.stringify(config),'package.json':'{}',
+    'index.js':`
+      const fs=require('node:fs');
+      if(!fs.existsSync('mysql.ready')||!fs.existsSync('redis.ready')||process.env.MYSQL_ROOT_PASSWORD)process.exit(22);
+      fs.writeFileSync('endpoint',process.env.NETBA_SERVICE_DB_HOST+':'+process.env.NETBA_SERVICE_DB_PORT);
+      setInterval(()=>{},1000);
+    `,'mysql.env':'MYSQL_ROOT_PASSWORD=service-only','tools/docker':dockerFixture
+  },async({cwd,env,run,wait,invoke})=>{
+    const {chmodSync,existsSync}=await import('node:fs');
+    chmodSync(join(cwd,'tools','docker'),0o700);
+    env.PATH=join(cwd,'tools')+':'+env.PATH;
+    assert.equal(run('--doctor').projects.at(-1).tools.docker,'fixture');
+    const s=run('-d','--wait');
+    await wait(()=>existsSync(join(cwd,'endpoint')));
+    assert.equal(readFileSync(join(cwd,'endpoint'),'utf8'),'127.0.0.1:'+db);
+    assert.equal(s.services.db.probe,'mysql');
+    assert.equal(s.services.cache.probe,'redis');
+    const logs=invoke(['logs']);
+    assert.ok(logs.some(r=>r.service==='cache' && r.message==='container started'));
+    const pid=s.services.app.pid;
+    process.kill(s.services.cache.pid,'SIGKILL');
+    await wait(p=>p.ready && p.services.cache.restarts===1);
+    run('stop','db');
+    assert.equal(run('status').services.db.state,'stopped');
+    run('start','db');
+    await wait(p=>p.ready && p.services.db.pid!==s.services.db.pid);
+    run('restart','cache');
+    assert.equal((await wait(p=>p.ready && p.services.cache.restarts===2)).services.app.pid,pid);
+    const last=run('status');
+    run('stop');
+    const calls=readFileSync(join(cwd,'calls'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
+    assert.doesNotMatch(JSON.stringify([calls,logs,s]),/service-only/);
+    const runs=calls.filter(a=>a[0]==='run');
+    assert.equal(runs.length,5);
+    for(const args of runs){
+      assert.ok(args.includes('--rm'));
+      assert.equal(args.includes('--mount'),args.includes('mysql:8.4'));
+      assert.equal(existsSync(args[args.indexOf('--cidfile')+1]),false);
+    }
+    for(const service of [s.services.db,last.services.db,last.services.cache]){
+      assert.ok(calls.some(a=>a[0]==='stop' && a.at(-1)===String(service.pid).padStart(64,'0')));
+    }
+  });
+});
+
+test('real Docker MySQL and Redis start, restart and release their containers',
+  {skip:process.env.NETBA_TEST_DOCKER!=='1',timeout:200000},async()=>{
+    const [db,cache]=await ports();
+    const config={name:'app',dev:{services:{
+      db:{type:'mysql',port:db,envFile:'db.env',persist:false},
+      cache:{type:'redis',port:cache,persist:false}
+    }}};
+    await background({
+      'netba.json':JSON.stringify(config),'package.json':'{}',
+      'index.js':'setInterval(()=>{},1000)',
+      'db.env':'MYSQL_ROOT_PASSWORD=temporary-local-test'
+    },async({run,invoke})=>{
+      const docker=(...args)=>{
+        const out=spawnSync('docker',args,{encoding:'utf8',timeout:15000});
+        assert.equal(out.status,0,out.stderr);
+        return out.stdout.trim();
+      };
+      const [,mysql,redis]=run('--check').projects.map(p=>p.container?.name);
+      run('-d','--no-restart');
+      const ready=async count=>{
+        for(let i=0;i<260;i++){
+          const s=run('status');
+          if(s.ready && s.services.cache.restarts===count)return s;
+          if(Object.values(s.services).some(v=>v.state==='failed'))break;
+          await delay(500);
+        }
+        throw Error(JSON.stringify(invoke(['logs','--tail','30'])));
+      };
+      const first=await ready(0);
+      assert.equal(docker('exec',mysql,'sh','-c','MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -Nse "SELECT 1"'),'1');
+      assert.equal(docker('exec',redis,'redis-cli','ping'),'PONG');
+      run('restart','cache');
+      assert.equal((await ready(1)).services.db.pid,first.services.db.pid);
+      run('stop');
+      for(const name of [mysql,redis]){
+        assert.equal(docker('ps','-aq','--filter','name='+name),'');
+      }
+    });
+  });

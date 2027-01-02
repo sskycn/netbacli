@@ -25,6 +25,8 @@ Develop a trusted project or workspace. Ctrl+C stops a foreground session.
   dev logs [NAME] [-f] [--tail N]   Read or follow aggregated service logs
   dev start NAME | restart NAME     Start or restart a selected service
   dev stop [NAME]           Stop one service or the entire session
+  --env NAME               Select dev.environments.NAME
+  --env-file FILE          Override application variables from a project file
   --project DIR            Project root (default current directory)
   --only NAMES --exclude NAMES   Comma-separated workspace members
   --frontend | --backend    Select workspace members by role
@@ -76,6 +78,8 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
                 | "--type"
                 | "--bin"
                 | "--script"
+                | "--env"
+                | "--env-file"
                 | "--debounce"
                 | "--check"
                 | "--doctor"
@@ -123,6 +127,8 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
                 )
             }
             "--bin" => opts.bin = Some(value()?),
+            "--env" => opts.environment = Some(value()?),
+            "--env-file" => opts.env_file = Some(value()?),
             "--script" => opts.script = Some(value()?),
             "--debounce" => {
                 opts.debounce = Some(
@@ -207,9 +213,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
             return workspace(group, mode, ui, reload, flags.json, owner);
         }
     };
-    let embedded = plan.launcher.kind == Kind::Netbaui;
+    let embedded = plan.embedded();
     if embedded {
-        ui.cwd = plan.launcher.root.clone();
+        ui.cwd = plan.root().to_owned();
         if let Some(host) = &plan.host {
             ui.overrides.insert("host".into(), json!(host));
         }
@@ -242,7 +248,7 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if mode == Mode::Doctor {
-        let report = plan.launcher.doctor(|_| {
+        let report = plan.app().expect("standalone application").doctor(|_| {
             ui.read_settings().map_err(|e| e.to_string())?;
             netba_tools::check_ui(&mut ui)?;
             Ok(netbaui_compiler::UI_VERSION.into())
@@ -305,7 +311,7 @@ fn workspace(
     let embedded = group
         .members
         .iter()
-        .filter(|m| m.plan.launcher.kind == Kind::Netbaui)
+        .filter(|m| m.plan.embedded())
         .collect::<Vec<_>>();
     if !ui.overrides.is_empty()
         || ui.config.is_some()
@@ -315,9 +321,13 @@ fn workspace(
     }
     let options = |plan: &Plan| {
         let mut opts = ui.clone();
-        opts.cwd = plan.launcher.root.clone();
-        opts.overrides.insert("host".into(), json!(plan.host));
-        opts.overrides.insert("port".into(), json!(plan.port));
+        opts.cwd = plan.root().to_owned();
+        if let Some(host) = &plan.host {
+            opts.overrides.insert("host".into(), json!(host));
+        }
+        if let Some(port) = plan.port {
+            opts.overrides.insert("port".into(), json!(port));
+        }
         opts
     };
     if reload && embedded.iter().any(|m| m.plan.mode == WatchMode::Off) {
@@ -341,19 +351,26 @@ fn workspace(
         let projects = group
             .members
             .iter()
-            .flat_map(|m| {
-                m.plan
-                    .launcher
-                    .doctor(|_| {
-                        let mut opts = options(&m.plan);
-                        opts.read_settings().map_err(|e| e.to_string())?;
-                        netba_tools::check_ui(&mut opts)?;
-                        Ok(netbaui_compiler::UI_VERSION.into())
-                    })
-                    .projects
+            .filter_map(|m| m.plan.app().map(|app| (m, app)))
+            .flat_map(|(m, app)| {
+                app.doctor(|_| {
+                    let mut opts = options(&m.plan);
+                    opts.read_settings().map_err(|e| e.to_string())?;
+                    netba_tools::check_ui(&mut opts)?;
+                    Ok(netbaui_compiler::UI_VERSION.into())
+                })
+                .projects
             })
             .collect();
-        return crate::build::doctor(netba_build::DoctorReport::new(projects), json);
+        let mut report = netba_build::DoctorReport::new(projects);
+        if let Some(container) = group.members.iter().find(|m| m.plan.app().is_none()) {
+            report.workspace_tool(
+                container.plan.root(),
+                "docker",
+                &["version", "--format", "{{.Server.Version}}"],
+            );
+        }
+        return crate::build::doctor(report, json);
     }
     if let Some(owner) = owner {
         return managed(group, owner, options, reload);
@@ -419,13 +436,13 @@ fn preview(
             Event::Warning(message) => json!({"event":"warning","message":message}),
             Event::Request(()) => return Ok(()),
         };
-        data["project"] = json!(plan.launcher.name);
-        data["type"] = json!(plan.launcher.kind);
+        data["project"] = json!(plan.name());
+        data["type"] = plan.kind();
         let first_build = !published && data["event"] == "built";
         emit(data);
         if first_build {
             published = true;
-            emit(json!({"event":"ready","project":plan.launcher.name,"type":plan.launcher.kind}));
+            emit(json!({"event":"ready","project":plan.name(),"type":plan.kind()}));
             ready();
         }
         Ok(())

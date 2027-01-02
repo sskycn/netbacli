@@ -20,6 +20,7 @@
 | 管理本机版本 | `netba install --release DIR`、`netba update --release DIR` | `netba rollback NAME VERSION` 重新校验并切换登记 |
 | 部署应用 | `netba deploy HOST:/ROOT --release DIR` | `netba rollback HOST:/ROOT ID` 恢复远端版本 |
 | [滚动发布、灰度和集群回滚](rollout.zh-CN.md) | `netba deploy --hosts hosts.txt --release DIR --canary 10% --batch-size 2` | 按清单顺序选灰度节点，复检通过后分批发布。失败时反向逐批恢复 |
+| [HAProxy 摘流与流量灰度](traffic.zh-CN.md) | `netba deploy --hosts hosts.txt --release DIR --lb lb.json --canary 1 --traffic-steps 5,25,50 --canary-wait 30` | 自动摘流、按权重分档复检，失败时恢复版本和权重 |
 | [重启和健康检查](distribution.zh-CN.md#自动重启健康检查和失败回滚) | 部署或远程回滚时加 `--service api --health-url http://127.0.0.1:8080/ready` | 重启或检查失败会尝试恢复原版本。用 `--check --json` 离线预览 |
 | 创建独立发布目录 | `netba ui release releases/v1` | 父目录需存在，目标目录必须是新的 |
 | 验证或启动站点 | `netba ui serve`、`netba ui preview` | 两者等价，`--check` 只校验 |

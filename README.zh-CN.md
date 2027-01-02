@@ -42,6 +42,8 @@ netba release releases/cross --target linux-amd64,linux-arm64 --jobs 2
 
 多台服务器可用 `netba deploy --hosts hosts.txt --release ./release --canary 10% --batch-size 2 --check --json` 预览发布计划。详见[滚动发布、灰度和集群回滚](docs/rollout.zh-CN.md)。
 
+使用 `--lb lb.json --canary 1 --traffic-steps 5,25,50 --canary-wait 30` 启用[HAProxy 摘流与流量灰度](docs/traffic.zh-CN.md)。
+
 ## 构建和验证
 
 使用 Rust 1.100.0、启用了内置 `node:sqlite` 的 Node.js 22 或 24，以及 tar。首次构建需下载 Cargo.lock 中的依赖。发布集成测试还需 Git 和 npm 或 pnpm。安装 Go 1.22 及以上版本可运行 Go 可执行文件测试。单独使用 `cargo build` 生成的程序时，通过 `--ui-root` 指定匹配的运行库。

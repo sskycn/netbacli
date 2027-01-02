@@ -44,6 +44,8 @@ To restart a Linux service and automatically restore the previous release if rea
 
 Preview [Rolling updates, canaries and cluster recovery](docs/rollout.md) with `netba deploy --hosts hosts.txt --release ./release --canary 10% --batch-size 2 --check --json`.
 
+Enable [HAProxy draining and weighted canaries](docs/traffic.md) with `--lb lb.json --canary 1 --traffic-steps 5,25,50 --canary-wait 30`.
+
 ## Build and verify
 
 Use Rust 1.100.0, Node.js 22 or 24 with the built-in `node:sqlite` enabled, and tar. The initial build fetches dependencies from the Cargo lockfile. Release integration tests also use Git and npm or pnpm. Install Go 1.22+ to exercise the Go executable test. From this repository run

@@ -1,6 +1,7 @@
 //! Shared SSH transport and verified remote activation for UI and applications.
 mod options;
 mod rollout;
+mod traffic;
 pub use options::{HELP, Options, recognizes};
 pub(crate) use rollout::Plan;
 use serde_json::{Value, json};

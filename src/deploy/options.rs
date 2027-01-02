@@ -12,6 +12,9 @@ netba rollback HOST:/ROOT... RELEASE_ID
   --batch-delay SECONDS       Pause between rolling batches (default 0)
   --canary N|P%               Verify the first N nodes or percentage before promotion
   --canary-wait SECONDS       Wait before rechecking canaries (default batch delay)
+  --lb FILE                   HAProxy backend and server mapping (JSON)
+  --drain-timeout SECONDS     Limit each drain or HAProxy readiness wait (default 30)
+  --traffic-steps 5,20,50     Canary traffic percentages, requires --canary and --lb
   --service UNIT              Restart systemd service and check active state
   --service-scope system|user Choose system (default) or user manager
   --restart-timeout SECONDS   Limit each service operation (default 30)
@@ -20,7 +23,7 @@ netba rollback HOST:/ROOT... RELEASE_ID
   --health-interval SECONDS   Delay between probes (default 1)
   --connect-timeout SECONDS   SSH connection limit (default 15)
   --timeout SECONDS           Client limit per SSH operation (default 300)
-  --check                     Preview without SSH
+  --check                     Preview without SSH or HAProxy
   --json                      Print one structured result
 Service or health failures automatically restore the previous version.
 Without --release, deploy uses the NetbaUI static site. See netba ui --help.";
@@ -32,6 +35,9 @@ pub struct Options {
     pub(super) batch_delay: Option<u32>,
     pub(super) canary: Option<String>,
     pub(super) canary_wait: Option<u32>,
+    pub(super) lb: Option<String>,
+    pub(super) drain_timeout: Option<u32>,
+    pub(super) steps: Vec<u32>,
     connect: Option<u32>,
     total: Option<u32>,
     service: Option<String>,
@@ -48,6 +54,9 @@ pub fn recognizes(key: &str) -> bool {
         "--hosts"
             | "--batch-size"
             | "--batch-delay"
+            | "--lb"
+            | "--drain-timeout"
+            | "--traffic-steps"
             | "--canary"
             | "--canary-wait"
             | "--connect-timeout"
@@ -80,6 +89,21 @@ impl Options {
                         .filter(|n| (1..=32).contains(n))
                         .ok_or("Expected --batch-size from 1 to 32")?,
                 );
+            }
+            "--lb" => self.lb = Some(value.to_owned()),
+            "--drain-timeout" => self.drain_timeout = Some(seconds()?),
+            "--traffic-steps" => {
+                self.steps.clear();
+                for part in value.split(',') {
+                    let n = part
+                        .strip_suffix('%')
+                        .unwrap_or(part)
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > self.steps.last().copied().unwrap_or(0) && *n < 100)
+                        .ok_or("Expected increasing --traffic-steps from 1 to 99")?;
+                    self.steps.push(n);
+                }
             }
             "--canary" => self.canary = Some(value.to_owned()),
             "--batch-delay" | "--canary-wait" => {
@@ -122,6 +146,12 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.lb.is_none() && (self.drain_timeout.is_some() || !self.steps.is_empty()) {
+            return Err("--drain-timeout and --traffic-steps require --lb".into());
+        }
+        if !self.steps.is_empty() && self.canary.is_none() {
+            return Err("--traffic-steps requires --canary".into());
+        }
         if self.canary_wait.is_some() && self.canary.is_none() {
             return Err("--canary-wait requires --canary".into());
         }

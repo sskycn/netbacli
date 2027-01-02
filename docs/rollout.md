@@ -54,7 +54,7 @@ netba rollback --hosts hosts.txt "$RELEASE_ID" --batch-size 2 \
 | `--canary-wait S` | Wait S seconds after the last canary batch before rechecking. Defaults to the batch delay and replaces it at this boundary. Requires `--canary`. |
 | `--timeout S` | Single-host commands retain the total deadline. Cluster preparation and each SSH operation have separate budgets, default 300 seconds each. Allow for local recovery on the host. |
 
-In the example, hosts 01 and 02 switch concurrently. After 30 seconds Netba reconnects to verify ownership, current links, files and configured readiness checks without restarting again. Success admits 03 and 04, followed five seconds later by 05 and 06. The gate checks readiness at the end of the observation window. It does not continuously sample metrics. Percentages count hosts. The load balancer manages traffic weights and connection draining.
+In the example, hosts 01 and 02 switch concurrently. After 30 seconds Netba reconnects to verify ownership, current links, files and configured readiness checks without restarting again. Success admits 03 and 04, followed five seconds later by 05 and 06. The gate checks readiness at the end of the observation window. It does not continuously sample metrics. Percentages here count hosts. See [HAProxy draining and weighted canaries](traffic.md) to manage traffic shares and drain connections before activation.
 
 All nodes share the selected `--only` member, `--target` platform, unit and loopback endpoint. Group heterogeneous hosts by platform and service configuration. Without `--service` or `--health-url`, file and activation checks provide no application readiness signal. Use a local readiness endpoint for production services.
 

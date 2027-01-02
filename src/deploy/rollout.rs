@@ -1,5 +1,6 @@
 //! One manifest, one transport archive and bounded SSH batches. Every host
 //! guards its own predecessor. No cluster-wide lock or resident agent.
+use super::traffic::{Policy, Session};
 use super::{Options, Payload, RemoteError, activate, destination, validate_id};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use std::{
 pub(crate) struct Plan<'a> {
     options: &'a Options,
     targets: Vec<String>,
+    traffic: Option<Policy>,
     size: usize,
     canaries: usize,
     batches: Vec<Range<usize>>,
@@ -108,7 +110,21 @@ impl<'a> Plan<'a> {
                 batches.push(i..(i + size).min(end));
             }
         }
+        let traffic = options
+            .lb
+            .as_ref()
+            .map(|path| {
+                if batches.len() < 2 {
+                    return Err(
+                        "NB5002 --lb requires at least two batches to keep serving traffic".into(),
+                    );
+                }
+                Policy::new(path, &targets, options.drain_timeout.unwrap_or(30))
+                    .map_err(|e| format!("NB5002 {e}"))
+            })
+            .transpose()?;
         Ok(Self {
+            traffic,
             options,
             targets,
             size,
@@ -158,24 +174,35 @@ impl<'a> Plan<'a> {
                 });
             }
         }
-        let failed = if let Some(payload) = payload {
+        let mut session = None;
+        let outcome = if let Some(payload) = payload {
             let (cancel, stop) = mpsc::sync_channel(1);
             ctrlc::set_handler(move || {
                 let _ = cancel.try_send(());
             })
             .map_err(|e| format!("NB8003 Cannot register rollout cancellation: {e}"))?;
-            !self.execute(&mut nodes, id, payload, stop)
+            (|| {
+                session = self
+                    .traffic
+                    .as_ref()
+                    .map(|p| Session::begin(p, self.canaries, &self.options.steps))
+                    .transpose()?;
+                self.execute(&mut nodes, id, payload, stop, session.as_mut())
+            })()
         } else {
-            false
+            Ok(())
         };
         let mut result = self.options.report(json!({
-            "release":id,"activated":payload.is_some()&&!failed,
+            "release":id,"activated":payload.is_some()&&outcome.is_ok(),
             "strategy":if self.canaries==0 {"rolling"} else {"canary"},
             "batchSize":self.size,"batchDelay":self.options.batch_delay.unwrap_or_default(),
             "canary":self.canaries,"canaryWait":if self.canaries>0 {self.options.canary_wait.or(self.options.batch_delay).unwrap_or_default()} else {0},
             "autoRollback":true,"nodes":nodes,
         }));
-        if failed {
+        if let Some(p) = &self.traffic {
+            result["traffic"] = p.report(&self.options.steps, session.as_ref());
+        }
+        if let Err(reason) = outcome {
             let cause = nodes
                 .iter()
                 .find_map(|node| {
@@ -187,9 +214,15 @@ impl<'a> Plan<'a> {
                         )
                     })
                 })
-                .unwrap_or_else(|| "interrupted".into());
+                .unwrap_or(reason);
             let incomplete = nodes.iter().filter(|n| n.rollback_error.is_some()).count();
-            let message = format!("NB8003 Rollout {cause}. Unconfirmed recoveries: {incomplete}");
+            let mut message =
+                format!("NB8003 Rollout {cause}. Unconfirmed recoveries: {incomplete}");
+            if let Some(s) = &session
+                && !s.errors.is_empty()
+            {
+                message.push_str(&format!(". Check traffic recovery: {}", s.errors[0]));
+            }
             result["error"] = json!(netba_tools::diagnostic::Issue::new(
                 message, "error", "NB8003"
             ));
@@ -203,48 +236,116 @@ impl<'a> Plan<'a> {
         id: &str,
         payload: Payload<'_>,
         stop: mpsc::Receiver<()>,
-    ) -> bool {
-        let cancelled = |delay: Option<u32>| match delay {
-            Some(seconds) if seconds > 0 => stop
-                .recv_timeout(Duration::from_secs(seconds.into()))
-                .is_ok(),
-            _ => stop.try_recv().is_ok(),
+        mut traffic: Option<&mut Session<'_>>,
+    ) -> Result<(), String> {
+        let cancelled = || stop.try_recv().is_ok();
+        let pause = |delay: Option<u32>| {
+            if stop
+                .recv_timeout(Duration::from_secs(delay.unwrap_or_default().into()))
+                .is_ok()
+            {
+                return Err("interrupted".to_owned());
+            }
+            Ok(())
         };
         let mut attempted = 0;
-        for range in &self.batches {
-            let delay = if range.start != 0 && range.start != self.canaries {
-                self.options.batch_delay
-            } else {
-                None
-            };
-            if cancelled(delay) {
-                break;
-            }
-            attempted += 1;
-            if !self.batch(&mut nodes[range.clone()], id, payload) {
-                break;
-            }
-            if range.end == self.canaries {
-                if cancelled(self.options.canary_wait.or(self.options.batch_delay)) {
-                    break;
+        let steps = self.options.steps.len();
+        let outcome = (|| {
+            for range in &self.batches {
+                let delay = if range.start != 0 && range.start != self.canaries {
+                    self.options.batch_delay
+                } else {
+                    None
+                };
+                pause(delay)?;
+                if let Some(lb) = &mut traffic {
+                    lb.drain(range.clone(), false, &cancelled)?;
+                    pause(None)?;
                 }
-                if !nodes[..self.canaries]
-                    .chunks_mut(self.size)
-                    .all(|group| !cancelled(None) && self.batch(group, id, Payload::Observe))
+                attempted += 1;
+                if !self.batch(&mut nodes[range.clone()], id, payload) {
+                    return Err("activation failed".into());
+                }
+                pause(None)?;
+                // Weighted canaries stay drained across SSH batches until
+                // the entire cohort can receive its first share together.
+                if let Some(lb) = &mut traffic
+                    && (steps == 0 || range.start >= self.canaries)
                 {
-                    break;
+                    lb.route(None, self.canaries, &cancelled)?;
+                }
+                if range.end == self.canaries {
+                    for k in 0..steps.max(1) {
+                        if let Some(lb) = &mut traffic
+                            && steps > 0
+                        {
+                            lb.route(Some(k), self.canaries, &cancelled)?;
+                        }
+                        pause(self.options.canary_wait.or(self.options.batch_delay))?;
+                        for group in nodes[..self.canaries].chunks_mut(self.size) {
+                            pause(None)?;
+                            if !self.batch(group, id, Payload::Observe) {
+                                return Err("observation failed".into());
+                            }
+                        }
+                        if let Some(lb) = &mut traffic {
+                            lb.check()?;
+                            if steps > 0 {
+                                lb.verified()
+                            }
+                        }
+                    }
+                    if let Some(lb) = &mut traffic
+                        && steps > 0
+                    {
+                        lb.route(None, self.canaries, &cancelled)?;
+                    }
                 }
             }
-            if range.end == nodes.len() && !cancelled(None) {
-                return true;
+            pause(None)
+        })();
+        if outcome.is_err() {
+            self.recover(nodes, id, attempted, traffic);
+        }
+        outcome
+    }
+
+    fn recover(
+        &self,
+        nodes: &mut [Node<'_>],
+        id: &str,
+        attempted: usize,
+        mut traffic: Option<&mut Session<'_>>,
+    ) {
+        // The failing drain may have changed weights before SSH started.
+        let end = self.batches[..attempted].last().map_or(0, |r| r.end);
+        if let Some(lb) = &mut traffic {
+            lb.prepare_recovery(end);
+        }
+        // Join each in-flight batch before compensation. Never switch a
+        // live server if the load balancer cannot confirm its drain.
+        for affected in self.batches[..attempted].iter().rev() {
+            if let Some(lb) = &mut traffic
+                && let Err(e) = lb.drain(affected.clone(), true, &|| false)
+            {
+                for node in &mut nodes[affected.clone()] {
+                    node.rollback = Some("unconfirmed");
+                    node.rollback_error = Some(e.clone());
+                }
+                lb.errors.push(e);
+                continue;
+            }
+            self.batch(&mut nodes[affected.clone()], id, Payload::Undo);
+            if let Some(lb) = &mut traffic {
+                lb.restore(affected.clone(), |i| {
+                    let node = &nodes[i];
+                    node.rollback_error.is_none() && node.previous.as_deref() != Some("")
+                });
             }
         }
-        // Join the failed batch before compensating. A recovery error on one
-        // host must never prevent attempts on the other hosts.
-        for affected in self.batches[..attempted].iter().rev() {
-            self.batch(&mut nodes[affected.clone()], id, Payload::Undo);
+        if let Some(lb) = traffic {
+            lb.finish(end)
         }
-        false
     }
 
     fn batch(&self, nodes: &mut [Node<'_>], id: &str, op: Payload<'_>) -> bool {

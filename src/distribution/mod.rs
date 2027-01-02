@@ -22,6 +22,7 @@ netba install|update NAME --release-version VERSION --registry PATH_OR_URL | --g
 netba deploy HOST:/ROOT... --release DIR [--only MEMBER] [--target linux-amd64]
 netba rollback HOST:/ROOT... RELEASE_ID
   --hosts FILE --batch-size N --canary N|P%   Rolling and canary deployments
+  --lb FILE --traffic-steps 5,20,50          HAProxy draining and weighted canaries
   --service UNIT [--health-url URL]   Restart and verify with automatic rollback
   See netba deploy --help for service scope, probe intervals and timeouts.
 netba rollback NAME VERSION

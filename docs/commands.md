@@ -25,6 +25,7 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `netba install --release DIR`, `netba update --release DIR` | Switch the local registration. Restore with `netba rollback NAME VERSION`. |
 | `netba deploy HOST:/ROOT --release DIR` | Deploy a verified application. Restore with `netba rollback HOST:/ROOT ID`. |
 | `netba deploy --hosts hosts.txt --release DIR --canary 10% --batch-size 2` | [Rolling updates, canaries and cluster recovery](rollout.md) in inventory order with automatic recovery in reverse batch order. |
+| `netba deploy --hosts hosts.txt --release DIR --lb lb.json --canary 1 --traffic-steps 5,25,50 --canary-wait 30` | [HAProxy draining and weighted canaries](traffic.md) with per-step checks and automatic version and weight recovery |
 | `--service api --health-url http://127.0.0.1:8080/ready` | [Restart and check readiness](distribution.md#service-restarts-health-checks-and-automatic-rollback) on SSH deploy or rollback. Failures trigger recovery. Preview with `--check --json`. |
 | `package DIR`, `ui release DIR` | Create a verified release in a new directory under an existing parent. Optional `--ssr FILE`. |
 | `serve`, `preview` | Read the published site. Use `--check` to verify or `--ssr FILE` for a private route configuration. |

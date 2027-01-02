@@ -39,6 +39,7 @@ Compiler and release commands
     --connect-timeout SECONDS     SSH connection limit (default 15)
     --timeout SECONDS             Single-host or per-SSH limit (default 300)
     --hosts FILE --batch-size N --canary N|P%  Rolling and canary deployments
+    --lb FILE --traffic-steps 5,20,50          HAProxy draining and weighted canaries
   dist [--manifest] | embed       Library and Cargo build tools
 
 Project options

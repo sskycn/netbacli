@@ -13,6 +13,7 @@ use std::{
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let result = Command::new("git")
+        .env_remove("NETBA_CACHE_TOKEN")
         .current_dir(root)
         .arg("--no-optional-locks")
         .args(args)
@@ -33,6 +34,9 @@ pub struct Plan {
     #[serde(skip)]
     pub custom_output: bool,
     pub cache: CacheMode,
+    pub distribution: crate::Distribution,
+    #[serde(skip)]
+    pub(crate) config: Option<PathBuf>,
     pub version: String,
     pub commit: Option<String>,
     pub output: PathBuf,
@@ -68,6 +72,8 @@ pub struct Task {
     pub depends_on: Vec<String>,
     pub level: usize,
     pub selected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
     #[serde(skip)]
     pub(crate) inputs: Vec<PathBuf>,
     #[serde(skip)]
@@ -236,6 +242,7 @@ fn expand(
             tasks.push(Task {
                 depends_on: member.depends_on.clone(),
                 selected,
+                worker: None,
                 level,
                 inputs: member.inputs.clone(),
                 cache_env: member.cache_env.clone(),
@@ -339,13 +346,13 @@ fn managed_output(output: PathBuf) -> Result<PathBuf> {
 }
 
 pub fn plan(options: Options) -> Result<Plan> {
-    create(options, false)
+    create(options, false, false)
 }
 pub fn release_plan(options: Options) -> Result<Plan> {
-    create(options, true)
+    create(options, true, false)
 }
 
-fn create(mut options: Options, release: bool) -> Result<Plan> {
+pub(crate) fn create(mut options: Options, release: bool, cross_go: bool) -> Result<Plan> {
     let root = options
         .project
         .as_deref()
@@ -353,11 +360,14 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         .canonicalize()?;
     let mut cfg = Config::read(&root, options.config.as_deref(), release)?;
     let settings = cfg.build.take().unwrap_or_default();
-    let cache = options.cache.unwrap_or(if settings.incremental {
-        CacheMode::Incremental
-    } else {
-        CacheMode::Off
-    });
+    let cache =
+        options
+            .cache
+            .unwrap_or(if settings.incremental || options.distribution.enabled() {
+                CacheMode::Incremental
+            } else {
+                CacheMode::Off
+            });
     if cache == CacheMode::Reuse && (!release || options.test || options.install) {
         return Err("--reuse-build requires release without --install or --test".into());
     }
@@ -401,6 +411,9 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         return Err("Expected 1 to 64 jobs".into());
     }
     let (mut tasks, package_version) = expand(&root, &cfg, &options, profile, release)?;
+    options
+        .distribution
+        .configure(&root, &mut tasks, cache, release, options.config.as_deref())?;
     if tasks[0].kind == Kind::Netbaui && !workspace && cache != CacheMode::Off {
         return Err("Standalone NetbaUI uses its own build cache".into());
     }
@@ -446,6 +459,17 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
                 &task.name,
             )
             .map_err(|e| format!("{} [{}]: {e}", task.name, task.target))?;
+        // A cross build on the coordinator may be native on the worker.
+        // Preserve the coordinator's default without overriding explicit CGO.
+        if cross_go && task.kind == Kind::Go {
+            task.build
+                .steps
+                .last_mut()
+                .unwrap()
+                .env
+                .entry("CGO_ENABLED".into())
+                .or_insert_with(|| "0".into());
+        }
         task.build.bind(&task.name, &version);
     }
     let kind = if workspace {
@@ -471,6 +495,8 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
     };
     Ok(Plan {
         cache,
+        distribution: options.distribution,
+        config: options.config,
         profile,
         custom_output,
         release,

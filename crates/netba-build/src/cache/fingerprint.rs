@@ -54,18 +54,36 @@ impl Hash {
     }
 
     fn file(&mut self, name: &str, path: &Path) -> Result<()> {
-        self.stream(name, path, None)
+        self.stream(name, path, None, true)
     }
 
-    fn stream(&mut self, name: &str, path: &Path, mut out: Option<fs::File>) -> Result<()> {
+    fn stream(
+        &mut self,
+        name: &str,
+        path: &Path,
+        mut out: Option<fs::File>,
+        input: bool,
+    ) -> Result<()> {
         self.field(name);
         let mut file = fs::File::open(path)?;
         let metadata = file.metadata()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            self.field(metadata.permissions().mode().to_le_bytes());
+            // Git preserves the executable flag, not the checkout umask.
+            // Snapshot verification still binds every permission bit.
+            let mode = metadata.permissions().mode();
+            self.field(
+                if input {
+                    u32::from(mode & 0o111 != 0)
+                } else {
+                    mode
+                }
+                .to_le_bytes(),
+            );
         }
+        #[cfg(not(unix))]
+        let _ = input;
         self.field(metadata.len().to_le_bytes());
         let mut buf = [0; 65536];
         let mut size = 0;
@@ -124,7 +142,7 @@ impl Hash {
                 .strip_prefix(root)?
                 .to_str()
                 .ok_or("Expected UTF-8 cache input")?;
-            self.file(name, e.path())?;
+            self.file(&name.replace('\\', "/"), e.path())?;
         }
         Ok(())
     }
@@ -151,7 +169,7 @@ pub(super) fn digest(files: &Files, key: &str, copy: Option<&Path>) -> Result<St
         } else {
             None
         };
-        hash.stream(name, path, out)?;
+        hash.stream(name, path, out, false)?;
     }
     Ok(hash.finish())
 }
@@ -162,12 +180,18 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
     let mut hash = Hash::default();
     let root = plan.root();
     hash.field(env!("CARGO_PKG_VERSION"));
-    hash.field(host());
+    hash.field("netba-portable-v1");
+    hash.field([u8::from(cfg!(unix))]);
+    hash.field(plan.distribution.namespace.as_deref().unwrap_or("default"));
     hash.field(serde_json::to_vec(&(
         &task.name,
         task.kind,
         plan.profile,
-        &task.root,
+        task.root
+            .strip_prefix(root)?
+            .to_str()
+            .ok_or("Non-UTF8 member")?
+            .replace('\\', "/"),
     ))?);
     for name in &task.depends_on {
         hash.field(name);
@@ -196,6 +220,13 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
     ];
     for name in vars
         .into_iter()
+        .filter(|k| match *k {
+            "SOURCE_DATE_EPOCH" => true,
+            "NODE_OPTIONS" | "NODE_ENV" => matches!(task.kind, Kind::Js | Kind::Ts),
+            "CC" | "CXX" => matches!(task.kind, Kind::Rust | Kind::Go),
+            _ if k.starts_with("GO") || k.starts_with("CGO") => task.kind == Kind::Go,
+            _ => task.kind == Kind::Rust,
+        })
         .chain(task.cache_env.iter().map(String::as_str))
     {
         hash.field(name);
@@ -284,9 +315,20 @@ pub(crate) fn key(plan: &Plan, task: &Task, sources: &str) -> Result<String> {
         {
             if base.join(name).try_exists()? {
                 let path = checked(base, Path::new(name))?;
-                hash.file(path.to_str().ok_or("Non-UTF8 lockfile path")?, &path)?;
+                hash.file(
+                    &path
+                        .strip_prefix(plan.root())?
+                        .to_str()
+                        .ok_or("Non-UTF8 lockfile path")?
+                        .replace('\\', "/"),
+                    &path,
+                )?;
             }
         }
+    }
+    // Hosted services and native ABI defaults must match the producing host.
+    if matches!(task.build.payload, Payload::Server { .. }) {
+        hash.field(host());
     }
     hash.field(serde_json::to_vec(&task.build.payload)?);
     if task.build.has_build() {
@@ -295,9 +337,25 @@ pub(crate) fn key(plan: &Plan, task: &Task, sources: &str) -> Result<String> {
         for k in ["GOMAXPROCS", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR"] {
             step.env.remove(k);
         }
+        if task.kind == Kind::Go && !step.env.get("CGO_ENABLED").is_some_and(|v| v == "0") {
+            hash.field(host());
+        }
         if task.kind == Kind::Rust {
             step.args.retain(|v| v != "--locked");
             let triple = crate::target::rust_triple(&task.target)?;
+            if triple == "host-tuple"
+                || (task.target == host()
+                    && (cfg!(target_env = "musl") || cfg!(all(windows, target_env = "gnu"))))
+            {
+                hash.field(host());
+                hash.field("native-abi");
+            } else {
+                for arg in &mut step.args {
+                    if arg == "--target=host-tuple" {
+                        *arg = format!("--target={triple}");
+                    }
+                }
+            }
             let key = crate::target::linker_key(triple);
             if !step.env.contains_key(&key)
                 && let Some(value) = env::var_os(&key)

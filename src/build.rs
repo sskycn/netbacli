@@ -23,6 +23,13 @@ Build trusted Rust, Go, JS, TS and NetbaUI projects.
   --jobs N                 Concurrent tasks (1-64, default up to 4)
   --install                Install locked Node dependencies before building
   --test                   Run tests once per project
+  --remote-cache STORE     Shared directory, HTTPS base URL or HOST:/path
+  --cache-namespace NAME   Isolate products by project and toolchain
+  --cache-read-only        Download only
+  --cache-required         Fail on cache transport or integrity errors
+  --worker HOST:/project   Dispatch independent targets (repeatable, or local)
+  --worker-fallback        Retry a failed worker task locally
+  --shard I/N              Build one CI partition (1-based) with dependencies
   --incremental            Reuse verified outputs and cache fresh builds
   --rebuild                Refresh cache entries without reading them
   --no-cache               Disable the shared build cache
@@ -68,6 +75,12 @@ pub(crate) fn parse(
                 | "--project-target"
                 | "--only"
                 | "--check"
+                | "--remote-cache"
+                | "--cache-namespace"
+                | "--cache-read-only"
+                | "--cache-required"
+                | "--worker"
+                | "--worker-fallback"
                 | "--incremental"
                 | "--no-cache"
                 | "--rebuild"
@@ -91,6 +104,7 @@ pub(crate) fn parse(
                     | "--profile"
                     | "--build-config"
                     | "--list-targets"
+                    | "--shard"
                     | "--doctor"
             )
         };
@@ -105,11 +119,15 @@ pub(crate) fn parse(
             "--debug" | "--release" => "--profile",
             _ => key,
         };
-        if !seen.insert(canonical.to_owned()) && key != "--project-target" {
+        if !seen.insert(canonical.to_owned()) && !matches!(key, "--project-target" | "--worker") {
             return Err(format!("Duplicate or conflicting option {key}"));
         }
         let mut value = || cli::option_value(key, inline, &mut args, false);
         match key {
+            "--remote-cache" => request.distribution.remote_cache = Some(value()?),
+            "--cache-namespace" => request.distribution.namespace = Some(value()?),
+            "--worker" => request.distribution.workers.push(value()?),
+            "--shard" => request.distribution.shard = Some(value()?),
             "--project" => request.project = Some(value()?.into()),
             "--jobs" => {
                 request.jobs = Some(
@@ -159,6 +177,9 @@ pub(crate) fn parse(
             _ if inline.is_some() => return Err(format!("Unexpected value for {key}")),
             "--debug" => request.profile = Some(Profile::Debug),
             "--release" => request.profile = Some(Profile::Release),
+            "--cache-read-only" => request.distribution.read_only = true,
+            "--cache-required" => request.distribution.required = true,
+            "--worker-fallback" => request.distribution.fallback = true,
             "--incremental" => request.cache = Some(CacheMode::Incremental),
             "--no-cache" => request.cache = Some(CacheMode::Off),
             "--rebuild" => request.cache = Some(CacheMode::Rebuild),
@@ -208,6 +229,15 @@ pub(crate) fn parse(
     {
         return Err("--list-targets only accepts --type and global flags".into());
     }
+    if matches!(mode, Mode::Run | Mode::Check) && request.cache != Some(CacheMode::Off) {
+        let dist = &mut request.distribution;
+        if dist.remote_cache.is_none() {
+            dist.remote_cache = std::env::var("NETBA_REMOTE_CACHE").ok();
+        }
+        if dist.namespace.is_none() {
+            dist.namespace = std::env::var("NETBA_CACHE_NAMESPACE").ok();
+        }
+    }
     Ok((request, mode, parsed))
 }
 
@@ -255,6 +285,19 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         } else {
             outln!("{text}");
         }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args == ["build", "--worker-stdio"] {
+        netba_build::serve_worker(|root, out, profile| {
+            let mut opts = ProjectOptions {
+                cwd: root.into(),
+                ..Default::default()
+            };
+            apply_profile(&mut opts, profile);
+            prepare_ui(opts.clone(), false)?;
+            publish_ui(opts, out)
+        })
+        .map_err(|e| format!("NB5001 {e}"))?;
         return Ok(ExitCode::SUCCESS);
     }
     let (mut request, mode, parsed) = parse(args, false).map_err(|e| format!("NB5002 {e}"))?;
@@ -370,7 +413,12 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
                 "  {} ({} bytes){}",
                 item.path,
                 item.size,
-                if item.cached { " [cached]" } else { "" }
+                match item.source {
+                    "cache" => " [cached]",
+                    "remote" => " [remote cache]",
+                    "worker" => " [worker]",
+                    _ => "",
+                }
             );
         }
         outln!(

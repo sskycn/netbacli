@@ -37,7 +37,7 @@ fn excluded(name: &str) -> bool {
 pub(crate) fn relative(path: &Path) -> Result<()> {
     validate(path, false)
 }
-fn validate(path: &Path, dependencies: bool) -> Result<()> {
+pub(crate) fn validate(path: &Path, dependencies: bool) -> Result<()> {
     if path.file_name().is_none()
         || path.components().any(|c| match c {
             Component::Normal(s) => s.to_str().is_none_or(|s| {

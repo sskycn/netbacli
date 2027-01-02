@@ -156,6 +156,65 @@ fs.cpSync(path.join(process.env.NETBA_DEPS_DIR, "web", "web"), "dist/public", {r
 - 单项目在根配置、工作区在成员中设置 `inputs`（相对工作区根目录的额外文件或目录）和 `cacheEnv`（影响结果的环境变量名）。使用固定工具链和锁文件。外部编译器、SDK、网络数据及仓库外依赖的变化无法全部自动识别。升级工具链时用 `--rebuild`，或把版本写入声明的输入。构建脚本应只向独立输出目录写入生成文件。
 - 仅在可信工作区复用本地缓存。摘要校验用于检测损坏，不能验证来源。缓存按内容保留历史快照，空闲时可删除整个 `.netba-cache/` 回收空间。独立 NetbaUI 使用原有页面缓存，工作区中的 NetbaUI 可使用共享缓存。
 
+## 远程缓存与分布式构建
+
+在流水线或终端指定远程地址。项目配置文件不能指定缓存服务器或 SSH 节点。下面的构建机和发布机使用相同的源码、锁文件、构建参数和工具链命名空间，检出目录可以不同。
+
+```sh
+# 在两台机器上设置。也可以用 --remote-cache 和 --cache-namespace 覆盖
+export NETBA_REMOTE_CACHE=ci@cache:/srv/netba/objects
+export NETBA_CACHE_NAMESPACE=store-rust-1.100-gnu
+
+# 构建机
+netba build --target linux-amd64 --cache-required --json
+
+# 干净的发布机
+netba release --target linux-amd64 --reuse-build --release-version 2.1.0
+```
+
+### 缓存读写
+
+| `--remote-cache` 的值 | 服务端约定 |
+| --- | --- |
+| `/mnt/shared/netba` | 项目外的绝对路径，适用于共享挂载或 CI 传递的对象目录 |
+| `ci@cache:/srv/netba/objects` | SSH 访问 POSIX 文件系统，使用 `mktemp` 和同目录重命名，缓存机无需安装 Netba |
+| `https://cache.example.org/build` | 对 `<地址>/<64 位十六进制键>` 使用 GET 和 PUT。读取返回 200 或 404，上传为二进制流，成功返回 2xx。服务端需原子替换单个对象 |
+
+- 远程缓存或构建节点会自动启用增量模式。依次查找本地、远程，未命中才执行构建。远程命中会在本地保存已校验快照。全部构建任务成功后并发上传新产物。本地命中不会再次上传，需要填充空仓库时用干净检出或 `--rebuild`。`--no-cache` 忽略环境默认值，与显式远程缓存和节点互斥。
+- `--cache-read-only` 禁止远程写入。默认在缓存传输或校验失败时警告并继续，`--cache-required` 则中止。404 仍可触发构建。`release --reuse-build` 只读远程，任何必需产物缺失或无法验证都会失败，不调度节点。多对象写入不构成事务，失败前上传的完整对象可以保留。
+- 可通过 CI 密钥注入 `NETBA_CACHE_TOKEN` 作为 HTTPS Bearer 令牌。禁止在 URL 中包含凭据、查询参数或片段，不跟随重定向。仅回环测试允许无令牌 HTTP。对象最大 2 GiB、10 万个文件，单次网络缓存操作限时 5 分钟。按文件校验路径、大小、权限、文件集和 SHA-256，再交给构建或发布流程。
+- 仅使用可信节点和可信写入方。摘要只能检测损坏。请在服务端隔离不受信任的分支与生产缓存，限制访问和保留周期。命名空间参与摘要计算，不提供访问控制。固定 Netba、编译器和 SDK 版本，升级时更换命名空间。未显式命名的项目可能使用目录名，建议配置稳定的 `name`。新键不复用旧版包含绝对路径的缓存。
+- Unix 和 Windows 使用不同的权限模型，缓存分开。Node 服务需匹配主机目标和生产依赖。跨主机复用纯 Go 产物建议设置 `"go":{"cgo":false}`。依赖本机 ABI、原生扩展或绝对路径时应使用独立命名空间。独立 NetbaUI 仍使用页面缓存，共享缓存需将站点配置为工作区成员。
+
+### SSH 构建节点
+
+```sh
+# 按计划顺序分配两个目标。先加 --check 查看分配，不联网
+netba build --target linux-amd64,linux-arm64 --jobs 2 \
+  --worker ci@amd64:/srv/store --worker ci@arm64:/srv/store --json
+```
+
+在各节点预先检出同一份可信源码和配置，准备锁文件、依赖、工具链及相同版本的 `netba`。命令需在非交互式 SSH 中可用，或设置 `NETBA_WORKER_BIN=/opt/netba/bin/netba`。SSH 使用批处理和严格主机密钥检查。提前配置密钥和 known_hosts，可用 SSH 别名指定端口。远端绝对路径的各段只允许字母、数字、点、短横线和下划线。
+
+- 可重复指定 `--worker`，用 `--worker local` 让本机参与轮询。按独立任务的计划顺序分配，缓存命中不发请求。`--jobs` 限制并发，同一检出目录会串行加锁。需要并行时请使用独立目录。`--install` 和 `--test` 在调度机运行。带 `dependsOn` 的任务留在调度机消费上游产物。
+- 通过 SSH 标准输入提交任务描述，节点重新生成计划并在编译前后核对指纹。不会同步源码或复制调度机的环境。配置文件参数需为项目内相对路径。超时（30 分钟）、指纹不符、构建或传输失败默认终止，`--worker-fallback` 允许在本机重试。`--doctor` 只检查本机，请在节点上单独检查。
+- `build --check --json` 中的 `distribution` 和 `tasks[].worker` 展示策略及节点分配。`artifacts[].source` 为 `local`（本机构建）、`worker`（节点构建）、`cache`（本地命中）或 `remote`（远程命中）。仅两种命中标记 `cached: true`。
+
+### CI/CD 分片与汇总
+
+```sh
+# 两个作业分别在独立检出目录运行，共用上面的缓存和命名空间
+netba build --target linux-amd64,linux-arm64 --shard 1/2 --cache-required --json
+netba build --target linux-amd64,linux-arm64 --shard 2/2 --cache-required --json
+
+# 等所有作业成功后，在新检出目录一次性发布
+netba release --target linux-amd64,linux-arm64 --reuse-build --json
+```
+
+`--shard I/N` 仅用于构建。按已选任务的计划顺序循环分配，编号从 1 开始，分片数不能超过已选任务数。每片保留所需上游的所有目标，可能重复构建公共依赖。各片需使用相同目标列表、版本与显式配置，避免使用解析随主机变化的 `host`。输出报告请保存在项目目录外。需要将每次发布绑定到具体流水线时使用独立对象目录或在命名空间中加入提交号。
+
+[本仓库的 GitHub Actions](../.github/workflows/ci.yml) 在两个 Linux 架构上运行[分片脚本](../tests/cache-ci.sh)，只传递对象目录。汇总作业下载合并对象，清空编译工具搜索路径，严格复用并检查两份可执行文件和校验清单。该流程无需常驻服务。
+
 ## 产物与失败处理
 
 除独立 NetbaUI 外，输出根目录按 `--out-dir`、`build.outDir`、`build/` 的顺序选择。请将它与脚本产物目录分开。如果前端脚本自身输出到 `build/`，可使用 `netba build --out-dir products`。

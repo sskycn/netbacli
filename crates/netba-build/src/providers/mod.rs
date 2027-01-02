@@ -45,7 +45,8 @@ impl Step {
         } else {
             cmd.env_remove("NETBA_DEPS_DIR");
         }
-        cmd.current_dir(root)
+        cmd.env_remove("NETBA_CACHE_TOKEN")
+            .current_dir(root)
             .args(self.args.iter().map(|s| match (s.as_str(), binary) {
                 ("<stage>/binary", Some(path)) => path.as_os_str(),
                 _ => std::ffi::OsStr::new(s),

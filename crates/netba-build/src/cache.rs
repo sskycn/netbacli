@@ -1,6 +1,7 @@
-//! Local, content-addressed snapshots. Never hard-link mutable outputs to
+//! Verified, content-addressed snapshots. Never hard-link mutable outputs to
 //! cached files. Use the project lock and same-filesystem directory moves.
 mod fingerprint;
+pub(crate) mod wire;
 use crate::{Files, Kind, Plan, Result, Task, install_new, providers::Payload};
 pub(crate) use fingerprint::{Upstream, key, sources};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ struct Index {
 
 /// Proof of a verified hit, used to avoid replacing identical managed outputs.
 pub struct Hit {
+    pub(crate) source: &'static str,
     digest: String,
     key: String,
 }
@@ -78,13 +80,39 @@ impl Product {
             });
         };
         let before = key(plan, task, inputs)?;
-        if let Some((files, hit)) = cache.load(task, &before)? {
+        if let Some((files, hit)) = cache.local(task, &before)? {
             return Ok(Self {
                 files,
                 digest: hit.digest.clone(),
                 hit: Some(hit),
                 pending: None,
             });
+        }
+        if cache.mode != CacheMode::Rebuild
+            && let Some(store) = &cache.store
+        {
+            match cache.fetch(store, task, &before) {
+                Ok(Some(p)) => return Ok(p),
+                Ok(None) => {}
+                Err(e) if !cache.required && cache.mode != CacheMode::Reuse => {
+                    eprintln!("Remote cache miss for {} [{}]: {e}", task.name, task.target)
+                }
+                Err(e) => return Err(format!("Remote cache lookup failed: {e}").into()),
+            }
+        }
+        if cache.mode == CacheMode::Reuse {
+            return Err("No matching cached build. Run netba build --incremental first".into());
+        }
+        if let Some(worker) = &task.worker {
+            let result = crate::worker::request(plan, task, worker, &before)
+                .and_then(|data| cache.receive(task, &before, data, "worker"));
+            match result {
+                Err(e) if plan.distribution.fallback => eprintln!(
+                    "Worker failed, building {} [{}] locally: {e}",
+                    task.name, task.target
+                ),
+                other => return other,
+            }
         }
         let files = compile()?;
         let after = key(plan, task, inputs)?;
@@ -101,11 +129,16 @@ impl Product {
 pub(crate) struct Cache {
     base: PathBuf,
     mode: CacheMode,
+    store: Option<crate::remote::Store>,
+    required: bool,
+    read_only: bool,
 }
 
 pub(crate) struct Pending {
     temp: tempfile::TempDir,
     dest: PathBuf,
+    names: Vec<String>,
+    upload: bool,
 }
 
 fn directory(path: &Path) -> Result<bool> {
@@ -141,7 +174,7 @@ impl Cache {
         for name in [".netba-cache", "v1"] {
             base.push(name);
             if !directory(&base)? {
-                if plan.cache == CacheMode::Reuse {
+                if plan.cache == CacheMode::Reuse && plan.distribution.remote_cache.is_none() {
                     return Err("Missing build cache. Run netba build --incremental first".into());
                 }
                 fs::create_dir(&base)?;
@@ -150,10 +183,18 @@ impl Cache {
         Ok(Some(Self {
             base,
             mode: plan.cache,
+            store: plan
+                .distribution
+                .remote_cache
+                .as_deref()
+                .map(crate::remote::Store::open)
+                .transpose()?,
+            required: plan.distribution.required,
+            read_only: plan.distribution.read_only || plan.cache == CacheMode::Reuse,
         }))
     }
 
-    fn load(&self, task: &Task, key: &str) -> Result<Option<(Files, Hit)>> {
+    fn local(&self, task: &Task, key: &str) -> Result<Option<(Files, Hit)>> {
         let entry = self.base.join(key);
         if self.mode == CacheMode::Rebuild {
             return Ok(None);
@@ -164,24 +205,83 @@ impl Cache {
                     return Ok(Some((
                         files,
                         Hit {
+                            source: "cache",
                             key: key.to_owned(),
                             digest,
                         },
                     )));
                 }
-                Err(e) if self.mode == CacheMode::Reuse => {
+                Err(e) if self.mode == CacheMode::Reuse && self.store.is_none() => {
                     return Err(format!("Invalid cached build: {e}").into());
                 }
                 Err(_) => return Ok(None),
             }
         }
-        if self.mode == CacheMode::Reuse {
-            return Err("No matching cached build. Run netba build --incremental first".into());
-        }
         Ok(None)
     }
 
-    fn stage(&self, files: &Files, key: &str) -> Result<(Pending, String)> {
+    fn receive(
+        &self,
+        task: &Task,
+        key: &str,
+        data: fs::File,
+        source: &'static str,
+    ) -> Result<Product> {
+        let (mut entry, files, digest) = wire::decode(data, &self.base, key, task)?;
+        entry.upload = source == "worker";
+        let hit = Hit {
+            source,
+            key: key.into(),
+            digest: digest.clone(),
+        };
+        Ok(Product {
+            files,
+            hit: Some(hit),
+            pending: Some(entry),
+            digest,
+        })
+    }
+
+    fn fetch(
+        &self,
+        store: &crate::remote::Store,
+        task: &Task,
+        key: &str,
+    ) -> Result<Option<Product>> {
+        let mut data = tempfile::tempfile()?;
+        if !store.get(key, &mut data)? {
+            return Ok(None);
+        }
+        self.receive(task, key, data, "remote").map(Some)
+    }
+
+    pub(crate) fn publish(&self, entries: &[Pending], jobs: usize) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if self.read_only {
+            return Ok(());
+        }
+        let uploads: Vec<_> = entries.iter().filter(|e| e.upload).collect();
+        crate::scheduler::parallel(jobs, uploads.len(), |i| {
+            let e = uploads[i];
+            let send = || -> Result<()> {
+                let mut data = tempfile::tempfile()?;
+                e.encode(&mut data)?;
+                store.put(e.dest.file_name().unwrap().to_str().unwrap(), data)
+            };
+            match send() {
+                Err(e) if !self.required => {
+                    eprintln!("Remote cache upload skipped: {e}");
+                    Ok(())
+                }
+                r => r,
+            }
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn stage(&self, files: &Files, key: &str) -> Result<(Pending, String)> {
         let temp = tempfile::tempdir_in(&self.base)?;
         let data = temp.path().join("files");
 
@@ -201,6 +301,8 @@ impl Cache {
             Pending {
                 temp,
                 dest: self.base.join(key),
+                names: files.entries.keys().cloned().collect(),
+                upload: true,
             },
             digest,
         ))

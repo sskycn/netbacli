@@ -122,6 +122,8 @@ netba release --reuse-build --only api --release-version 2.1.0
 
 发布重新读取 `include`、生成归档、`release.json` 和校验清单。版本号只影响包名时可复用原产物，注入 Go 链接参数时需匹配构建版本。了解[增量构建与项目依赖](build.zh-CN.md#增量构建与项目依赖)。
 
+跨机器发布时，在新检出目录运行 `netba release --reuse-build --remote-cache ci@cache:/srv/objects --cache-namespace store-v1`，并使用与构建时一致的目标。普通发布也可以用 `--worker` 分配独立任务。详见[远程缓存与分布式构建](build.zh-CN.md#远程缓存与分布式构建)。
+
 ## 多项目联合发布
 
 在仓库根目录写一份 `netba.release.json`。以下示例生成两个 Go 包、一个 Rust 包、一个静态站点包和一个本机 Node 服务包。

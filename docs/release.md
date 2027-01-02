@@ -122,6 +122,8 @@ Use the same workspace, release profile and targets. If both configuration files
 
 Each invocation collects `include` files and generates fresh archives, `release.json` and checksums. A version used only for naming can change. Versions embedded in Go linker arguments must match the build. See [incremental builds and dependencies](build.md#incremental-builds-and-dependencies).
 
+For cross-machine reuse, run `netba release --reuse-build --remote-cache ci@cache:/srv/objects --cache-namespace store-v1` in a fresh checkout with matching targets. Ordinary releases can dispatch independent tasks with `--worker`. See [remote caching and distributed builds](build.md#remote-caching-and-distributed-builds).
+
 ## Workspace releases
 
 Put one `netba.release.json` in the workspace root. This example produces two Go packages, a Rust package, a static site and a host Node service.

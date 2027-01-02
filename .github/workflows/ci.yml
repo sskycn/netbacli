@@ -48,3 +48,39 @@ jobs:
           name: netba-${{ matrix.os }}
           path: artifacts/*.tar.gz*
           if-no-files-found: error
+      - if: runner.os == 'Linux'
+        env:
+          NETBA_REMOTE_CACHE: ${{ runner.temp }}/objects
+        run: sh tests/cache-ci.sh ${{ runner.arch == 'X64' && '1/2' || '2/2' }}
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-cache-${{ runner.arch }}
+          path: ${{ runner.temp }}/objects
+          if-no-files-found: error
+          retention-days: 1
+
+  reuse:
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: netba-ubuntu-24.04
+          path: kit
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-cache-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/objects
+      - name: Assemble both Linux releases without a compiler
+        env:
+          NETBA_REMOTE_CACHE: ${{ runner.temp }}/objects
+        run: |
+          (cd kit && sha256sum -c *-headless.tar.gz.sha256 && tar -xzf *-headless.tar.gz netba)
+          sh tests/cache-ci.sh release

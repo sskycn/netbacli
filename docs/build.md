@@ -156,6 +156,65 @@ These options are mutually exclusive. Incremental builds honor explicit installa
 - Configure `inputs` (additional files or directories relative to the workspace root) and `cacheEnv` (variable names) per member or at the root of a single project. Pin toolchains and lockfiles. Changes in external compilers, SDKs, network data and dependencies outside the repository may go undetected. Use `--rebuild` after upgrades or declare version inputs. Keep generated files in separate output directories.
 - Reuse caches only in trusted workspaces. Checksums detect corruption and cannot authenticate sources. Historical snapshots remain until removed. Delete `.netba-cache/` when idle to reclaim space. Standalone NetbaUI keeps its native page cache. Workspace NetbaUI members support the shared cache.
 
+## Remote caching and distributed builds
+
+Configure endpoints in the invoking shell or pipeline. Project files cannot select cache servers or SSH workers. Use matching sources, lockfiles, build parameters and toolchain namespaces on both machines. Checkout paths can differ.
+
+```sh
+# Both machines. Override with --remote-cache and --cache-namespace.
+export NETBA_REMOTE_CACHE=ci@cache:/srv/netba/objects
+export NETBA_CACHE_NAMESPACE=store-rust-1.100-gnu
+
+# Build machine
+netba build --target linux-amd64 --cache-required --json
+
+# Fresh release machine
+netba release --target linux-amd64 --reuse-build --release-version 2.1.0
+```
+
+### Storage and policy
+
+| `--remote-cache` | Storage contract |
+| --- | --- |
+| `/mnt/shared/netba` | Absolute path outside the project. Use a shared mount or transfer this directory between CI jobs |
+| `ci@cache:/srv/netba/objects` | POSIX storage over SSH with `mktemp` and same-directory rename. The store needs no Netba installation |
+| `https://cache.example.org/build` | GET and PUT at `<base>/<64 hex digits>`. Return 200 or 404 for reads and 2xx for binary uploads. Replace each object atomically |
+
+- Configuring storage or workers enables incremental builds. Lookup checks local then remote snapshots before dispatch. Verified downloads populate the local cache. New products upload in parallel after all build tasks succeed. Local hits skip uploads. To seed an empty store use a clean checkout or `--rebuild`. `--no-cache` ignores environment defaults and conflicts with explicit stores and workers.
+- `--cache-read-only` disables remote writes. Transport and integrity errors warn by default. `--cache-required` makes them fatal. A 404 still allows a build. `release --reuse-build` never uploads or dispatches workers and requires verified hits for all tasks. A failed batch can leave complete objects uploaded before the failure.
+- Supply `NETBA_CACHE_TOKEN` as a CI secret for HTTPS Bearer authentication. URLs cannot contain credentials, query or fragment. Redirects are disabled. Plain HTTP is limited to loopback tests without a token. Objects are limited to 2 GiB and 100,000 files. Network cache operations time out after five minutes. Paths, sizes, modes, file sets and SHA-256 are checked before use.
+- Trust all workers and writers. Digests detect corruption. Isolate untrusted branches from production using server permissions and set a retention policy. Namespaces affect keys and provide no access control. Pin Netba, compilers and SDKs and rotate namespaces on upgrades. Set a stable `name` for projects otherwise named after the directory. Older keys containing checkout paths will miss once.
+- Unix and Windows snapshots use separate permission models. Node services require matching hosts and production dependencies. Set `"go":{"cgo":false}` for portable pure Go builds. Separate namespaces for native ABIs, extensions and path-sensitive outputs. Standalone NetbaUI keeps its page cache. Use a workspace member for shared caching.
+
+### SSH workers
+
+```sh
+# Add --check for an offline preview of both assignments
+netba build --target linux-amd64,linux-arm64 --jobs 2 \
+  --worker ci@amd64:/srv/store --worker ci@arm64:/srv/store --json
+```
+
+Provision the same trusted checkout, configuration, lockfiles, dependencies, toolchains and Netba version on every worker. Make `netba` available over non-interactive SSH or set `NETBA_WORKER_BIN=/opt/netba/bin/netba`. SSH runs in batch mode with strict host key checking. Prepare credentials and known_hosts in advance. Use host aliases for custom ports. Absolute remote paths accept letters, digits, dots, underscores and hyphens within each segment.
+
+- Repeat `--worker` to assign independent tasks round-robin in plan order. Include `--worker local` to share work with the coordinator. Hits skip dispatch. `--jobs` caps concurrency. A checkout serializes jobs under its project lock. Use distinct directories for concurrency. `--install`, `--test` and tasks with `dependsOn` run on the coordinator, where upstream outputs are available.
+- Each SSH session receives a task description on stdin. The worker reconstructs the plan and checks its fingerprint before and after building. Netba does not synchronize sources or forward the coordinator environment. Pass project-relative configuration paths. Worker errors including timeouts (30 minutes) and fingerprint mismatches abort by default. Use `--worker-fallback` to retry locally. Run `--doctor` separately on each machine.
+- `build --check --json` includes `distribution` and `tasks[].worker`. In build results, `artifacts[].source` identifies `local` and `worker` builds or `cache` and `remote` hits. Only hits set `cached: true`.
+
+### CI/CD shards and assembly
+
+```sh
+# Separate checkouts with the same store and namespace
+netba build --target linux-amd64,linux-arm64 --shard 1/2 --cache-required --json
+netba build --target linux-amd64,linux-arm64 --shard 2/2 --cache-required --json
+
+# Fresh checkout after every producer succeeds
+netba release --target linux-amd64,linux-arm64 --reuse-build --json
+```
+
+Build-only `--shard I/N` partitions selected tasks round-robin in plan order. Indices start at one. The shard count cannot exceed the selected task count. Each shard retains all targets of required prerequisites, so shared upstream tasks may repeat. Use identical explicit targets, versions and configuration across jobs. Avoid `host` on mixed runners. Write redirected reports outside the checkout. For pipeline-specific provenance use a dedicated object directory or include the commit in the namespace.
+
+The [GitHub Actions workflow](../.github/workflows/ci.yml) runs the [fixture](../tests/cache-ci.sh) on two Linux architectures. A fresh job merges the two object directories, removes compilers from PATH, assembles both executable files using strict reuse and verifies their checksums. No persistent service is required.
+
 ## Outputs and failures
 
 Except for standalone NetbaUI, the output root follows `--out-dir`, `build.outDir`, then `build/`. Keep this directory separate from script outputs. If a frontend script already writes to `build/`, use `netba build --out-dir products`.

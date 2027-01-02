@@ -18,6 +18,12 @@ Release trusted projects for one or more targets.
   --all                    Require and build all configured native targets
   --only NAME,...          Select members of a projects configuration
   --jobs N                 Concurrent tasks (1-64, default up to 4)
+  --remote-cache STORE     Shared directory, HTTPS base URL or HOST:/path
+  --cache-namespace NAME   Isolate products by project and toolchain
+  --cache-read-only        Download only
+  --cache-required         Fail on cache transport or integrity errors
+  --worker HOST:/project   Dispatch independent targets (repeatable, or local)
+  --worker-fallback        Retry a failed worker task locally
   --incremental            Reuse verified outputs and cache fresh builds
   --reuse-build            Require verified cache hits for every task
   --rebuild | --no-cache   Refresh or disable the shared build cache

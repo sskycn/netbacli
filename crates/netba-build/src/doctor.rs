@@ -48,6 +48,7 @@ fn probe(root: &Path, program: &str, args: &[&str]) -> Result<String> {
     };
     let mut out = tempfile::tempfile()?;
     let mut child = Command::new(program)
+        .env_remove("NETBA_CACHE_TOKEN")
         .args(args)
         .current_dir(root)
         .env("RUSTUP_AUTO_INSTALL", "0")

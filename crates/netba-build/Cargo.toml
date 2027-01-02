@@ -12,6 +12,8 @@ sha2 = "0.11"
 tempfile = "3"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 walkdir = "2"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+url = "2"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

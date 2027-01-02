@@ -31,6 +31,7 @@ pub struct Artifact {
     pub kind: Kind,
     pub target: String,
     pub cached: bool,
+    pub source: &'static str,
     pub path: String,
     pub size: u64,
 }
@@ -50,7 +51,7 @@ impl Task {
     ) -> Result<Vec<Artifact>> {
         let prefix = self.directory(profile);
         let dir = stage.join(&prefix);
-        let cached = hit.is_some();
+        let cached = hit.is_some_and(|h| h.source != "worker");
         let keep = hit.is_some_and(|h| {
             self.include.is_empty()
                 && crate::checked(output, Path::new(&prefix))
@@ -61,6 +62,7 @@ impl Task {
             kind: self.kind,
             target: self.target.clone(),
             cached,
+            source: hit.map_or("local", |h| h.source),
             path,
             size,
         };
@@ -75,7 +77,7 @@ impl Task {
             // Move that binary directly. Keep Cargo caches and script outputs intact.
             let size = if keep {
                 source.metadata()?.len()
-            } else if !cached && self.kind == Kind::Go && files.binaries.contains(source) {
+            } else if hit.is_none() && self.kind == Kind::Go && files.binaries.contains(source) {
                 let size = source.metadata()?.len();
                 install_new(source, &dest)?;
                 size
@@ -154,6 +156,7 @@ impl Plan {
                     self.output.join(t.directory(self.profile))
                 };
                 let mut task = json!(t.build);
+                task["worker"] = json!(t.worker);
                 task["level"] = json!(t.level);
                 task["selected"] = json!(t.selected);
                 task["dependsOn"] = json!(t.depends_on);
@@ -166,7 +169,7 @@ impl Plan {
             })
             .collect::<Vec<_>>();
         json!({
-            "cache":self.cache,"name": self.name(), "type":self.kind(), "profile":self.profile,
+            "distribution": self.distribution, "cache":self.cache,"name": self.name(), "type":self.kind(), "profile":self.profile,
             "output":self.output, "version":self.version, "jobs":self.jobs, "tasks":tasks
         })
     }

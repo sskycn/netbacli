@@ -15,6 +15,9 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `netba build --list-targets [--type rust]` | List platforms offline. Use `netba build --doctor --json` to inspect the selected projects' toolchains. |
 | `netba build --project-target api=linux-armv7,linux-riscv64 --project-target worker=host` | Set targets per workspace member. Combine with `--only` to filter projects. |
 | `netba build --incremental --json` | Order members with `dependsOn`. Use `--rebuild` to refresh or `--no-cache` to disable shared caching. |
+| `netba build --remote-cache ci@cache:/srv/objects --cache-required` | [Share verified products between machines](build.md#remote-caching-and-distributed-builds). |
+| `netba build --worker ci@builder:/srv/project --worker local` | Distribute independent tasks across provisioned checkouts. |
+| `netba build --target linux-amd64,linux-arm64 --shard 1/2` | Partition CI builds and share snapshots for release. |
 | `netba release --reuse-build` | Require verified hits. Use `release --incremental` to compile missing products. |
 | `netba ui build [--manifest]` | Compile production pages and assets. Use `--analyze` for optimization details. |
 | `check [--deep]` | Validate without publishing. Deep checks compare a previous production build. |

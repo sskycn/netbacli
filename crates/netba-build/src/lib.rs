@@ -9,8 +9,10 @@ mod install;
 mod output;
 mod plan;
 mod providers;
+mod remote;
 mod scheduler;
 mod target;
+mod worker;
 
 pub use cache::{CacheMode, Hit};
 pub use config::{Archive, Kind, Profile, component};
@@ -19,14 +21,17 @@ pub use files::{Files, checked};
 pub use install::install_new;
 pub use output::{Artifact, BuildReport};
 pub use plan::{Plan, Task, plan, release_plan};
+pub use remote::Distribution;
 use std::path::PathBuf;
 pub use target::{TARGETS, Target, host};
+pub use worker::serve_worker;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Default)]
 pub struct Options {
     pub profile: Option<Profile>,
+    pub distribution: Distribution,
     pub cache: Option<CacheMode>,
     pub project: Option<PathBuf>,
     pub config: Option<PathBuf>,

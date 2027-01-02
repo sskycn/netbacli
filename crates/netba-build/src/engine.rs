@@ -117,6 +117,9 @@ impl Plan {
                 pending.extend(entry);
             }
         }
+        if let Some(cache) = &cache {
+            cache.publish(&pending, self.jobs)?;
+        }
         for entry in pending {
             entry.commit()?
         }

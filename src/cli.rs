@@ -46,6 +46,7 @@ fn takes_value(flag: &str) -> bool {
                 | "--project-target"
                 | "--target"
                 | "--only"
+                | "--exclude"
                 | "--type"
                 | "--release-version"
                 | "--archive"

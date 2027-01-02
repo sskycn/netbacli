@@ -18,7 +18,16 @@ struct Running {
 impl Plan {
     /// Drives one external service. All notifications are serialized on the
     /// caller's thread. Stopping also cancels an in-flight native build.
-    pub fn supervise(mut self, stop: &AtomicBool, mut emit: impl FnMut(Value)) -> Result<()> {
+    pub fn supervise(self, stop: &AtomicBool, emit: impl FnMut(Value)) -> Result<()> {
+        self.supervise_with(stop, emit, None)
+    }
+
+    pub(crate) fn supervise_with(
+        mut self,
+        stop: &AtomicBool,
+        mut emit: impl FnMut(Value),
+        slots: Option<&Slots>,
+    ) -> Result<()> {
         let app = &self.launcher;
         let mut monitor = self
             .filter
@@ -73,6 +82,14 @@ impl Plan {
                 .as_ref()
                 .map_or(app.root.as_path(), tempfile::TempDir::path);
             if let Some(mut cmd) = app.compiler(work)? {
+                let _permit = if let Some(slots) = slots {
+                    let Some(permit) = slots.acquire(stop) else {
+                        break;
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
                 notify("building", json!({}));
                 let mut compiler =
                     Process::spawn(&mut cmd).map_err(|e| format!("Cannot start compiler: {e}"))?;
@@ -151,5 +168,42 @@ impl Plan {
         if let Some(host) = &self.host {
             cmd.env("NETBA_HOST", host).env("HOST", host);
         }
+    }
+}
+
+// Completed services never occupy compiler capacity. Rebuilds use the same
+// budget as the first launch and release their permit on all error paths.
+pub(crate) struct Slots {
+    free: std::sync::Mutex<usize>,
+    wake: std::sync::Condvar,
+}
+struct Permit<'a>(&'a Slots);
+impl Slots {
+    pub fn new(jobs: usize) -> Self {
+        Self {
+            free: std::sync::Mutex::new(jobs),
+            wake: std::sync::Condvar::new(),
+        }
+    }
+    fn acquire(&self, stop: &AtomicBool) -> Option<Permit<'_>> {
+        let mut n = self.free.lock().unwrap();
+        while *n == 0 && !stop.load(Ordering::Relaxed) {
+            n = self
+                .wake
+                .wait_timeout(n, Duration::from_millis(100))
+                .unwrap()
+                .0;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        *n -= 1;
+        Some(Permit(self))
+    }
+}
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap() += 1;
+        self.0.wake.notify_one();
     }
 }

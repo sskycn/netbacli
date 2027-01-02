@@ -21,16 +21,55 @@ pub struct Project {
     config: Config,
 }
 
-impl Project {
+pub enum Layout {
+    Single(Box<Project>),
+    Workspace {
+        settings: Option<Value>,
+        members: Vec<Project>,
+    },
+}
+
+impl Layout {
     pub fn load(root: &Path, kind: Option<Kind>) -> Result<Self> {
         let root = root.canonicalize()?;
         if !root.is_dir() {
             return Err("Expected a project directory".into());
         }
         let mut config = Config::read(&root, None, false)?;
-        if config.projects.is_some() {
-            return Err("Select one development project with --project DIR".into());
+        if config.projects.is_none() {
+            return Ok(Self::Single(Box::new(Project::from_config(
+                root, config, kind,
+            )?)));
         }
+
+        // Reuse build's name/path/containment checks. Only build needs
+        // topological order and build dependencies, so retain declaration order.
+        let opts = Options {
+            kind,
+            ..Default::default()
+        };
+        let mut roots = crate::graph::members(&root, &config, &opts, true)?
+            .into_iter()
+            .map(|(dir, c, _)| (c.name.clone(), dir))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut members = Vec::with_capacity(roots.len());
+        for mut member in config.projects.take().unwrap() {
+            let dir = roots
+                .remove(&member.name)
+                .ok_or("Missing development member")?;
+            member.path = None;
+            member.depends_on.clear();
+            members.push(Project::from_config(dir, member, None)?);
+        }
+        Ok(Self::Workspace {
+            settings: config.dev,
+            members,
+        })
+    }
+}
+
+impl Project {
+    fn from_config(root: PathBuf, mut config: Config, kind: Option<Kind>) -> Result<Self> {
         let kind = match kind.or(config.kind) {
             Some(k) => k,
             None => config::detect(&root)?,
@@ -42,6 +81,20 @@ impl Project {
             settings: config.dev.take(),
             config,
         })
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.config.name.as_deref()
+    }
+
+    pub fn server(&self) -> bool {
+        matches!(
+            self.config
+                .node
+                .as_ref()
+                .and_then(|node| node.kind.as_deref()),
+            Some("service" | "server")
+        )
     }
 
     pub fn prepare(mut self, bin: Option<String>, script: Option<&str>) -> Result<Launcher> {
@@ -128,6 +181,28 @@ impl Launcher {
             None
         }
     }
+    /// A bare Vite command does not read PORT. In a workspace it must
+    /// listen on the exact planned socket, including on a port conflict.
+    pub fn bind_vite(&mut self, address: std::net::SocketAddr) {
+        if let Driver::Node {
+            step,
+            script: Some(script),
+        } = &mut self.driver
+            && matches!(script.trim(), "vite" | "vite dev" | "vite serve")
+        {
+            if step.program == "npm" {
+                step.args.push("--".into());
+            }
+            step.args.extend([
+                "--host".into(),
+                address.ip().to_string(),
+                "--port".into(),
+                address.port().to_string(),
+                "--strictPort".into(),
+            ]);
+        }
+    }
+
     pub fn steps(&self) -> Value {
         match &self.driver {
             Driver::Native(t) => serde_json::json!(t.build.steps),

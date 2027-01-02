@@ -134,3 +134,107 @@ fn rejects_invalid_plans_before_startup() {
     assert_eq!(ui["watchMode"], "delegate");
     assert!(!root.join("dist").exists());
 }
+
+#[test]
+fn workspace_plans_select_roles_and_ignore_build_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["api", "web"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(
+            root.join(name).join("package.json"),
+            r#"{"scripts":{"dev":"node app.js"}}"#,
+        )
+        .unwrap();
+    }
+    fs::write(root.join("netba.json"),r#"{
+      "dev":{"port":8900,"jobs":2,"debounce":250},
+      "projects":[{"name":"api","path":"api","node":{"kind":"server"},"dependsOn":["web"],"dev":{"port":8800}},
+                  {"name":"web","path":"web","dev":{"role":"frontend","debounce":200}}]
+    }"#).unwrap();
+    let full = run(root, &["--check", "--jobs", "1", "--port", "9101"], true);
+    assert_eq!(full["jobs"], 1);
+    assert_eq!(full["gateway"]["address"], "127.0.0.1:9101");
+    assert_eq!(full["gateway"]["routes"][0]["target"], "api");
+    assert_eq!(full["gateway"]["routes"][1]["target"], "web");
+    assert_eq!(full["projects"][0]["debounce"], 250);
+    assert_eq!(full["projects"][1]["debounce"], 200);
+    for flags in [
+        &["--backend"][..],
+        &["--only", "api"],
+        &["--exclude", "web"],
+    ] {
+        let plan = run(root, &[&["--check"][..], flags].concat(), true);
+        assert_eq!(plan["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["projects"][0]["name"], "api");
+        assert_eq!(plan["projects"][0]["role"], "backend");
+        assert!(plan["gateway"]["routes"][1]["address"].is_null());
+    }
+    let web = run(root, &["--frontend", "--no-gateway", "--check"], true);
+    assert!(web["gateway"].is_null());
+    assert_eq!(web["projects"][0]["name"], "web");
+    for flags in [
+        &["--only", "web,web"][..],
+        &["--only", "api", "--exclude", "api"],
+        &["--only", "missing"],
+        &["--frontend", "--backend"],
+        &["--jobs", "0"],
+        &["--port", "8800"],
+    ] {
+        run(root, &[&["--check"][..], flags].concat(), false);
+    }
+    for proxy in [
+        r#"{"/":"http://example.com"}"#,
+        r#"{"bad":"api"}"#,
+        r#"{"/a/../b":"api"}"#,
+        r#"{"/":{"target":"web","unknown":true}}"#,
+    ] {
+        fs::write(
+            root.join("netba.json"),
+            format!(r#"{{"dev":{{"proxy":{proxy}}},"projects":[{{"name":"api","path":"api"}}]}}"#),
+        )
+        .unwrap();
+        run(root, &["--check"], false);
+    }
+    assert!(!root.join(".netba-release.lock").exists());
+}
+
+#[test]
+fn workspace_assigns_vite_a_stable_port_even_when_an_earlier_member_is_excluded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["docs", "web"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(
+            root.join(name).join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("netba.json"),
+        r#"{
+          "dev":{"proxy":{},"port":5174},
+          "projects":[{"name":"docs","path":"docs"},{"name":"web","path":"web"}]
+        }"#,
+    )
+    .unwrap();
+    let plan = run(root, &["--only", "web", "--check"], true);
+    assert!(plan["gateway"].is_null());
+    let web = &plan["projects"][0];
+    assert_eq!(web["port"], 5174);
+    assert_eq!(web["watchMode"], "delegate");
+    assert_eq!(
+        web["steps"][0]["args"],
+        serde_json::json!([
+            "run",
+            "dev",
+            "--",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "5174",
+            "--strictPort"
+        ])
+    );
+}

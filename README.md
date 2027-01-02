@@ -31,7 +31,7 @@ For visual editing, install the matching [Netba Studio](https://github.com/sskyc
 
 ## Local development
 
-Run `netba dev` in one trusted Rust, Go, JS, TS or NetbaUI project. Use `netba dev --check --json` to inspect the plan and `netba dev --doctor` to check tools. See [startup, file watching and restarts](docs/dev.md).
+Run `netba dev` in a trusted Rust, Go, JS, TS or NetbaUI project or workspace. With `projects`, start the frontend and API together behind one HTTP, WebSocket and HMR gateway at `http://127.0.0.1:8080/`. Use `netba dev --check --json` to inspect the plan and `netba dev --doctor` to check tools. See [workspace setup, routing and restarts](docs/dev.md).
 
 ## Multi-language builds
 

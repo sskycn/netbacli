@@ -406,7 +406,7 @@ impl Need {
 }
 
 impl Report {
-    pub(crate) fn new(projects: Vec<Project>) -> Self {
+    pub fn new(projects: Vec<Project>) -> Self {
         let success = projects
             .iter()
             .all(|p| p.errors.is_empty() && p.targets.iter().all(|t| t.status != "error"));

@@ -1,4 +1,6 @@
 // Exercise the packaged CLI and real compiler / package manager processes.
+import {createServer} from 'node:net';
+import {get} from 'node:http';
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -122,3 +124,169 @@ for (const [tool,manifest,entry,source] of [
       });
     });
 }
+
+async function listen(port) {
+  const server = createServer().listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  return server;
+}
+
+async function ports() {
+  const servers = await Promise.all([0,0,0].map(listen));
+  const values = servers.map(server=>server.address().port);
+  await Promise.all(servers.map(server=>new Promise(resolve=>server.close(resolve))));
+  return values;
+}
+
+const service = `
+const {createServer}=require('node:http');
+const {createHash}=require('node:crypto');
+const {NETBA_PORT,NETBA_HOST,NETBA_PROJECT}=process.env;
+const app=createServer((req,res)=>{
+  if(req.url==='/stream'){
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    res.write('data: live\\n\\n');
+    return;
+  }
+  if(req.method==='POST'){
+    res.setHeader('set-cookie',['one=1','two=2']);
+    res.writeHead(201);
+    return req.pipe(res);
+  }
+  res.end(JSON.stringify({name:NETBA_PROJECT,url:req.url,host:req.headers.host,forwarded:req.headers['x-forwarded-for']}));
+});
+app.on('upgrade',(req,socket)=>{
+  const accept=createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  const header=['HTTP/1.1 101 Switching Protocols','Upgrade: websocket','Connection: Upgrade',
+    'Sec-WebSocket-Accept: '+accept,'Sec-WebSocket-Protocol: '+req.headers['sec-websocket-protocol'],'',''].join('\\r\\n');
+  const frame = s => Buffer.concat([Buffer.from([129,Buffer.byteLength(s)]),Buffer.from(s)]);
+  socket.write(Buffer.concat([Buffer.from(header),frame(NETBA_PROJECT+req.url)]));
+  let input=Buffer.alloc(0);
+  socket.on('data',chunk=>{
+    input=Buffer.concat([input,chunk]);
+    if(input.length<6)return;
+    const len=input[1]&127;
+    if(input.length<len+6)return;
+    if((input[0]&15)===8)return socket.end(Buffer.from([136,0]));
+    const text=Buffer.from(input.subarray(6,6+len));
+    for(let i=0;i<len;i++)text[i]^=input[2+i%4];
+    input=input.subarray(6+len);
+    socket.write(frame('echo:'+text.toString()));
+  });
+});
+app.listen(Number(NETBA_PORT),NETBA_HOST,()=>require('node:fs').writeFileSync('pid',String(process.pid)));
+`;
+
+function projects([port,web,api]) {
+  return {
+    'netba.json': JSON.stringify({
+      dev:{port,proxy:{'/':'web','/api':{target:'api',stripPrefix:true},'/socket':'api','/http':{target:'web',websocket:false}}},
+      projects:[{name:'web',path:'web',dev:{role:'frontend',port:web}},
+                {name:'api',path:'api',dev:{role:'backend',port:api}}]
+    }),
+    'web/package.json':'{}','web/index.js':service,
+    'api/package.json':'{}','api/index.js':service
+  };
+}
+
+async function socketCheck(url,protocol,expected) {
+  const ws=new WebSocket(url,protocol);
+  const messages=[];
+  ws.onmessage=e=>messages.push(e.data);
+  const until=async count=>{
+    for(let i=0;i<150 && messages.length<count;i++)await delay(20);
+    assert.equal(messages.length,count);
+  };
+  try {
+    await until(1);
+    assert.equal(ws.protocol,protocol);
+    assert.equal(messages[0],expected);
+    ws.send('update');
+    await until(2);
+    assert.equal(messages[1],'echo:update');
+  } finally {ws.close();}
+}
+
+test('workspace gateway streams HTTP and SSE, upgrades WebSocket and HMR, and follows independent restarts', async () => {
+  const values=await ports();
+  const base='http://127.0.0.1:'+values[0];
+  const ws=base.replace('http:', 'ws:');
+  await session(projects(values),async ({wait,write,read})=>{
+    await wait(list=>list.find(e=>e.event==='gateway' && e.url===base+'/'));
+    await wait(()=>read('web/pid') && read('api/pid'));
+    const first=read('api/pid'),web=read('web/pid');
+    assert.equal((await (await fetch(base+'/apix')).json()).name,'web');
+    const api=await (await fetch(base+'/api/users?x=%2F',{headers:{'x-forwarded-for':'spoofed'}})).json();
+    assert.deepEqual(api,{url:'/users?x=%2F',name:'api',host:'127.0.0.1:'+values[0],forwarded:'127.0.0.1'});
+    const data=Buffer.alloc(1024*1024+33,245);
+    const response=await fetch(base+'/api',{method:'POST',body:data});
+    assert.equal(response.status,201);
+    assert.deepEqual(response.headers.getSetCookie(),['one=1','two=2']);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),data);
+    const stream=await fetch(base+'/api/stream',{signal:AbortSignal.timeout(4000)});
+    const reader=stream.body.getReader();
+    assert.equal(new TextDecoder().decode((await reader.read()).value),'data: live\n\n');
+    await reader.cancel();
+    await socketCheck(ws+'/?token=test','vite-hmr','web/?token=test');
+    await socketCheck(ws+'/socket','chat','api/socket');
+    const disabled = get(base+'/http', {headers:{connection:'Upgrade',upgrade:'websocket'}});
+    const [rejected] = await once(disabled, 'response', {signal:AbortSignal.timeout(4000)});
+    assert.equal(rejected.statusCode,400);
+    rejected.resume();
+    write('api/index.js',service+'\n// change');
+    await wait(()=>read('api/pid') && read('api/pid')!==first);
+    assert.equal(read('web/pid'),web);
+    assert.equal((await (await fetch(base+'/api')).json()).name,'api');
+  });
+  for(const port of values)(await listen(port)).close();
+});
+
+test('excluded API route stays unavailable instead of falling through to frontend', async () => {
+  const values=await ports();
+  await session(projects(values),async ({wait,read})=>{
+    const gateway=await wait(list=>list.find(e=>e.event==='gateway'));
+    await wait(()=>read('web/pid'));
+    assert.equal((await fetch(gateway.url+'api/test')).status,503);
+    assert.equal(read('api/pid'),'');
+  },['--frontend']);
+});
+
+test('NetbaUI workspace preview and live reload use the same origin as the API', async () => {
+  const values=await ports();
+  const files=projects(values);
+  delete files['web/index.js'];
+  delete files['web/package.json'];
+  files['web/netbaui.config.json']='{}';
+  files['web/src/pages/index.html']='<p>Before</p>';
+  await session(files,async ({wait,read,write})=>{
+    const {url}=await wait(list=>list.find(e=>e.event==='gateway'));
+    await wait(list=>list.some(e=>e.event==='built' && e.project==='web') && read('api/pid'));
+    const html=await (await fetch(url)).text();
+    const reload=html.match(/src="([^"]*_netbaui\/reload.js[^"]*)"/);
+    assert.ok(reload,html);
+    assert.equal((await fetch(new URL(reload[1],url))).status,200);
+    write('web/src/pages/index.html','<p>Changed</p>');
+    await wait(list=>list.filter(e=>e.event==='built' && e.project==='web').length>=2);
+    assert.match(await (await fetch(url)).text(),/Changed/);
+    assert.equal((await (await fetch(url+'api')).json()).name,'api');
+  },['--reload']);
+});
+
+test('a busy member port aborts the workspace before any scripts run', async () => {
+  const cwd=mkdtempSync(join(tmpdir(),'netba-busy-'));
+  const values=await ports();
+  const server=await listen(values[2]);
+  try {
+    for(const [name,body] of Object.entries(projects(values))){
+      mkdirSync(join(cwd,name,'..'),{recursive:true});
+      writeFileSync(join(cwd,name),body);
+    }
+    const result=spawnSync(bin,['dev','--json'],{cwd,encoding:'utf8',timeout:6000});
+    assert.equal(result.status,1,result.stdout+result.stderr);
+    assert.match(result.stdout,/api cannot bind/);
+    assert.doesNotMatch(result.stdout,/"event":"started"/);
+  }finally{
+    server.close();
+    rmSync(cwd,{recursive:true,force:true,maxRetries:5});
+  }
+});

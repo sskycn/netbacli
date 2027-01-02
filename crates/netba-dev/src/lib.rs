@@ -1,12 +1,15 @@
 //! A host-local development plan. The CLI owns signals, output and the
 //! embedded UI adapter. Each external service owns its own supervisor.
 mod engine;
+mod gateway;
+mod workspace;
+pub use workspace::{Development, Role, Selection, Session, Workspace};
 mod process;
 mod watch;
 
 use netba_build::{
     Kind, Result,
-    development::{Launcher, Project},
+    development::{Launcher, Layout, Project},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +30,7 @@ pub struct Options {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Settings {
+    role: Option<Role>,
     host: Option<String>,
     port: Option<NonZeroU16>,
     bin: Option<String>,
@@ -79,17 +83,38 @@ fn self_watching(script: &str) -> bool {
         || script.contains("webpack serve")
 }
 
+impl Settings {
+    fn read(project: &mut Project) -> Result<Self> {
+        Ok(serde_json::from_value(
+            project.settings.take().unwrap_or_else(|| json!({})),
+        )?)
+    }
+}
+
 impl Options {
-    pub fn plan(self) -> Result<Plan> {
+    pub fn plan(self, selection: Selection) -> Result<Development> {
         let root = if self.root.as_os_str().is_empty() {
             std::path::Path::new(".")
         } else {
             &self.root
         };
-        let mut project = Project::load(root, self.kind)?;
+        match Layout::load(root, self.kind)? {
+            Layout::Single(mut project) => {
+                if !selection.is_empty() {
+                    return Err("Workspace options require projects".into());
+                }
+                let settings = Settings::read(&mut project)?;
+                Ok(Development::Single(Box::new(
+                    self.member(*project, settings)?,
+                )))
+            }
+            Layout::Workspace { settings, members } => Ok(Development::Workspace(Workspace::plan(
+                self, selection, settings, members,
+            )?)),
+        }
+    }
+    fn member(self, project: Project, settings: Settings) -> Result<Plan> {
         let kind = project.kind;
-        let settings: Settings =
-            serde_json::from_value(project.settings.take().unwrap_or_else(|| json!({})))?;
         let host = self.host.or(settings.host);
         if host
             .as_ref()

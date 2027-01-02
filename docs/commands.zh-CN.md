@@ -5,6 +5,7 @@
 | 任务 | 命令 | 要点 |
 | --- | --- | --- |
 | 创建项目 | `netba ui init [目录] --template shell` | 模板有 minimal、shell、admin、workshop，默认 minimal |
+| [前后端开发](dev.zh-CN.md) | `netba dev [--project DIR] [--type TYPE]` | 单项目自动识别、启动和更新。支持 `--check`、`--doctor` 和 `--json` |
 | 监听、预览 | `netba ui watch`、`netba ui dev --reload` | watch 只构建，dev 增加应用预览 |
 | 可视化开发 | `netba studio dev --reload` | 安装 Studio 宿主后同时启动编辑器和预览，`--no-studio` 仅预览 |
 | 多项目管理 | `netba studio projects 目录` | 指定已存在的工作目录 |
@@ -79,7 +80,7 @@ netba ui upgrade --check --json
 ### 从旧脚本迁移
 
 - NetbaUI 和 Studio 已移除独立命令。把 `pnpm exec netbaui`、`netbaui` 或 `netbaui-rs` 换成 `netba ui`，把 `netbastudio` 换成 `netba studio`。原 `netbaui-rs studio DIRECTORY` 可换成 `netba studio projects DIRECTORY`。
-- `netba build`、`netba check`、`netba openapi` 等短命令也可用。短命令 `netba dev` 始终只预览。需要编辑器时显式用 `netba studio dev`。
+- `netba build`、`netba check`、`netba openapi` 等短命令也可用。`netba dev` 自动识别项目类型。仅预览 UI 可用 `netba ui dev`。需要编辑器时显式用 `netba studio dev`。
 - 若旧脚本必须使用原文件名，在独立安装目录内为 `netba` 创建名为 `netbaui-rs` 或 `netbastudio` 的硬链接或副本。名称决定兼容模式。替换安装包后需重新创建链接。旧版使用的 `NETBASTUDIO_BIN` 不再触发外部程序。NetbaUI 的 Node 接口和 Studio 集成测试改用 `NETBA_BIN` 或 PATH 查找 `netba`。直接使用 `@netba/ui` 的 CSS、ESM 不需要 CLI。
 - `netba --version` 显示 CLI 版本，`netba ui --version` 显示 NetbaUI SDK 版本。编辑器和多项目管理需要额外安装宿主。
 
@@ -90,7 +91,7 @@ netba ui upgrade --check --json
 
 | 命令 | 行为 |
 | --- | --- |
-| `netba run --reload` | 等同于 `dev --reload`，启动应用预览 |
+| `netba run --reload` | 等同于 `ui dev --reload`，启动应用预览 |
 | `netba generate openapi api.yaml` | 等同于 `openapi api.yaml`，默认预览计划 |
 | `netba package releases/v1` | 等同于 `netba ui release releases/v1`，生成可验证的新目录 |
 | `netba clean --check --json` | 预览受管文件。去掉 `--check` 执行清理。保留未登记文件和状态账本，发现修改则拒绝清理 |

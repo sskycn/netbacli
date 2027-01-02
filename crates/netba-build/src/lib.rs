@@ -1,6 +1,7 @@
 //! Shared project detection, target planning, bounded compilation and file collection.
 mod cache;
 mod config;
+pub mod development;
 mod doctor;
 mod engine;
 mod files;

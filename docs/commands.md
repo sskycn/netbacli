@@ -9,7 +9,8 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | Command | Purpose |
 | --- | --- |
 | `new [DIR]`, `init [DIR]` | Scaffold minimal (default), shell, admin or workshop with `--template`. |
-| `dev`, `run` | Start the application preview. Add `--reload` for live refresh. |
+| `netba dev [--project DIR] [--type TYPE]` | [Develop one Rust, Go, JS, TS or NetbaUI project](dev.md). Inspect with `--check` or `--doctor`. |
+| `ui dev`, `run` | Start the application preview. Add `--reload` for live refresh. |
 | `watch` | Rebuild on changes without opening a listener. Stop with Ctrl+C. |
 | `netba build [--target OS-ARCH,...] [--jobs N]` | [Build Rust, Go, JS, TS and NetbaUI](build.md). Use `--check --json` to preview or `--debug` for development. |
 | `netba build --list-targets [--type rust]` | List platforms offline. Use `netba build --doctor --json` to inspect the selected projects' toolchains. |

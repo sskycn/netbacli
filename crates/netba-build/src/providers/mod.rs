@@ -1,8 +1,8 @@
 //! Each provider prepares one project's build for one target. No build
 //! process runs during planning. Paths under the private stage are bound later.
 mod go;
-mod node;
-mod rust;
+pub(crate) mod node;
+pub(crate) mod rust;
 
 use crate::{Kind, Profile, Result, config::Config};
 use serde::Serialize;
@@ -31,7 +31,12 @@ impl Step {
         }
     }
 
-    fn command(&self, root: &Path, binary: Option<&Path>, deps: Option<&Path>) -> Command {
+    pub(crate) fn command(
+        &self,
+        root: &Path,
+        binary: Option<&Path>,
+        deps: Option<&Path>,
+    ) -> Command {
         #[cfg(windows)]
         let program = match self.program.as_str() {
             "npm" | "pnpm" | "yarn" => format!("{}.cmd", self.program),

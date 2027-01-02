@@ -37,7 +37,7 @@ jobs:
       - run: cargo test --release --locked -p netba-compiler --no-default-features
       - run: node --test tests/package.test.mjs
       - run: node scripts/build.mjs --pack
-      - run: node --test tests/options.test.mjs tests/sessions.test.mjs
+      - run: node --test tests/options.test.mjs tests/sessions.test.mjs tests/dev.test.mjs
       - run: node scripts/check-package.mjs
       - run: node scripts/build.mjs --headless --pack
       - run: node scripts/check-package.mjs --headless

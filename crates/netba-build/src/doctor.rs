@@ -294,6 +294,25 @@ pub(crate) struct Need {
 }
 
 impl Need {
+    pub(crate) fn runtime(name: &str, kind: Kind, manager: Option<String>) -> Self {
+        let host = target::host();
+        Self {
+            name: name.into(),
+            kind,
+            manager,
+            server: false,
+            targets: vec![Spec {
+                target: if kind == Kind::Netbaui {
+                    "web".into()
+                } else {
+                    host.clone()
+                },
+                tool: None,
+                cgo: None,
+                coordinator: host,
+            }],
+        }
+    }
     pub fn from_tasks(tasks: &[Task]) -> Self {
         let t = &tasks[0];
         let manager = matches!(t.kind, Kind::Js | Kind::Ts)

@@ -34,7 +34,7 @@ Run `node scripts/test-ui.mjs /path/to/netbaui` with NETBA_BIN set to the absolu
 
 ## User migration
 
-Replace netbaui-rs or pnpm exec netbaui with netba ui, and netbastudio with netba studio. For scripts that cannot change immediately, use a hard link or copy of the installed executable under the old name beside its matching runtime. Refresh it after upgrading. Use netba studio projects DIR for the previous project manager. Plain netba dev opens only the application. The old NETBASTUDIO_BIN setting is ignored. NETBA_STUDIO_BIN selects a separately installed host.
+Replace netbaui-rs or pnpm exec netbaui with netba ui, and netbastudio with netba studio. For scripts that cannot change immediately, use a hard link or copy of the installed executable under the old name beside its matching runtime. Refresh it after upgrading. Use netba studio projects DIR for the previous project manager. Plain netba dev detects the project language. Use netba ui dev to force UI preview. The old NETBASTUDIO_BIN setting is ignored. NETBA_STUDIO_BIN selects a separately installed host.
 
 Keep netbaui.config.json, sources, ownership ledgers, .netbaui history, drafts and browser storage. Stop sessions before changing versions. To revert, use the previous complete kit and matching UI, or restore the three baseline revisions in separate checkouts. Switching kits cannot undo application edits. Preview a generator rollback with netba upgrade --rollback ID and review its hash before writing.
 

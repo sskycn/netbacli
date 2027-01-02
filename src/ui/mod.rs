@@ -185,7 +185,7 @@ pub fn run(group: Group, args: &[String], globals: cli::Globals) -> Result<ExitC
             }
             return crate::studio::open(options, None, reload);
         }
-        Action::Develop { serve, reload, .. } => develop(options, serve, reload, json)?,
+        Action::Develop { serve, reload, .. } => develop(options, serve, reload, json, true)?,
         // The standalone compiler can scaffold without an installed runtime.
         Action::Tool(Command::Init {
             directory,
@@ -244,11 +244,12 @@ pub(super) fn write_report(report: ToolReport, json: bool) -> Result<ExitCode, S
     Ok(ExitCode::from(report.status.exit_code()))
 }
 
-fn develop(
+pub(crate) fn develop(
     mut options: ProjectOptions,
     serve: bool,
     reload: bool,
     json: bool,
+    watch: bool,
 ) -> Result<(), String> {
     let session = if serve {
         Development::dev(&mut options, reload)?
@@ -261,7 +262,7 @@ fn develop(
         let _ = stop.send(Message::Stop);
     })
     .map_err(|e| e.to_string())?;
-    session.run(|event, _, _| {
+    session.run_with_watch(watch, |event, _, _| {
         if json {
             use serde_json::json;
             let line = match event {

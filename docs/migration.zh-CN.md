@@ -32,7 +32,7 @@
 6. 对照通过后才清理两个来源仓库。CLI 先发布共享库提交，Studio 再锁定该提交。UI 仅在开发时运行 CLI。
 7. 产品管理先支持本地注册和转发。下载、签名策略和各产品服务协议留给独立适配器。
 
-用户迁移时，将 `netbaui-rs` 或 `pnpm exec netbaui` 替换为 `netba ui`，将 `netbastudio` 替换为 `netba studio`。暂时无法修改的脚本可在匹配运行库旁放置旧名称的硬链接或副本，升级安装包后重新创建。`netba studio projects DIR` 打开原多项目管理；`netba dev` 只启动应用预览。旧的 `NETBASTUDIO_BIN` 不再生效，`NETBA_STUDIO_BIN` 指向独立宿主的绝对路径。
+用户迁移时，将 `netbaui-rs` 或 `pnpm exec netbaui` 替换为 `netba ui`，将 `netbastudio` 替换为 `netba studio`。暂时无法修改的脚本可在匹配运行库旁放置旧名称的硬链接或副本，升级安装包后重新创建。`netba studio projects DIR` 打开原多项目管理；`netba dev` 识别多种语言，固定使用 UI 预览时改用 `netba ui dev`。旧的 `NETBASTUDIO_BIN` 不再生效，`NETBA_STUDIO_BIN` 指向独立宿主的绝对路径。
 
 回退先停止会话，切回旧工具包和同版本 ui/，必要时基于上表原提交恢复开发环境。保留源码、配置、.netbaui、浏览器存储和已发布目录。换工具不撤销业务数据修改。生成物恢复先用 upgrade --rollback 预览，按审阅哈希确认。
 

@@ -613,7 +613,7 @@ fn list(kind: Option<Kind>, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn doctor(report: netba_build::DoctorReport, json: bool) -> Result<ExitCode, String> {
+pub(crate) fn doctor(report: netba_build::DoctorReport, json: bool) -> Result<ExitCode, String> {
     if json {
         outln!(
             "{}",

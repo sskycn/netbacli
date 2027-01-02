@@ -2,7 +2,7 @@
 
 [English](README.md) · [命令手册](docs/commands.zh-CN.md) · [架构](docs/design.zh-CN.md) · [审核清单与迁移](docs/migration.zh-CN.md) · [基准测试](docs/compiler-benchmark.zh-CN.md) · [优化方案](docs/optimization.zh-CN.md)
 
-一个 `netba` 命令提供多语言构建、发布部署、前端开发工具和本地产品管理。Rust Workspace 独立构建，无需 NetbaUI 或 NetbaStudio 源码。安装包包含 netba、ui/ 和 manifest.json。本地 UI 开发无需 Node.js、Rust 或网络连接。访问外部 API 和远程部署需要相应连接。
+一个 `netba` 命令提供多语言构建、发布部署、前后端开发工具和本地产品管理。Rust Workspace 独立构建，无需 NetbaUI 或 NetbaStudio 源码。安装包包含 netba、ui/ 和 manifest.json。本地 UI 开发无需 Node.js、Rust 或网络连接。访问外部 API 和远程部署需要相应连接。
 
 ## 快速开始
 
@@ -26,6 +26,10 @@ netba package release-v1
 ```
 
 `dev` 监听源码，`serve` 使用已发布的产物；`package` 创建独立的发布目录。服务端渲染使用 `netba ui serve --ssr netbaui.ssr.json`，详细参数见 `netba ui serve --help`。使用静态服务器部署时，只提供公开应用文件，保留 SSR 配置和私有构建信息在站点目录之外。
+
+## 本地开发
+
+在可信 Rust、Go、JS、TS 或 NetbaUI 项目中运行 `netba dev`。一次开发一个项目。用 `netba dev --check --json` 预览启动计划，`netba dev --doctor` 检查工具链。详见[开发、监听和自动重启](docs/dev.zh-CN.md)。
 
 ## 多语言构建
 

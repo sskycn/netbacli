@@ -2,18 +2,21 @@
 
 [简体中文](design.zh-CN.md) · [Source mapping](migration.md) · [Commands](commands.md)
 
-The Cargo workspace uses eight packages. Related stages that exchange a mutable project graph stay in one crate. This keeps incremental invalidation, output ownership and diagnostic locations consistent across the CLI and editor.
+The Cargo workspace uses nine packages. Related stages that exchange a mutable project graph stay in one crate. This keeps incremental invalidation, output ownership and diagnostic locations consistent across the CLI and editor.
 
 | Package | Responsibilities | Dependencies inside the workspace |
 | --- | --- | --- |
-| netba-cli | netba process, options, output, signals, release server, deployment and editor launch | netba-tools, netba-compiler, netba-manager, netba-build, netba-release |
+| netba-cli | netba process, options, output, signals, release server, deployment and editor launch | netba-tools, netba-compiler, netba-manager, netba-build, netba-dev, netba-release |
 | netba-build | [Multi-language builds](build.md), providers, targets, parallel scheduling, file collection and managed outputs | netba-lock |
+| netba-dev | [Local development](dev.md), watch policies, child process supervision and lifecycle events | netba-build |
 | netba-release | Versioned publication, streaming archives, digests, bundle verification and installation | netba-build |
 | netba-tools | Shared commands, project metadata, OpenAPI, templates, review, upgrades, history, publishing and runtime verification | netba-compiler, netba-lock |
 | netba-compiler | HTML components, SWC transforms, project configuration, dependency graph, cache, assets, CSS, JS, SSR plans, watch and preview | optional netbaui-encoding and netba-lock |
 | netbaui-encoding | Compression and wire encoding | none |
 | netba-manager | Product descriptor validation and local registration | netba-lock |
 | netba-lock | Shared and exclusive file locks, file identity checks | none |
+
+Development plans use the build providers to resolve a single host application. Each service can run with its own cancellation flag and event callback. The CLI supplies process signals and the embedded UI host. A future workspace coordinator or gateway can consume the same project identity, address and lifecycle events. Native compilation stages a new executable before stopping the previous process tree. Unix uses process groups and Windows uses Job Objects.
 
 Builds and releases use the same planner and providers. The target registry drives listing, validation, toolchain checks and command generation. Tool probes run for `build --doctor` and on demand for smart scheduling. Preparation runs once per project in each dependency level. After that level is ready, a bounded pool draws one target per member per round. Plan indices determine staging directories and result order. Builds install files by project, target and profile. Releases archive the same file set directly. A CLI callback provides NetbaUI support without linking the UI compiler into the generic engine.
 

@@ -21,6 +21,7 @@ macro_rules! errln {
 mod build;
 mod cli;
 mod deploy;
+mod dev;
 mod distribution;
 mod manager;
 mod openapi;
@@ -37,7 +38,8 @@ const HELP: &str = "Netba CLI · development tools for Netba projects
 Usage: netba [ui | studio] <command> [options]
 
   new | init [DIR]       Create a project (--template minimal|shell|admin|workshop)
-  dev | run | watch      Preview, or rebuild on edits without a listener
+  dev                    Develop Rust, Go, JS, TS or NetbaUI projects (--check, --doctor)
+  run | watch            Preview NetbaUI, or rebuild on edits without a listener
   build                  Build Rust, Go, JS, TS or NetbaUI projects
     --target OS-ARCH,... --jobs N --only NAME,... --debug | --release
     --incremental          Cache outputs for builds and release --reuse-build
@@ -154,6 +156,7 @@ fn run(args: &[String], mut flags: cli::Globals) -> Result<ExitCode, String> {
             ui::run(Group::Studio, &session, flags)
         }
         Some("studio") => ui::run(Group::Studio, &args[1..], flags),
+        _ if cli::command_index(args).is_some_and(|i| args[i] == "dev") => dev::run(args, flags),
         _ if cli::command_index(args).is_some_and(|i| args[i] == "build") => {
             build::run(args, flags)
         }

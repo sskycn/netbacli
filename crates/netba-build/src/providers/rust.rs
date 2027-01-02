@@ -91,22 +91,9 @@ pub(super) fn build(mut cmd: Command, bins: &[String], target: &str) -> Result<V
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Cannot run cargo: {e}"))?;
-    let mut paths = BTreeSet::new();
-    let output = io::BufReader::new(child.stdout.take().unwrap());
-    let read = (|| -> Result<()> {
-        for line in output.lines() {
-            let event: Value = serde_json::from_str(&line?)?;
-            if event["reason"] == "compiler-artifact"
-                && event["target"]["kind"] == serde_json::json!(["bin"])
-                && let Some(file) = event["executable"].as_str()
-            {
-                paths.insert(PathBuf::from(file));
-            }
-        }
-        Ok(())
-    })();
+    let paths = artifacts(io::BufReader::new(child.stdout.take().unwrap()));
     let status = child.wait()?;
-    read?;
+    let paths = paths?;
     if !status.success() {
         return Err(format!(
             "cargo build failed ({status}). Check the installed Rust target and linker for {target}"
@@ -125,6 +112,21 @@ pub(super) fn build(mut cmd: Command, bins: &[String], target: &str) -> Result<V
         })
     {
         return Err("Cargo did not produce the requested binary targets".into());
+    }
+    Ok(paths)
+}
+
+pub(crate) fn artifacts(output: impl BufRead) -> Result<Vec<PathBuf>> {
+    let mut paths = BTreeSet::new();
+
+    for line in output.lines() {
+        let event: Value = serde_json::from_str(&line?)?;
+        if event["reason"] == "compiler-artifact"
+            && event["target"]["kind"] == serde_json::json!(["bin"])
+            && let Some(file) = event["executable"].as_str()
+        {
+            paths.insert(PathBuf::from(file));
+        }
     }
     Ok(paths.into_iter().collect())
 }

@@ -2,18 +2,21 @@
 
 [English](design.md) · [迁移明细](migration.zh-CN.md) · [命令](commands.zh-CN.md)
 
-Workspace 按依赖边界划分为八个包。项目配置、构建、资源优化和开发预览共用一张增量依赖图，因此保留在同一 crate 内。诊断随着编译结果传递，避免不同宿主重新解析错误文本。
+Workspace 按依赖边界划分为九个包。项目配置、构建、资源优化和开发预览共用一张增量依赖图，因此保留在同一 crate 内。诊断随着编译结果传递，避免不同宿主重新解析错误文本。
 
 | 包 | 职责 | 仓库内依赖 |
 | --- | --- | --- |
-| netba-cli | netba 入口、参数、信号、输出、发布站点、部署和编辑器启动 | tools、compiler、manager、build、release |
+| netba-cli | netba 入口、参数、信号、输出、发布站点、部署和编辑器启动 | tools、compiler、manager、build、dev、release |
 | netba-build | [多语言构建](build.zh-CN.md)、工具链、目标映射、并行调度、文件收集、受管输出 | lock |
+| netba-dev | [本地开发](dev.zh-CN.md)、监听策略、子进程管理和生命周期事件 | build |
 | netba-release | 版本化发布、流式打包、摘要、制品校验与安装 | build |
 | netba-tools | 共享命令、元数据、代码生成、OpenAPI、审阅、升级、发布、运行库校验 | compiler、lock |
 | netba-compiler | HTML 组件、SWC 转换、项目配置、构建图、缓存、资源、SSR 模板、监听与预览 | 可选 encoding、lock |
 | netbaui-encoding | 压缩与编码 | 无 |
 | netba-manager | 描述文件校验、本地注册、构造产品调用 | lock |
 | netba-lock | 跨进程共享锁、独占锁、锁文件身份检查 | 无 |
+
+开发计划复用构建适配器，在本机解析单个应用。每个服务有独立的取消标志和事件回调，CLI 提供进程信号及内置 UI 宿主。后续工作区编排和网关可复用项目标识、地址和生命周期事件。原生编译先准备独立可执行文件，再替换旧进程树。Unix 使用进程组，Windows 使用 Job Object。
 
 构建和发布从同一份任务计划调用语言适配器。目标表统一驱动列表、校验、工具链检测和命令生成。`build --doctor` 和智能调度共用按成员探测的逻辑。按依赖层组织项目。层内每个项目准备一次，全部成功后，工作线程按成员轮流领取目标任务。计划序号决定暂存目录和结果顺序。构建命令将文件写入按项目、目标、模式划分的目录，发布命令从相同的文件集合直接生成归档。NetbaUI 由 CLI 回调接入，通用引擎无需链接 UI 编译器。
 

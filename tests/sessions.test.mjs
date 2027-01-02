@@ -144,3 +144,22 @@ test('run streams structured preview and build events', async () => {
     assert.equal(events.find(line => line.event === 'built').report.manifest.pages.length, 1);
   });
 });
+
+test('top-level dev detects NetbaUI and refreshes the last published site', async () => {
+  await session(['dev', '--reload'], async ({cwd,waitFor}) => {
+    const url=await waitFor(preview);
+    writeFileSync(join(cwd,'src/pages/index.html'),'<p>DevEdit</p>');
+    await waitFor(/Verified 1 pages, compiled 1[\s\S]*Verified 1 pages, compiled 1/);
+    assert.match(await page(url),/DevEdit/);
+  });
+});
+
+test('dev --no-watch previews one NetbaUI build', async () => {
+  await session(['dev','--no-watch'], async ({cwd,waitFor}) => {
+    const url=await waitFor(preview);
+    const before=await page(url);
+    writeFileSync(join(cwd,'src/pages/index.html'),'<p>Unpublished</p>');
+    await delay(600);
+    assert.equal(await page(url),before);
+  });
+});

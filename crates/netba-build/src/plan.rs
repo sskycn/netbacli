@@ -125,7 +125,7 @@ pub(crate) fn unique(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn default_name(root: &Path) -> String {
+pub(crate) fn default_name(root: &Path) -> String {
     root.file_name()
         .and_then(|s| s.to_str())
         .filter(|s| component(s).is_ok())
@@ -142,7 +142,7 @@ fn archive(value: Archive, target: &str, ui: bool) -> Archive {
     }
 }
 
-fn expand(
+pub(crate) fn expand(
     root: &Path,
     cfg: &Config,
     options: &Options,

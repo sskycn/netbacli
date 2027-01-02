@@ -79,32 +79,10 @@ pub(super) fn prepare(
         crate::files::relative(&directory)?;
         Payload::Static { directory }
     };
-    let locked = |files: &&[&str]| files.iter().any(|s| root.join(s).is_file());
-    let manager = if let Some(tool) = settings
-        .package_manager
-        .as_deref()
-        .or(package.package_manager.as_deref())
-    {
-        tool.split('@').next().unwrap()
-    } else {
-        let tools: Vec<_> = MANAGERS
-            .iter()
-            .filter(|(_, files)| locked(files))
-            .map(|(name, _)| *name)
-            .collect();
-        match tools.as_slice() {
-            [] => "npm",
-            [name] => name,
-            _ => return Err("Conflicting lockfiles. Set node.packageManager".into()),
-        }
-    };
-    let (_, files) = MANAGERS
-        .iter()
-        .find(|(name, _)| manager == *name)
-        .ok_or("Expected npm, pnpm, yarn or bun")?;
+    let (manager, files) = manager(root, settings, package.package_manager.as_deref())?;
     let mut steps = vec![];
     if install {
-        if !locked(files) {
+        if !locked(root, files) {
             return Err(format!("--install requires a {manager} lockfile").into());
         }
         let args: &[&str] = match manager {
@@ -122,27 +100,7 @@ pub(super) fn prepare(
         steps.push(Step::new(manager, args));
     }
     for script in test.then_some("test").into_iter().chain(script) {
-        if script.is_empty()
-            || !script
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b":_./-".contains(&b))
-            || script.starts_with('-')
-            || !package.scripts.contains_key(script)
-        {
-            return Err(format!("Expected package.json script: {script}").into());
-        }
-        let mut run = Step::new(manager, &["run", script]);
-        if manager == "pnpm" {
-            // Keep installs in the explicit, locked --install step. Some pnpm
-            // versions otherwise auto-install before even running a script.
-            for key in [
-                "pnpm_config_verify_deps_before_run",
-                "npm_config_verify_deps_before_run",
-            ] {
-                run.env.insert(key.into(), "false".into());
-            }
-        }
-        steps.push(run);
+        steps.push(script_step(&package.scripts, manager, script)?);
     }
     let name = package
         .name
@@ -153,5 +111,109 @@ pub(super) fn prepare(
             version: package.version,
         },
         Build { steps, payload },
+    ))
+}
+
+fn locked(root: &Path, files: &[&str]) -> bool {
+    files.iter().any(|s| root.join(s).is_file())
+}
+
+fn manager(
+    root: &Path,
+    settings: &crate::config::Node,
+    package_manager: Option<&str>,
+) -> Result<(&'static str, &'static [&'static str])> {
+    let manager = if let Some(tool) = settings.package_manager.as_deref().or(package_manager) {
+        tool.split('@').next().unwrap()
+    } else {
+        let tools: Vec<_> = MANAGERS
+            .iter()
+            .filter(|(_, files)| locked(root, files))
+            .map(|(name, _)| *name)
+            .collect();
+        match tools.as_slice() {
+            [] => "npm",
+            [name] => name,
+            _ => return Err("Conflicting lockfiles. Set node.packageManager".into()),
+        }
+    };
+
+    MANAGERS
+        .into_iter()
+        .find(|(name, _)| *name == manager)
+        .ok_or_else(|| "Expected npm, pnpm, yarn or bun".into())
+}
+
+fn script_step(scripts: &BTreeMap<String, String>, manager: &str, script: &str) -> Result<Step> {
+    if script.is_empty()
+        || !script
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":_./-".contains(&b))
+        || script.starts_with('-')
+        || !scripts.contains_key(script)
+    {
+        return Err(format!("Expected package.json script: {script}").into());
+    }
+    let mut run = Step::new(manager, &["run", script]);
+    if manager == "pnpm" {
+        // Keep installs in the explicit, locked --install step. Some pnpm
+        // versions otherwise auto-install before even running a script.
+        for key in [
+            "pnpm_config_verify_deps_before_run",
+            "npm_config_verify_deps_before_run",
+        ] {
+            run.env.insert(key.into(), "false".into());
+        }
+    }
+
+    Ok(run)
+}
+
+pub(crate) fn development(
+    root: &Path,
+    cfg: &Config,
+    script: Option<&str>,
+) -> Result<(Option<String>, Step, Option<String>)> {
+    let package: Package = serde_json::from_slice(&fs::read(root.join("package.json"))?)?;
+    let defaults = Default::default();
+    let settings = cfg.node.as_ref().unwrap_or(&defaults);
+    let name = package
+        .name
+        .map(|s| s.trim_start_matches('@').replace('/', "-"));
+    let script = script.or_else(|| {
+        ["dev", "start"]
+            .into_iter()
+            .find(|s| package.scripts.contains_key(*s))
+    });
+    if let Some(script) = script {
+        let (manager, _) = manager(root, settings, package.package_manager.as_deref())?;
+        let step = script_step(&package.scripts, manager, script)?;
+        return Ok((name, step, Some(package.scripts[script].clone())));
+    }
+    let entry = settings
+        .entry
+        .clone()
+        .or(package.main)
+        .or_else(|| {
+            ["server.js", "index.js", "index.mjs", "index.cjs"]
+                .into_iter()
+                .find(|s| root.join(s).is_file())
+                .map(PathBuf::from)
+        })
+        .ok_or("Expected package.json dev or start script, or a JavaScript entry")?;
+    if !matches!(
+        entry.extension().and_then(|s| s.to_str()),
+        Some("js" | "cjs" | "mjs")
+    ) || !crate::checked(root, &entry)?.is_file()
+    {
+        return Err("Use a dev script for TypeScript or provide a runnable JS entry".into());
+    }
+    Ok((
+        name,
+        Step::new(
+            "node",
+            &["--", entry.to_str().ok_or("Expected UTF-8 entry")?],
+        ),
+        None,
     ))
 }

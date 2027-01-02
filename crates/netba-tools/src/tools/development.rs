@@ -63,9 +63,39 @@ impl<T: Send + 'static> Development<T> {
     }
     pub fn run(
         self,
+        handle: impl FnMut(Event<'_, T>, &mut Project, Option<&Preview>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.run_with_watch(true, handle)
+    }
+
+    pub fn run_with_watch(
+        mut self,
+        watch: bool,
         mut handle: impl FnMut(Event<'_, T>, &mut Project, Option<&Preview>) -> Result<(), String>,
     ) -> Result<(), String> {
         let preview = self.preview.as_ref();
+        if !watch {
+            let server = preview.ok_or("Expected a preview server")?;
+            handle(Event::Ready, &mut self.project, preview)?;
+            let report = self
+                .project
+                .build(netbaui_compiler::BuildRequest::Full)
+                .map_err(|e| e.to_string())?;
+            if let Some(url) = server.published(&self.project.config(), &report.manifest) {
+                handle(Event::Preview(url), &mut self.project, preview)?;
+            }
+            handle(Event::Built(Ok(&report)), &mut self.project, preview)?;
+            while let Ok(message) = self.rx.recv() {
+                match message {
+                    Message::Stop => break,
+                    Message::Request(call) => {
+                        handle(Event::Request(call), &mut self.project, preview)?
+                    }
+                    Message::Source(_) => (),
+                }
+            }
+            return Ok(());
+        }
         dev_support::run(self.project, preview, self.tx, self.rx, |event, project| {
             handle(event, project, preview)
         })

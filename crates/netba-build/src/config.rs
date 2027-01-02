@@ -58,6 +58,8 @@ pub(crate) struct Settings {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Config {
+    // Owned by the development engine. Build and release never execute dev scripts.
+    pub dev: Option<serde_json::Value>,
     pub build: Option<Settings>,
     pub schema_version: Option<u32>,
     pub path: Option<PathBuf>,

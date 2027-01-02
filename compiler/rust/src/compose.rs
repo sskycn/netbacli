@@ -152,15 +152,36 @@ impl Composer<'_> {
     fn read(&self, path: &Path, name: &str, at: &Location) -> CompileResult<Rc<str>> {
         let file = self.cache.root.join(path);
         let missing = || at.error("NB2001", format!("Missing local file {name}"));
-        let canonical = fs::canonicalize(&file).map_err(|_| missing())?;
-        let info = fs::metadata(&canonical).map_err(|_| missing())?;
-        if canonical != file || !info.is_file() {
-            return Err(at.error("NB2003", "Use a regular file inside src without symlinks"));
+        use std::io::Read;
+        // Reuse the project's single-walk regular-file check when available.
+        // Other builds and unsupported filesystems retain canonical path checks.
+        #[cfg(all(feature = "project", any(target_os = "macos", target_os = "linux")))]
+        let opened = crate::project::paths::try_open_regular(&file);
+        #[cfg(not(all(feature = "project", any(target_os = "macos", target_os = "linux"))))]
+        let opened = None;
+        let (input, info) = if let Some(opened) = opened {
+            opened
+        } else {
+            let canonical = fs::canonicalize(&file).map_err(|_| missing())?;
+            let info = fs::metadata(&canonical).map_err(|_| missing())?;
+            if canonical != file || !info.is_file() {
+                return Err(at.error("NB2003", "Use a regular file inside src without symlinks"));
+            }
+            (fs::File::open(file).map_err(|_| missing())?, info)
+        };
+        let max = self.options.max_bytes as u64;
+        let oversized = || at.error("NB2004", "Source exceeds byte limit");
+        if info.len() > max {
+            return Err(oversized());
         }
-        if info.len() > self.options.max_bytes as u64 {
-            return Err(at.error("NB2004", "Source exceeds byte limit"));
+        let mut bytes = Vec::with_capacity(info.len().min(64 * 1024) as usize);
+        input
+            .take(max.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| missing())?;
+        if bytes.len() > self.options.max_bytes {
+            return Err(oversized());
         }
-        let bytes = fs::read(file).map_err(|_| missing())?;
         Ok(Rc::from(String::from_utf8_lossy(&bytes).as_ref()))
     }
 
@@ -192,8 +213,8 @@ impl Composer<'_> {
         }
         let cached = self.cache.nodes.get(path);
         let input = match (source, cached) {
-            (Some(text), _) => Rc::from(text),
             (_, Some(node)) => node.at.origin.input.clone(),
+            (Some(text), _) => Rc::from(text),
             _ => self.read(path, &name, at)?,
         };
         #[cfg(feature = "project")]

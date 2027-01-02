@@ -1180,3 +1180,102 @@ fn broad_layout_edit_preserves_concurrent_edits_and_rolls_back_publication() {
         }
     }
 }
+
+#[test]
+fn large_retained_replacements_report_the_first_conflict_before_staging_and_retry() {
+    let (dir, options) = fixture();
+    let root = dir.path();
+    for i in 0..260 {
+        put(
+            root,
+            &format!("src/pages/p{i:03}.html"),
+            r#"<nb-include src="../parts/nav.html"></nb-include>"#,
+        );
+    }
+    let mut project = Project::open(options).unwrap();
+    project.build(Full).unwrap();
+    let first = root.join("dist/p005.html");
+    let later = root.join("dist/p251.html");
+    let old = fs::read(&first).unwrap();
+    let state = root.join(".dist.netbaui-state.json");
+    let before = fs::read(&state).unwrap();
+    put(root, "src/parts/nav.html", "<p>updated</p>");
+    fs::write(&first, b"external").unwrap();
+    fs::write(&later, b"another edit").unwrap();
+    let failure = project
+        .build(Changed(vec!["parts/nav.html".into()]))
+        .unwrap_err();
+    assert_eq!(failure.code, "NB5001");
+    assert!(failure.message.contains("p005.html"), "{failure}");
+    assert_eq!(fs::read(&state).unwrap(), before);
+    assert_eq!(fs::read(root.join("dist/p000.html")).unwrap(), old);
+    assert_eq!(fs::read(&later).unwrap(), b"another edit");
+    fs::remove_file(&later).unwrap();
+    fs::create_dir(&later).unwrap();
+    let failure = project.build(Changed(vec![])).unwrap_err();
+    assert!(failure.message.contains("p005.html"), "{failure}");
+    fs::remove_dir(&later).unwrap();
+    fs::write(&first, &old).unwrap();
+    fs::write(&later, &old).unwrap();
+    project.build(Changed(vec![])).unwrap();
+    for path in [first, later] {
+        assert!(fs::read_to_string(path).unwrap().contains("updated"));
+    }
+}
+
+#[test]
+fn template_reads_enforce_source_limits_and_reject_links() {
+    use netbaui_compiler::{HtmlOptions, compile_html};
+    let temp = tempfile::tempdir().unwrap();
+    let options = HtmlOptions {
+        cwd: temp.path().into(),
+        max_bytes: 128,
+        ..Default::default()
+    };
+    let source = r#"<nb-include src="part.html"></nb-include>"#;
+    put(temp.path(), "part.html", &"x".repeat(128 - source.len()));
+    compile_html(source, &options).unwrap();
+    put(temp.path(), "part.html", &"x".repeat(129));
+    assert_eq!(compile_html(source, &options).unwrap_err().code, "NB2004");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("part.html", temp.path().join("link.html")).unwrap();
+        let linked = source.replace("part.html", "link.html");
+        assert_eq!(compile_html(&linked, &options).unwrap_err().code, "NB2003");
+    }
+}
+
+#[test]
+fn large_build_stops_read_ahead_on_error_and_preserves_mixed_inputs() {
+    let (dir, options) = fixture();
+    let root = dir.path();
+    for i in 0..256 {
+        put(
+            root,
+            &format!("src/pages/z{i:03}.html"),
+            &format!("<p>page {i}</p>"),
+        );
+    }
+    put(
+        root,
+        "src/pages/first.html",
+        r#"<nb-include src="missing.html"></nb-include>"#,
+    );
+    let mut project = Project::open(options).unwrap();
+    let err = project.build(Full).unwrap_err();
+    assert_eq!(err.code, "NB2001");
+    assert!(!root.join("dist").exists());
+    let large = "abc".repeat(24 * 1024);
+    put(root, "src/pages/first.html", &large);
+    put(
+        root,
+        "src/pages/report.nbhtml",
+        "---\nrender: ssg\nmodel: ../data/items.json\n---\n<!doctype html><html><head><title>Items</title></head><body><p>@Model.title</p></body></html>",
+    );
+    put(root, "src/data/items.json", r#"{"title":"from model"}"#);
+    project.build(Full).unwrap();
+    let read = |name: &str| fs::read_to_string(root.join("dist").join(name)).unwrap();
+    assert!(read("first.html").contains(&large));
+    assert!(read("report.html").contains("from model"));
+    assert!(read("z255.html").contains("page 255"));
+}

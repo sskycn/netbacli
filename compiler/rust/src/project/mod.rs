@@ -16,6 +16,7 @@ mod config;
 mod constants;
 mod controllers;
 mod distribution;
+mod entries;
 mod verify;
 pub use distribution::{build_distribution, runtime_assets};
 mod graph;
@@ -501,13 +502,14 @@ impl Project {
         entries: &IndexMap<String, String>,
         entry: &str,
         dest: &str,
+        source: Option<&str>,
         templates: &mut compose::Templates,
         resources: &mut assets::Resources<'_>,
     ) -> CompileResult<BuiltPage> {
         let cfg = &self.config;
         let settings = cfg.html(entry);
         let mut deps = HashSet::new();
-        let mut root = templates.compose(None, &settings, Some(&mut deps))?;
+        let mut root = templates.compose(source, &settings, Some(&mut deps))?;
         let mut source = templates.template.take();
         if let Some(template) = &mut source {
             template.configure(cfg, entry, &mut root)?;
@@ -729,7 +731,12 @@ impl Project {
         let mut rebuilt = vec![];
         next.pages.reserve(entries.len());
         let mut sheets = IndexMap::<String, (styles::Selection, Option<BTreeSet<String>>)>::new();
-        for (entry, dest) in &entries {
+        let rebuild_all = entries.len() >= 256
+            && (self.full
+                || entries
+                    .keys()
+                    .all(|entry| self.graph.reusable(entry).is_none()));
+        entries::visit(&entries, cfg, rebuild_all, |entry, dest, source| {
             // Navigation links affect validation after a removal, not after a body edit.
             let old = self.graph.reusable(entry).filter(|p| {
                 !self.full
@@ -743,7 +750,14 @@ impl Project {
             let built = if let Some(old) = old {
                 old.clone()
             } else {
-                Rc::new(self.compile_page(&entries, entry, dest, &mut templates, &mut resources)?)
+                Rc::new(self.compile_page(
+                    &entries,
+                    entry,
+                    dest,
+                    source,
+                    &mut templates,
+                    &mut resources,
+                )?)
             };
             for (name, file) in &built.assets.files {
                 if let Some(prev) = files.get(name) {
@@ -790,7 +804,8 @@ impl Project {
             }
             warnings.extend(built.warnings.iter().cloned());
             next.pages.insert(entry.clone(), built);
-        }
+            Ok(())
+        })?;
         next.inputs = templates.inputs.take();
         drop(templates);
         drop(resources);

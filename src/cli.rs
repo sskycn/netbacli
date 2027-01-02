@@ -23,6 +23,11 @@ fn takes_value(flag: &str) -> bool {
         flag,
         "--ui-root"
             | "--config"
+            | "--project"
+            | "--release-config"
+            | "--type"
+            | "--release-version"
+            | "--archive"
             | "--output"
             | "-o"
             | "--src"

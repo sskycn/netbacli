@@ -6,7 +6,7 @@ Use `netba` to create, preview, build, check and publish NetbaUI applications. T
 
 ## Install and run
 
-Choose the archive for your OS and CPU. Verify its adjacent SHA-256 checksum, extract to a new directory and add that directory to PATH. Keep `netba` (`netba.exe` on Windows), `manifest.json` and `ui/` together. No checkout, Node.js, Rust installation or online service is required for local development. Network imports and remote deployments require connectivity.
+Choose the archive for your OS and CPU. Verify its adjacent SHA-256 checksum, extract to a new directory and add that directory to PATH. Keep `netba` (`netba.exe` on Windows), `manifest.json` and `ui/` together. No checkout, Node.js, Rust installation or online service is required for local UI development. Network imports and remote deployments require connectivity.
 
 ```sh
 netba doctor
@@ -29,9 +29,18 @@ Serve the public static output with any ordinary web server. Keep private SSR se
 
 For visual editing, install the matching [Netba Studio](https://github.com/sskycn/netbastudio) host beside the executable or set `NETBA_STUDIO_BIN` to its absolute path. Run `netba studio` in a trusted project. Editor and application previews have separate origins.
 
+## Local releases
+
+Run these commands in a trusted Rust, Go, JavaScript, TypeScript or NetbaUI project. Install the corresponding toolchain for external projects. See [release configuration and outputs](docs/release.md).
+
+```sh
+netba release --check
+netba release
+```
+
 ## Build and verify
 
-Use Rust 1.100.0, Node.js 22 or 24 with the built-in `node:sqlite` enabled, and tar. The initial build fetches dependencies from the Cargo lockfile. Packaging and tests use Node built-ins. From this repository run
+Use Rust 1.100.0, Node.js 22 or 24 with the built-in `node:sqlite` enabled, and tar. The initial build fetches dependencies from the Cargo lockfile. Release integration tests also use Git and npm or pnpm. Install Go 1.22+ to exercise the Go executable test. From this repository run
 
 ```sh
 cargo fmt --all --check

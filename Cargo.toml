@@ -1,5 +1,5 @@
 [workspace]
-members = ["compiler/rust", "compiler/rust/encoding", "crates/netba-tools", "crates/netba-manager", "crates/netba-lock"]
+members = ["compiler/rust", "compiler/rust/encoding", "crates/netba-tools", "crates/netba-manager", "crates/netba-lock", "crates/netba-release"]
 resolver = "3"
 
 [package]
@@ -15,6 +15,7 @@ name = "netba"
 path = "src/main.rs"
 
 [dependencies]
+netba-release = { path = "crates/netba-release" }
 ctrlc = { version = "3.5", features = ["termination"] }
 netba-tools = { path = "crates/netba-tools" }
 netba-manager = { path = "crates/netba-manager" }

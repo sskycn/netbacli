@@ -1240,3 +1240,16 @@ fn service_terminator_preserves_all_forwarded_flags() {
         assert_eq!(kit.run(&args), format!("--json\n{}\n", extra.join("\n")));
     }
 }
+
+#[test]
+fn automatic_release_uses_the_ui_adapter_without_external_tools() {
+    let kit = Kit::new();
+    kit.run(&["init", "demo"]);
+    let info = kit.json(&["release", "--project", "demo", "--check", "--json"], 0);
+    assert_eq!(info["type"], "netbaui");
+    assert!(!kit.file("demo/releases").exists());
+    kit.run(&["release", "--project", "demo", "--release-version=1.0.0"]);
+    kit.run(&["serve", "--out-dir", "demo/releases/v1.0.0", "--check"]);
+    kit.run(&["release", "site", "--config", "demo/netbaui.config.json"]);
+    assert!(kit.file("demo/site/netbaui-manifest.json").is_file());
+}

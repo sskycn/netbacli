@@ -2,7 +2,7 @@
 
 [English](README.md) · [命令手册](docs/commands.zh-CN.md) · [架构](docs/design.zh-CN.md) · [审核清单与迁移](docs/migration.zh-CN.md) · [基准测试](docs/compiler-benchmark.zh-CN.md) · [优化方案](docs/optimization.zh-CN.md)
 
-一个 `netba` 命令提供前端开发工具和本地产品管理。Rust Workspace 独立构建，无需 NetbaUI 或 NetbaStudio 源码。安装包包含 netba、ui/ 和 manifest.json。运行时无需 Node.js、Rust 或网络连接。访问外部 API 和远程部署需要相应连接。
+一个 `netba` 命令提供前端开发工具和本地产品管理。Rust Workspace 独立构建，无需 NetbaUI 或 NetbaStudio 源码。安装包包含 netba、ui/ 和 manifest.json。本地 UI 开发无需 Node.js、Rust 或网络连接。访问外部 API 和远程部署需要相应连接。
 
 ## 快速开始
 
@@ -27,10 +27,18 @@ netba package release-v1
 
 `dev` 监听源码，`serve` 使用已发布的产物；`package` 创建独立的发布目录。服务端渲染使用 `netba ui serve --ssr netbaui.ssr.json`，详细参数见 `netba ui serve --help`。使用静态服务器部署时，只提供公开应用文件，保留 SSR 配置和私有构建信息在站点目录之外。
 
+## 多语言发布
+
+在可信的 Rust、Go、JavaScript、TypeScript 或 NetbaUI 项目中执行以下命令。外部项目需安装对应工具链。详见[发布配置与产物](docs/release.zh-CN.md)。
+
+```sh
+netba release --check
+netba release
+```
 
 ## 构建和验证
 
-使用 Rust 1.100.0、启用了内置 `node:sqlite` 的 Node.js 22 或 24，以及 tar。首次构建需下载 Cargo.lock 中的依赖。Node 仅用于打包和测试。单独使用 `cargo build` 生成的程序时，通过 `--ui-root` 指定匹配的运行库。
+使用 Rust 1.100.0、启用了内置 `node:sqlite` 的 Node.js 22 或 24，以及 tar。首次构建需下载 Cargo.lock 中的依赖。发布集成测试还需 Git 和 npm 或 pnpm。安装 Go 1.22 及以上版本可运行 Go 可执行文件测试。单独使用 `cargo build` 生成的程序时，通过 `--ui-root` 指定匹配的运行库。
 
 ```sh
 cargo fmt --all --check

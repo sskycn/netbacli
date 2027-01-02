@@ -58,13 +58,7 @@ pub fn run(
             serve::run(options, native.ssr, check, json)?;
         }
         ["release", directory] => {
-            if settings.contains_key("outDir")
-                || settings.contains_key("host")
-                || settings.contains_key("port")
-                || settings.get("manifest").and_then(|v| v.as_bool()) == Some(false)
-            {
-                return Err("NB5002 release requires a new directory and a manifest, without listener options".into());
-            }
+            validate_release(&options)?;
             netba_tools::check_ui(&mut options)?;
             serve::publish(options, directory, native.ssr, json)?;
         }
@@ -81,4 +75,20 @@ pub fn run(
         _ => return Err(format!("NB5002 Unsupported {name} arguments\n{UI_HELP}")),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn validate_release(options: &ProjectOptions) -> Result<(), String> {
+    let settings = &options.overrides;
+    if options.output.is_some()
+        || settings.contains_key("outDir")
+        || settings.contains_key("host")
+        || settings.contains_key("port")
+        || settings.get("manifest").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return Err(
+            "NB5002 release requires a new directory and a manifest, without listener options"
+                .into(),
+        );
+    }
+    Ok(())
 }

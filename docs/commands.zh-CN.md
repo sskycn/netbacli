@@ -15,6 +15,7 @@
 | 更新内容 | `netba ui content [--write]` | 适用于 Studio 生成的内容站点，默认预览 |
 | 升级或恢复生成代码 | `netba ui upgrade [--rollback ID]` | 写入需要 `--write --expect HASH` |
 | 构建并校验应用 | `netba ui publish --json` | 可写入受管内容并深度校验 |
+| [多语言本地发布](release.zh-CN.md) | `netba release [目录]` | 自动识别 Rust、Go、JS、TS 或 NetbaUI，使用 `--check` 查看计划 |
 | 创建独立发布目录 | `netba ui release releases/v1` | 父目录需存在，目标目录必须是新的 |
 | 验证或启动站点 | `netba ui serve`、`netba ui preview` | 两者等价，`--check` 只校验 |
 | 计划静态部署 | `netba ui deploy user@host:/srv/site --check --json` | 只计算清单，无 SSH 连接。去掉 `--check` 才会执行远端切换 |
@@ -74,7 +75,7 @@ netba ui upgrade --check --json
 | --- | --- |
 | `netba run --reload` | 等同于 `dev --reload`，启动应用预览 |
 | `netba generate openapi api.yaml` | 等同于 `openapi api.yaml`，默认预览计划 |
-| `netba package releases/v1` | 等同于 `release releases/v1`，生成可验证的新目录 |
+| `netba package releases/v1` | 等同于 `netba ui release releases/v1`，生成可验证的新目录 |
 | `netba clean --check --json` | 预览受管文件。去掉 `--check` 执行清理。保留未登记文件和状态账本，发现修改则拒绝清理 |
 | `netba doctor --json` | 检查运行库版本、导出和文件摘要，并检查显式指定或当前目录中的配置 |
 | `netba studio` | 等同于 `studio dev`，宿主查找顺序为绝对路径 NETBA_STUDIO_BIN、同目录程序、studio 产品登记 |

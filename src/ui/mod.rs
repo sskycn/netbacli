@@ -2,7 +2,7 @@
 //! session may open an editor. The editor runs in a separate process.
 mod analyze;
 mod embed;
-mod native;
+pub(crate) mod native;
 mod serve;
 
 use crate::cli::{self, Action};

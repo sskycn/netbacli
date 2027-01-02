@@ -2,18 +2,21 @@
 
 [简体中文](design.zh-CN.md) · [Source mapping](migration.md) · [Commands](commands.md)
 
-The Cargo workspace uses six packages. Related stages that exchange a mutable project graph stay in one crate. This keeps incremental invalidation, output ownership and diagnostic locations consistent across the CLI and editor.
+The Cargo workspace uses seven packages. Related stages that exchange a mutable project graph stay in one crate. This keeps incremental invalidation, output ownership and diagnostic locations consistent across the CLI and editor.
 
 | Package | Responsibilities | Dependencies inside the workspace |
 | --- | --- | --- |
-| netba-cli | netba process, options, output, signals, release server, deployment and editor launch | netba-tools, netba-compiler, netba-manager |
+| netba-cli | netba process, options, output, signals, release server, deployment and editor launch | netba-tools, netba-compiler, netba-manager, netba-release |
+| netba-release | Detection, release plans, native tools, streaming archives, digests and atomic installation | netba-lock |
 | netba-tools | Shared commands, project metadata, OpenAPI, templates, review, upgrades, history, publishing and runtime verification | netba-compiler, netba-lock |
 | netba-compiler | HTML components, SWC transforms, project configuration, dependency graph, cache, assets, CSS, JS, SSR plans, watch and preview | optional netbaui-encoding and netba-lock |
 | netbaui-encoding | Compression and wire encoding | none |
 | netba-manager | Product descriptor validation and local registration | netba-lock |
 | netba-lock | Shared and exclusive file locks, file identity checks | none |
 
-Publication acquires locks in order, starting with the workspace writer, then the draft index when needed, then the output directory. Product registration uses a separate lock. A one-shot build can verify a cache hit under a shared lock. On a miss it releases that lock before taking the exclusive lock and rechecking configuration, pages and the journal. `build_verified` keeps the reserved output locked through verification. `build_guarded` keeps the reservation until its project is dropped, so a caller can finish a source transaction. A retained project releases its reservation after each `build` attempt, including failures.
+[Local releases](release.md) plan one project and target at a time. Future project and platform scheduling can compose these plans. Rust, Go and Node modules define tool arguments and artifact sources. Execution stages files privately and hashes archives as they are written. The CLI adapts NetbaUI to its existing compiler checks. All providers share the final no-replace installation step.
+
+UI publication acquires locks in order, starting with the workspace writer, then the draft index when needed, then the output directory. Product registration uses a separate lock. A one-shot build can verify a cache hit under a shared lock. On a miss it releases that lock before taking the exclusive lock and rechecking configuration, pages and the journal. `build_verified` keeps the reserved output locked through verification. `build_guarded` keeps the reservation until its project is dropped, so a caller can finish a source transaction. A retained project releases its reservation after each `build` attempt, including failures.
 
 ## Hosts and results
 

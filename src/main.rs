@@ -22,6 +22,7 @@ mod cli;
 mod manager;
 mod openapi;
 mod output;
+mod release;
 mod studio;
 mod ui;
 
@@ -38,7 +39,8 @@ Usage: netba [ui | studio] <command> [options]
   clean [--check]        Retire unchanged managed outputs, or preview the plan
   generate | openapi     Generate or sync pages from OpenAPI
   content | upgrade      Review content or generator changes
-  package DIR | publish  Create a verified release or publish project outputs
+  release [DIR]          Release Rust, Go, JS, TS or NetbaUI projects
+  package DIR | publish  Package a NetbaUI site or publish project outputs
   doctor | version       Check local assets and configuration, or show versions
 
 Local product registrations
@@ -134,6 +136,9 @@ fn run(args: &[String], mut flags: cli::Globals) -> Result<ExitCode, String> {
             ui::run(Group::Studio, &session, flags)
         }
         Some("studio") => ui::run(Group::Studio, &args[1..], flags),
+        _ if cli::command_index(args).is_some_and(|i| args[i] == "release") => {
+            release::run(args, flags)
+        }
         _ => ui::run(Group::Shortcut, args, flags),
     }
 }

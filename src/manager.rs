@@ -7,7 +7,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
-pub fn registry() -> io::Result<Registry> {
+pub fn home() -> io::Result<PathBuf> {
     let home = env::var_os("NETBA_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -16,7 +16,11 @@ pub fn registry() -> io::Result<Registry> {
         })
         .filter(|p| p.is_absolute())
         .ok_or_else(|| io::Error::other("Set NETBA_HOME to an absolute directory"))?;
-    Ok(Registry(home.join("products")))
+    Ok(home)
+}
+
+pub fn registry() -> io::Result<Registry> {
+    Ok(Registry(home()?.join("products")))
 }
 
 pub fn registered_command(name: &str) -> bool {

@@ -38,7 +38,7 @@ const HELP: &str = "Netba CLI · development tools for Netba projects
 Usage: netba [ui | studio] <command> [options]
 
   new | init [DIR]       Create a project (--template minimal|shell|admin|workshop)
-  dev                    Develop one project or a workspace with an HTTP/WebSocket gateway
+  dev                    Develop projects, manage sessions, inspect status and logs
   run | watch            Preview NetbaUI, or rebuild on edits without a listener
   build                  Build Rust, Go, JS, TS or NetbaUI projects
     --target OS-ARCH,... --jobs N --only NAME,... --debug | --release

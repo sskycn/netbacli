@@ -1,5 +1,9 @@
 //! A host-local development plan. The CLI owns signals, output and the
 //! embedded UI adapter. Each external service owns its own supervisor.
+mod control;
+#[cfg(unix)]
+pub use control::detach;
+pub use control::{Controller, LogSink};
 mod engine;
 mod gateway;
 mod health;
@@ -68,6 +72,7 @@ pub struct Plan {
     ignore: Vec<String>,
     filter: Option<watch::Filter>,
     service: lifecycle::Service,
+    log: Option<LogSink>,
 }
 
 // Avoid a second file watcher around common framework development servers.
@@ -217,6 +222,7 @@ impl Options {
             host,
             port,
             service,
+            log: None,
             mode,
             debounce,
             patterns: settings.watch,

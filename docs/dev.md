@@ -14,6 +14,49 @@ netba dev --type rust --bin api --debounce 250
 netba dev --type netbaui --reload
 ```
 
+## Background sessions and service controls
+
+`netba dev` runs in the foreground by default. Start a managed workspace in one terminal and inspect or control it from another. The examples assume members named `web` and `api`. Ctrl+C ends a status or log viewer while background services continue running.
+
+```sh
+netba dev -d --wait
+netba dev list
+netba dev status
+netba dev status api --watch
+netba dev logs --tail 100
+netba dev logs api -f
+netba dev stop api
+netba dev start api
+netba dev restart web
+netba dev stop
+```
+
+### Launch and discovery
+
+- `netba dev -d`, `netba dev --background` and `netba dev start` without a service name are equivalent. Combine them with launch options such as `--project`, `--only`, `--jobs` and `--reload`. Run `--check` and `--doctor` separately in the foreground.
+- The canonical project root identifies the default session. In another directory use `netba dev status --project ./path/to/project`. Alternatively, name a session with `netba dev -d --session demo`, then run `netba dev status --session demo` or `netba dev stop --session demo` from anywhere. Names allow up to 64 bytes of lowercase ASCII letters, digits, dots, underscores, plus signs and hyphens. Do not start with a dot or hyphen or end with a dot. Concurrent sessions need distinct listening ports.
+- `list` shows active sessions. `list --all` includes stopped sessions. Each name retains the latest run's state and logs. A second launch of the same session fails. Management commands use session records, so a broken manifest does not prevent shutdown.
+- By default the launcher returns after the owner starts and port preflight completes. Services may still be compiling. `--wait` or workspace `dev.wait: true` waits for all members to be ready together. Compilation errors or retry exhaustion during this wait stop the new session and return an error. After 120 seconds the launcher reports pending startup and how to inspect it. Background startup can continue. Specify a port for standalone external services with `--wait`.
+
+### Status, logs and actions
+
+| Command | Behavior |
+| --- | --- |
+| `dev status [SERVICE] [--watch]` | Show session, gateway, type, state, PID, port, restart count and last error. `--watch` emits changed snapshots. Use `status` to find a standalone service's name |
+| `dev logs [SERVICE] [--tail N] [-f]` | Read the last 100 records by default, merging lifecycle events, compiler and application output. Follow with `--follow` or `-f`. Use `--tail 0 -f` for new records only |
+| `dev stop SERVICE` | Stop the process tree, compilation, probes and watches. Its gateway routes return 503. Running consumers stay up. Editing files cannot revive a manually stopped service |
+| `dev start SERVICE` | Start a stopped member and restore missing dependencies. Leave active members running |
+| `dev restart SERVICE` | Stop and relaunch the named service. Start and restart acknowledge the request. Check readiness with `status --watch` |
+| `dev stop` | Stop the whole session and wait for the owner to release the gateway, children and session lock |
+
+Only services selected at launch can be controlled. Stop and relaunch the session to change membership, launch settings or routes. A background service that exhausts retries enters `failed` while other services and controls remain available. Fix the problem and use `restart` to recover. The owner stays available even when every member has stopped, until `dev stop`.
+
+Management supports `--json`. `list` emits an array. The `services` object in `status` is keyed by name and includes `ready`, `probe`, `dependsOn`, `since` and `lastError`. `status --watch` and `logs` emit JSON Lines. Each log record has `run`, `seq`, `time`, `service`, `stream` and `message`. Times are Unix milliseconds. Both viewers exit when the current run ends.
+
+### Storage and limits
+
+Each background session has one owner process. Control requests use local files with no management port. State and logs live under `NETBA_HOME/dev`, defaulting to `$HOME/.netba/dev`. On Unix the session directories must be private (0700). Logs retain two segments of up to 2 MiB each, splitting long output at about 16 KiB. Background logs are line-oriented. Applications may need to flush buffered output for immediate display. Heavy output can overwrite older records. Protect this directory as application logs may contain sensitive information. Use `dev stop` for normal shutdown. Force-killing the owner can leave children behind. The CLI never signals stale PIDs.
+
 ## Run a frontend and backend together
 
 Define `projects` in the workspace root's `netba.json`. Give each member its own directory. This example assumes a `dev` script in `web/package.json` and a Go service in `api/` that listens on `HOST` and `PORT`.
@@ -119,7 +162,7 @@ netba dev --no-restart
 - `--ready-timeout MS` overrides member and root `dev.readyTimeoutMs` (1–3600000, default 30000). The deadline starts with each new process and covers probes only. Dependency waits and compilation are separate. Each probe is limited by both `timeoutMs` (1–60000, default 1000) and the remaining startup time. During startup the interval between attempts is capped at 100 ms.
 - Once ready, checks run every `intervalMs` (50–60000, default 1000). After `failures` consecutive failures (1–100, default 3), Netba stops the process tree. Success clears the failure count. A readiness timeout, sustained unhealthy status or nonzero exit triggers a retry. A clean exit also triggers a retry for a required dependency, a probed service or a member running under workspace `--wait`.
 - External workspace services use `dev.restart` by default. Member policy objects replace the root policy. Omitted fields take the defaults shown above. Single projects opt in with `dev.restart`, `dev.health` or `--wait`. `maxRetries` counts additional launches (0–100). Delays double from `delayMs` up to `maxDelayMs` (1–60000 ms). The budget resets after `resetAfterMs` of ready uptime (1000–3600000) or a successful source update.
-- `unhealthy`, `retrying` and `failed` report probe failure, retry number and delay, and exhaustion. Exhaustion stops the session with a nonzero exit code. `--no-restart` sets retries to zero and keeps file watching. `--no-watch` leaves failure recovery enabled. Rust and Go reuse the staged executable on retries. Missing tools and spawn errors fail immediately. In watch mode compiler errors wait for another edit.
+- `unhealthy`, `retrying` and `failed` report probe failure, retry number and delay, and exhaustion. In the foreground, exhaustion stops the session with a nonzero exit code. An established background session keeps the other members running. `--no-restart` sets retries to zero and keeps file watching. `--no-watch` leaves failure recovery enabled. Rust and Go reuse the staged executable on retries. Missing tools and spawn errors fail immediately. In watch mode compiler errors wait for another edit.
 
 ## Detection and startup
 

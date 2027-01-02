@@ -14,6 +14,49 @@ netba dev --type rust --bin api --debounce 250
 netba dev --type netbaui --reload
 ```
 
+## 后台会话与服务控制
+
+`netba dev` 默认在前台运行。对前后端工作区，可以在一个终端启动后台会话，再到其他终端查看状态或控制服务。以下命令假设工作区包含 `web` 和 `api`。用 Ctrl+C 结束状态监控或日志跟随，后台服务继续运行。
+
+```sh
+netba dev -d --wait
+netba dev list
+netba dev status
+netba dev status api --watch
+netba dev logs --tail 100
+netba dev logs api -f
+netba dev stop api
+netba dev start api
+netba dev restart web
+netba dev stop
+```
+
+### 启动与定位
+
+- `netba dev -d`、`netba dev --background` 和不带服务名的 `netba dev start` 等价。可组合 `--project`、`--only`、`--jobs`、`--reload` 等启动参数。`--check` 和 `--doctor` 只用于前台检查。
+- 默认按项目根目录的规范路径定位会话。在其他目录使用 `netba dev status --project ./path/to/project`。也可以用 `netba dev -d --session demo` 指定名称，之后从任意目录执行 `netba dev status --session demo` 或 `netba dev stop --session demo`。会话名最多 64 字节，可包含小写英文字母、数字、点、下划线、加号和连字符，不能以点或连字符开头，不能以点结尾。不同会话需要独立的监听端口。
+- `list` 列出运行中的会话，`list --all` 包含已停止会话。每个名称保留最近一次运行的状态和日志。同一个会话不能重复启动。管理命令直接访问会话记录，配置文件改坏后仍可停止会话。
+- 默认在后台管理进程启动、端口预检完成后返回，服务可能仍在编译。`--wait` 或工作区 `dev.wait: true` 等到所有成员首次同时就绪。等待期间出现编译错误或重试耗尽，会关闭新会话并报错。启动命令最多等待 120 秒，超过后会提示如何查询，后台启动仍可继续。单项目使用 `--wait` 时请为外部服务指定端口。
+
+### 状态、日志与操作
+
+| 命令 | 行为 |
+| --- | --- |
+| `dev status [服务名] [--watch]` | 查看会话、网关、类型、状态、PID、端口、重启次数和最近错误。`--watch` 持续输出发生变化的快照。单项目服务名可从 `status` 获取 |
+| `dev logs [服务名] [--tail N] [-f]` | 默认最近 100 条，合并生命周期事件、编译器和应用输出。`--follow` 或 `-f` 持续跟随，`--tail 0 -f` 只看新记录 |
+| `dev stop 服务名` | 停止该服务的进程树、编译、探针和监听。网关对该服务返回 503。已运行的下游继续运行，源码变更不会自动拉起手动停止的服务 |
+| `dev start 服务名` | 启动已停止的服务，恢复所需的依赖，保留正在运行的成员 |
+| `dev restart 服务名` | 停止后重新启动指定服务。启动和重启命令确认控制请求已接收，用 `status --watch` 查看就绪结果 |
+| `dev stop` | 停止整个会话，等待管理进程释放网关、子进程和会话锁 |
+
+只可操作当前会话选中的服务。修改成员列表、启动配置或网关路由后，停止会话并重新启动。后台服务重试耗尽时只将故障成员标为 `failed`，保留其他服务和控制能力。修复后用 `restart` 恢复。即使所有成员都已停止，管理进程仍会保留，直至执行 `dev stop`。
+
+管理命令支持 `--json`。`list` 输出数组，`status` 的 `services` 按成员名索引，包含 `ready`、`probe`、`dependsOn`、`since`、`lastError` 等字段。`status --watch` 和 `logs` 输出 JSON Lines。每条日志带 `run`、`seq`、`time`、`service`、`stream` 和 `message`。时间为 Unix 毫秒。日志跟随和状态监控在当前会话结束后退出。
+
+### 存储与边界
+
+每个后台会话使用一个独立的管理进程，控制请求只通过本机文件交换，不监听管理端口。状态和日志保存在 `NETBA_HOME/dev`，默认 `$HOME/.netba/dev`。在 Unix 上，会话目录要求私有权限 `0700`。日志每段最多 2 MiB，保留当前段与上一段，超长输出按约 16 KiB 分段。后台日志按行收集，应用自身的缓冲可能延迟输出，需要即时查看时请主动刷新输出流。高流量时较旧记录可能被覆盖。应用输出可能包含敏感信息，请妥善保护该目录。优先使用 `dev stop` 结束会话。强制杀死管理进程可能留下子进程，CLI 不会根据过期 PID 发信号。
+
 ## 前后端联合开发
 
 在工作区根目录的 `netba.json` 配置 `projects`，每个成员使用独立目录。以下示例假设 `web/package.json` 有 `dev` 脚本，`api/` 是 Go 服务，监听 `HOST` 和 `PORT` 指定的地址。
@@ -110,7 +153,7 @@ netba dev --no-restart
 - `dev.dependsOn` 接受工作区成员名数组。`--only`、`--frontend`、`--backend` 自动带上直接和间接依赖。排除必需成员、引用未知成员、重复依赖或形成环都会在启动前报错。成员外层的 `dependsOn` 只定义构建顺序。
 - 各成员在自己的直接依赖全部就绪后启动。独立分支并行运行，等待期间不占用 `--jobs` 名额。`--check --json` 按声明顺序显示成员及从 0 开始的依赖层级 `level`。`--doctor` 和 `--check` 都不会发送健康检查请求。
 - 默认只对被依赖且有端口的外部服务自动启用 TCP 检查。其他外部服务可以显式设置 `dev.health`。无探针时，以进程启动为准。NetbaUI 在工作区中以首次构建并发布预览成功为准，使用内置监听，不接受成员级探针或重启配置。
-- `--wait` 或工作区根 `dev.wait: true` 为所有有端口的外部服务补上 TCP 检查，保留显式探针。无端口 worker 在进程启动后就绪。全部成员首次同时就绪时输出一次 `workspaceReady`，命令继续在前台运行。单项目也可用 `netba dev --wait --port 9000` 并等待 `ready`。
+- `--wait` 或工作区根 `dev.wait: true` 为所有有端口的外部服务补上 TCP 检查，保留显式探针。无端口 worker 在进程启动后就绪。全部成员首次同时就绪时产生一次 `workspaceReady` 事件。前台命令继续运行，后台启动命令返回会话状态。单项目也可用 `netba dev --wait --port 9000` 并等待 `ready`。
 - `--json` 下，`waiting` 表示等待依赖，`running` 和 `restarted` 表示进程已启动，`ready` 表示成员就绪。等待、重试和未就绪期间，网关对该成员的新请求返回 503。依赖故障不会强制重启已经运行的下游，下游下次启动时会重新等待。
 
 ### 探针和重试
@@ -119,7 +162,7 @@ netba dev --no-restart
 - `--ready-timeout MS` 覆盖成员和根 `dev.readyTimeoutMs`（1–3600000，默认 30000）。每次启动进程后重新计时，只限制探针等待，不含依赖等待和编译。单次检查受 `timeoutMs`（1–60000，默认 1000）和剩余就绪时间共同限制。初次未就绪时检查间隔上限为 100 毫秒。
 - 就绪后每隔 `intervalMs`（50–60000，默认 1000）检查。连续失败达到 `failures`（1–100，默认 3）时停止进程树。检查成功会清零连续失败次数。就绪超时、持续不健康和非零退出触发重试。被依赖、启用探针或工作区开启 `--wait` 的常驻服务正常退出也会重试。
 - 工作区外部服务默认启用 `dev.restart`。成员对象完整覆盖根策略，缺省字段使用上例默认值。单项目在配置 `dev.restart`、`dev.health` 或 `--wait` 时启用。`maxRetries` 为额外尝试次数（0–100）。等待时间从 `delayMs` 起逐次翻倍，到 `maxDelayMs` 封顶（1–60000 毫秒）。就绪后稳定运行 `resetAfterMs`（1000–3600000）或源码更新成功后重置预算。
-- `unhealthy`、`retrying`、`failed` 分别报告探针故障、重试次数与延迟、重试耗尽。耗尽后停止整个会话并以非零状态退出。`--no-restart` 等同于将重试次数设为 0，保留源码监听。`--no-watch` 不会关闭故障恢复。Rust 和 Go 故障重启复用已编译程序。缺少工具、无法启动命令等启动错误直接报错，监听模式下的编译错误等待下一次编辑。
+- `unhealthy`、`retrying`、`failed` 分别报告探针故障、重试次数与延迟、重试耗尽。前台耗尽后停止整个会话并以非零状态退出。已启动的后台会话保留其他成员。`--no-restart` 等同于将重试次数设为 0，保留源码监听。`--no-watch` 不会关闭故障恢复。Rust 和 Go 故障重启复用已编译程序。缺少工具、无法启动命令等启动错误直接报错，监听模式下的编译错误等待下一次编辑。
 
 ## 项目识别与启动
 

@@ -18,7 +18,7 @@ pub const HELP: &str = "Netba Studio · local development environment
   --ui-root DIR   Select matching NetbaUI runtime assets
   --help  --version";
 
-fn takes_value(flag: &str) -> bool {
+pub(crate) fn takes_value(flag: &str) -> bool {
     deploy::recognizes(flag)
         || matches!(
             flag,
@@ -27,6 +27,8 @@ fn takes_value(flag: &str) -> bool {
                 | "--project"
                 | "--bin"
                 | "--script"
+                | "--session"
+                | "--tail"
                 | "--debounce"
                 | "--ready-timeout"
                 | "--build-config"

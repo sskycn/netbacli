@@ -155,6 +155,26 @@ fn select(projects: Vec<Project>, selection: &Selection) -> Result<Vec<Entry>> {
 }
 
 impl Workspace {
+    /// Reuse service lifecycle controls for standalone projects without
+    /// applying workspace role, port, gateway or restart defaults.
+    pub fn single(mut plan: Plan, wait: bool) -> Self {
+        plan.service.required = wait;
+        let address = plan.service.probe.as_ref().map(|probe| probe.address);
+        Self {
+            members: vec![Member {
+                plan,
+                role: Role::Worker,
+                address,
+            }],
+            gateway: None,
+            jobs: 1,
+            wait,
+        }
+    }
+    pub fn wait_requested(&self) -> bool {
+        self.wait
+    }
+
     pub(crate) fn plan(
         opts: Options,
         selection: Selection,
@@ -334,8 +354,12 @@ impl Workspace {
         self,
         session: &Session,
         emit: impl Fn(Value) + Sync,
-        ui: impl Fn(&Plan, &dyn Fn()) -> Result<()> + Sync,
+        ui: impl Fn(&Plan, &dyn Fn(), &Session) -> Result<()> + Sync,
+        controls: Option<std::sync::Arc<crate::Controller>>,
     ) -> Result<()> {
+        if let Some(control) = controls.clone() {
+            session.on_stop(move || control.close());
+        }
         // Fail before launching any code if an endpoint is already occupied.
         let bound = self
             .gateway
@@ -363,19 +387,26 @@ impl Workspace {
             .then(crate::health::Driver::new)
             .transpose()?;
         let slots = crate::engine::Slots::new(self.jobs);
-        let run = |plan: Plan| -> Result<()> {
+        let supervise = |plan: &mut Plan, local: &Session| -> Result<()> {
             let name = plan.launcher.name.clone();
-            if !plan.service.wait(&session.stopped, || {
+            if !plan.service.wait(&local.stopped, || {
                 emit(json!({"event":"waiting","project":name,"type":plan.launcher.kind,"dependsOn":plan.service.names()}));
             }) {
                 return Ok(());
             }
-            let result = if plan.launcher.kind == Kind::Netbaui {
-                ui(&plan, &|| plan.service.set_ready(true))
+            if plan.launcher.kind == Kind::Netbaui {
+                ui(plan, &|| plan.service.set_ready(true), local)
             } else {
-                plan.supervise_with(&session.stopped, &emit, Some(&slots), driver.as_ref())
-            };
-            if let Err(e) = result {
+                plan.supervise_with(&local.stopped, &emit, Some(&slots), driver.as_ref())
+            }
+        };
+        let run = |mut plan: Plan| -> Result<()> {
+            if let Some(ctrl) = &controls {
+                ctrl.manage(plan, &emit, supervise);
+                return Ok(());
+            }
+            let name = plan.launcher.name.clone();
+            if let Err(e) = supervise(&mut plan, session) {
                 session.stop();
                 return Err(format!("{name}: {e}").into());
             }
@@ -411,6 +442,9 @@ impl Workspace {
                         return Err(e.into());
                     }
                 }
+            }
+            if controls.is_some() {
+                emit(json!({"event":"sessionStarted"}));
             }
             if self.wait && lifecycle::wait_all(readiness.iter(), &session.stopped, || {}) {
                 emit(json!({"event":"workspaceReady","count":services.len()}));

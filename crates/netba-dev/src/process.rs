@@ -7,12 +7,66 @@ use std::{
 
 pub(crate) struct Process {
     child: Child,
+    readers: Vec<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
 }
 
 impl Process {
-    pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+    pub fn launch(
+        cmd: &mut Command,
+        name: &str,
+        log: Option<&crate::LogSink>,
+        cargo: bool,
+    ) -> io::Result<Self> {
+        let Some(sink) = log else {
+            return Self::spawn(cmd);
+        };
+        // Cargo stdout contains machine-readable artifact paths.
+        if !cargo {
+            cmd.stdout(Stdio::piped());
+        }
+        cmd.stderr(Stdio::piped());
+        let mut process = Self::spawn(cmd)?;
+        if let Some(stdout) = process.child.stdout.take() {
+            process.capture(stdout, name, "stdout", sink.clone())?;
+        }
+        if let Some(stderr) = process.child.stderr.take() {
+            process.capture(stderr, name, "stderr", sink.clone())?;
+        }
+        Ok(process)
+    }
+
+    fn capture(
+        &mut self,
+        pipe: impl io::Read + Send + 'static,
+        name: &str,
+        stream: &'static str,
+        sink: crate::LogSink,
+    ) -> io::Result<()> {
+        use io::{BufRead, Read};
+        let name = name.to_owned();
+        let reader = std::thread::Builder::new().spawn(move || {
+            let mut reader = io::BufReader::new(pipe);
+            let mut bytes = Vec::new();
+            loop {
+                bytes.clear();
+                // Bound allocations for binary output and unterminated lines.
+                match reader.by_ref().take(16384).read_until(b'\n', &mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => sink(
+                        &name,
+                        stream,
+                        String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']),
+                    ),
+                }
+            }
+        })?;
+        self.readers.push(reader);
+        Ok(())
+    }
+
+    fn spawn(cmd: &mut Command) -> io::Result<Self> {
         cmd.stdin(Stdio::null())
             .env_remove("NETBA_CACHE_TOKEN")
             .env_remove("NETBA_DEPS_DIR");
@@ -22,6 +76,7 @@ impl Process {
             cmd.process_group(0);
             Ok(Self {
                 child: cmd.spawn()?,
+                readers: vec![],
             })
         }
         #[cfg(windows)]
@@ -54,7 +109,11 @@ impl Process {
                     let _ = child.wait();
                     return Err(error);
                 }
-                Ok(Self { child, job })
+                Ok(Self {
+                    child,
+                    job,
+                    readers: vec![],
+                })
             }
         }
     }
@@ -102,5 +161,8 @@ impl Drop for Process {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
     }
 }

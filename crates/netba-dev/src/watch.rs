@@ -32,6 +32,7 @@ fn ignored(path: &Path) -> bool {
     })
 }
 
+#[derive(Clone)]
 pub struct Filter {
     include: GlobSet,
     exclude: GlobSet,
@@ -83,12 +84,33 @@ pub struct Monitor {
     delay: Duration,
 }
 
+// FSEvents can deliver a pending batch for a newly created checkout
+// after the listener was installed. Check both timestamps so an atomic
+// replacement that preserved mtime still counts. Never suppress removals,
+// rescans, inaccessible files or timestamps with coarse precision.
+#[cfg(target_os = "macos")]
+fn predates_watch(path: &Path, since: std::time::SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    let Ok(start) = since.duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    meta.is_file()
+        && meta.ctime_nsec() != 0
+        && (meta.ctime(), meta.ctime_nsec()) < (start.as_secs() as i64, start.subsec_nanos() as i64)
+        && meta.modified().is_ok_and(|mtime| mtime < since)
+}
+
 impl Monitor {
     pub fn start(root: &Path, patterns: Filter, delay: Duration) -> Result<Self> {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let state = pending.clone();
         let base = root.to_owned();
         let owner = std::thread::current();
+        #[cfg(target_os = "macos")]
+        let since = std::time::SystemTime::now();
         let watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
                 if event
@@ -129,6 +151,15 @@ impl Monitor {
                                     notify::EventKind::Remove(notify::event::RemoveKind::Folder)
                                 )
                             {
+                                #[cfg(target_os = "macos")]
+                                if !e.kind.is_remove()
+                                    && since
+                                        .elapsed()
+                                        .is_ok_and(|age| age < Duration::from_secs(2))
+                                    && predates_watch(&path, since)
+                                {
+                                    continue;
+                                }
                                 state.change = Some((Instant::now(), relative.into()));
                             }
                         }
@@ -201,6 +232,21 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stale_writes_are_ignored_but_edits_and_removals_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.js");
+        std::fs::write(&file, b"initial").unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let since = std::time::SystemTime::now();
+        assert!(predates_watch(&file, since));
+        std::fs::write(&file, b"edit").unwrap();
+        assert!(!predates_watch(&file, since));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!predates_watch(&file, since));
+    }
 
     #[test]
     fn defaults_cover_root_and_nested_sources_and_skip_outputs() {

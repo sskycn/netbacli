@@ -1,4 +1,9 @@
 //! Adapt CLI flags, process signals and the existing NetbaUI host.
+mod commands;
+mod host;
+mod logs;
+mod status;
+mod store;
 use crate::cli::{self, Action, Globals};
 use netba_build::Kind;
 use netba_dev::{Development, Options, Plan, Role, Selection, Session, WatchMode, Workspace};
@@ -12,7 +17,14 @@ use std::{
 
 const HELP: &str = "netba dev [options]
 
-Develop a trusted project or workspace in the foreground. Stop with Ctrl+C.
+Develop a trusted project or workspace. Ctrl+C stops a foreground session.
+  -d, --background          Start a managed background session (also: dev start)
+  --session NAME            Use a named session instead of the project directory
+  dev list [--all]          List sessions, optionally including stopped sessions
+  dev status [NAME] [--watch]   Inspect services and readiness
+  dev logs [NAME] [-f] [--tail N]   Read or follow aggregated service logs
+  dev start NAME | restart NAME     Start or restart a selected service
+  dev stop [NAME]           Stop one service or the entire session
   --project DIR            Project root (default current directory)
   --only NAMES --exclude NAMES   Comma-separated workspace members
   --frontend | --backend    Select workspace members by role
@@ -169,7 +181,12 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let (opts, selection, mode, parsed) = parse(args).map_err(|e| format!("NB5002 {e}"))?;
+    let (args, owner) =
+        match commands::dispatch(args, flags.json).map_err(|e| format!("NB5002 {e}"))? {
+            commands::Dispatch::Done => return Ok(ExitCode::SUCCESS),
+            commands::Dispatch::Run(args, owner) => (args, owner),
+        };
+    let (opts, selection, mode, parsed) = parse(&args).map_err(|e| format!("NB5002 {e}"))?;
     let Action::Develop {
         serve: true,
         reload,
@@ -180,13 +197,14 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
     };
     let mut ui = parsed.options;
     let root = opts.root.clone();
+    let wait = opts.wait;
     let plan = match opts.plan(selection).map_err(|e| format!("NB5002 {e}"))? {
         Development::Single(plan) => *plan,
         Development::Workspace(group) => {
             if let Some(path) = ui.ui_root.take() {
                 ui.ui_root = Some(root.canonicalize().map_err(|e| e.to_string())?.join(path));
             }
-            return workspace(group, mode, ui, reload, flags.json);
+            return workspace(group, mode, ui, reload, flags.json, owner);
         }
     };
     let embedded = plan.launcher.kind == Kind::Netbaui;
@@ -230,6 +248,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
             Ok(netbaui_compiler::UI_VERSION.into())
         });
         return crate::build::doctor(report, flags.json);
+    }
+    if let Some(owner) = owner {
+        return managed(Workspace::single(plan, wait), owner, |_| ui.clone(), reload);
     }
     if embedded {
         crate::ui::develop(ui, true, reload, flags.json, plan.mode != WatchMode::Off)?;
@@ -279,6 +300,7 @@ fn workspace(
     ui: ProjectOptions,
     reload: bool,
     json: bool,
+    owner: Option<host::Owner>,
 ) -> Result<ExitCode, String> {
     let embedded = group
         .members
@@ -333,6 +355,9 @@ fn workspace(
             .collect();
         return crate::build::doctor(netba_build::DoctorReport::new(projects), json);
     }
+    if let Some(owner) = owner {
+        return managed(group, owner, options, reload);
+    }
     let session = signals()?;
     // Output can be larger than one write for an embedded build report.
     let lock = Mutex::new(());
@@ -341,37 +366,69 @@ fn workspace(
         output(event, json, &session);
     };
     group
-        .run(&session, emit, |plan, ready| {
-            let mut published = false;
-            let dev = netba_tools::Development::dev(&mut options(plan), reload)?;
-            let stop = dev.sender();
-            session.on_stop(move || {
-                let _ = stop.send(Message::Stop);
-            });
-            dev.run_with_watch(plan.mode != WatchMode::Off, |event, _, _| {
-                let mut data = match event {
-                    Event::Ready => json!({"event":"started"}),
-                    Event::Preview(url) => json!({"event":"preview","url":url}),
-                    Event::Built(Ok(report)) => json!({"event":"built","report":report}),
-                    Event::Built(Err(e)) => {
-                        json!({"event":"error","message":e.to_string(),"error":e})
-                    }
-                    Event::Warning(message) => json!({"event":"warning","message":message}),
-                    Event::Request(()) => return Ok(()),
-                };
-                data["project"] = json!(plan.launcher.name);
-                data["type"] = json!(plan.launcher.kind);
-                let first_build = !published && data["event"] == "built";
-                emit(data);
-                if first_build {
-                    published = true;
-                    emit(json!({"event":"ready","project":plan.launcher.name,"type":plan.launcher.kind}));
-                    ready();
-                }
-                Ok(())
-            })?;
-            Ok(())
+        .run(
+            &session,
+            emit,
+            |plan, ready, local| preview(plan, ready, local, &emit, options(plan), reload),
+            None,
+        )
+        .map_err(|e| format!("NB5001 {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn managed(
+    group: Workspace,
+    owner: host::Owner,
+    options: impl Fn(&Plan) -> ProjectOptions + Sync,
+    reload: bool,
+) -> Result<ExitCode, String> {
+    #[cfg(unix)]
+    let session = signals()?;
+    #[cfg(not(unix))]
+    let session = Session::default();
+    owner
+        .serve(group, &session, |plan, ready, local, emit| {
+            preview(plan, ready, local, emit, options(plan), reload)
         })
         .map_err(|e| format!("NB5001 {e}"))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn preview(
+    plan: &Plan,
+    ready: &dyn Fn(),
+    local: &Session,
+    emit: &dyn Fn(Value),
+    mut ui: ProjectOptions,
+    reload: bool,
+) -> netba_build::Result<()> {
+    let mut published = false;
+    let dev = netba_tools::Development::dev(&mut ui, reload)?;
+    let stop = dev.sender();
+    local.on_stop(move || {
+        let _ = stop.send(Message::Stop);
+    });
+    dev.run_with_watch(plan.mode != WatchMode::Off, |event, _, _| {
+        let mut data = match event {
+            Event::Ready => json!({"event":"started"}),
+            Event::Preview(url) => json!({"event":"preview","url":url}),
+            Event::Built(Ok(report)) => json!({"event":"built","report":report}),
+            Event::Built(Err(e)) => {
+                json!({"event":"error","message":e.to_string(),"error":e})
+            }
+            Event::Warning(message) => json!({"event":"warning","message":message}),
+            Event::Request(()) => return Ok(()),
+        };
+        data["project"] = json!(plan.launcher.name);
+        data["type"] = json!(plan.launcher.kind);
+        let first_build = !published && data["event"] == "built";
+        emit(data);
+        if first_build {
+            published = true;
+            emit(json!({"event":"ready","project":plan.launcher.name,"type":plan.launcher.kind}));
+            ready();
+        }
+        Ok(())
+    })?;
+    Ok(())
 }

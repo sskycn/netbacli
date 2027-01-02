@@ -27,7 +27,7 @@ struct Running {
 }
 
 impl Plan {
-    pub fn supervise(self, stop: &AtomicBool, emit: impl FnMut(Value)) -> Result<()> {
+    pub fn supervise(mut self, stop: &AtomicBool, emit: impl FnMut(Value)) -> Result<()> {
         let driver = if let Some(probe) = &self.service.probe {
             // Do not count another application's listener as this project's readiness.
             std::net::TcpListener::bind(probe.address)
@@ -40,7 +40,7 @@ impl Plan {
     }
 
     pub(crate) fn supervise_with(
-        mut self,
+        &mut self,
         stop: &AtomicBool,
         mut emit: impl FnMut(Value),
         slots: Option<&Slots>,
@@ -51,7 +51,7 @@ impl Plan {
         let check = service.probe.as_ref().zip(driver);
         let mut watcher = self
             .filter
-            .take()
+            .clone()
             .map(|filter| {
                 watch::Monitor::start(&app.root, filter, Duration::from_millis(self.debounce))
             })
@@ -174,7 +174,7 @@ impl Plan {
             }
             retry_at = None;
             let cmd = &mut program.as_mut().ok_or("Missing service command")?.command;
-            let child = Process::spawn(cmd).map_err(|e| {
+            let child = Process::launch(cmd, &app.name, self.log.as_ref(), false).map_err(|e| {
                 format!("Cannot start {}: {e}", cmd.get_program().to_string_lossy())
             })?;
             generation += 1;
@@ -188,7 +188,7 @@ impl Plan {
                 json!({"pid":pid,"generation":generation}),
             );
             let mut monitor = Monitor::new(service.timeout_ms);
-            if check.is_none() && service.restart.is_some() {
+            if check.is_none() && (service.restart.is_some() || self.log.is_some()) {
                 monitor.ready_since = Some(Instant::now());
                 notify("ready", json!({"pid":pid,"generation":generation}));
                 service.set_ready(true);
@@ -226,8 +226,13 @@ impl Plan {
                 None
             };
             notify("building", json!({}));
-            let mut compiler =
-                Process::spawn(&mut cmd).map_err(|e| format!("Cannot start compiler: {e}"))?;
+            let mut compiler = Process::launch(
+                &mut cmd,
+                &app.name,
+                self.log.as_ref(),
+                app.kind == Kind::Rust,
+            )
+            .map_err(|e| format!("Cannot start compiler: {e}"))?;
             let status = loop {
                 if stop.load(Ordering::Acquire) {
                     return Ok(None);

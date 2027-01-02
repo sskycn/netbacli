@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | 创建项目 | `netba ui init [目录] --template shell` | 模板有 minimal、shell、admin、workshop，默认 minimal |
 | [前后端开发](dev.zh-CN.md) | `netba dev [--project DIR] [--type TYPE]` | 自动识别单项目或联合启动工作区。支持 `--only`、`--exclude`、`--frontend`、`--backend` 筛选，`--no-gateway` 关闭 HTTP、WebSocket 和 HMR 转发。`--wait` 等待就绪，`--ready-timeout MS` 限制探针等待，`--no-restart` 禁用故障重试。可用 `--check`、`--doctor` 和 `--json` |
+| [开发会话](dev.zh-CN.md) | `netba dev -d [--session NAME]` | `dev list`、`dev status [服务名] --watch`、`dev logs [服务名] -f`、`dev start 服务名`、`dev restart 服务名`、`dev stop [服务名]` |
 | 监听、预览 | `netba ui watch`、`netba ui dev --reload` | watch 只构建，dev 增加应用预览 |
 | 可视化开发 | `netba studio dev --reload` | 安装 Studio 宿主后同时启动编辑器和预览，`--no-studio` 仅预览 |
 | 多项目管理 | `netba studio projects 目录` | 指定已存在的工作目录 |

@@ -44,7 +44,11 @@ async function session(files, inspect, options = [], expectedStatus = 0) {
     try {return readFileSync(join(cwd,file),'utf8');} catch {return '';}
   };
   try {
-    await inspect({cwd, write, read, wait, events, exit});
+    try {
+      await inspect({cwd, write, read, wait, events, exit});
+    } catch (error) {
+      throw new Error('Development session events:\n'+stdout.slice(-2400)+'\n'+stderr.slice(-1200),{cause:error});
+    }
     if (expectedStatus) {
       const timer=setTimeout(()=>proc.kill('SIGKILL'),5000);
       await exit;
@@ -449,5 +453,199 @@ func main(){
       await wait(()=>read('resumed')==='yes');
       assert.equal(events().filter(e=>e.event==='building').length,1);
       assert.ok(events().some(e=>e.event==='restarted' && e.generation===2));
+    });
+  });
+
+async function background(files, inspect) {
+  const tmp = mkdtempSync(join(tmpdir(), 'netba-background-'));
+  const cwd = join(tmp,'project');
+  const env = {...process.env,NETBA_HOME:join(tmp,'home'),CARGO_NET_OFFLINE:'true'};
+  const write = (file,body)=>writeFileSync(join(cwd,file),body);
+  for (const [path,body] of Object.entries(files)) {
+    mkdirSync(join(cwd,path,'..'),{recursive:true});
+    write(path,body);
+  }
+  const invoke = (args,ok=true) => {
+    const result = spawnSync(bin,['dev',...args,'--json'],{cwd,env,encoding:'utf8',timeout:20000});
+    assert.equal(result.status,ok?0:1,JSON.stringify(args)+' '+result.stdout.slice(-500)+' '+result.stderr+result.error);
+    return result.stdout.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  };
+  const run = (...args)=>invoke(args)[0];
+  const wait = async (match,...args)=>{
+    for(let i=0;i<120;i++){
+      const snapshot=run('status',...args);
+      if(match(snapshot))return snapshot;
+      await delay(70);
+    }
+    throw Error(JSON.stringify(run('status',...args)));
+  };
+  try {
+    await inspect({run,wait,invoke,cwd,env,write});
+  } finally {
+    for(const item of run('list')) run('stop','--session',item.id);
+    rmSync(tmp,{recursive:true,force:true,maxRetries:10});
+  }
+}
+
+test('background workspace aggregates streams and controls a service without restarting siblings',async()=>{
+  const values=await ports();
+  const files=projects(values);
+  const config=JSON.parse(files['netba.json']);
+  config.projects[0].dev.dependsOn=['api'];
+  files['netba.json']=JSON.stringify(config);
+  files['api/index.js']="console.log('api out');console.error('api err');\n"+service;
+  await background(files,async({run,wait,invoke,write})=>{
+    const s=run('-d','--wait');
+    assert.ok(s.running && s.ready);
+    const web=s.services.web.pid, api=s.services.api.pid;
+    assert.equal(run('list')[0].id,s.id);
+    assert.equal(run('status','api').services.api.pid,api);
+    invoke(['--background'],false);
+    invoke(['restart','missing'],false);
+    const logs=invoke(['logs','api']);
+    assert.ok(logs.every(r=>r.service==='api'));
+    assert.ok(logs.some(r=>r.stream==='stdout' && r.message==='api out'));
+    assert.ok(logs.some(r=>r.stream==='stderr' && r.message==='api err'));
+    assert.equal(invoke(['logs','--tail','2']).length,2);
+    assert.equal(invoke(['logs','--tail','0']).length,0);
+    run('stop','api');
+    assert.equal(run('status').services.api.state,'stopped');
+    assert.equal((await fetch(s.gateway+'api')).status,503);
+    write('api/index.js',service+'\n// while stopped');
+    await delay(350);
+    assert.equal(run('status').services.api.pid,null);
+    run('start','api');
+    const started=await wait(p=>p.services.api.ready && p.services.api.pid!==api);
+    assert.equal(started.services.web.pid,web);
+    assert.equal((await fetch(s.gateway+'api')).status,200);
+    run('restart','api');
+    const next=await wait(p=>p.services.api.ready && p.services.api.pid!==started.services.api.pid);
+    assert.equal(next.services.web.pid,web);
+    assert.equal(next.services.api.restarts,2);
+    run('stop','api');
+    run('stop','web');
+    run('start','web');
+    await wait(p=>p.ready && p.services.web.pid!==web);
+    run('stop');
+    assert.deepEqual(run('list'),[]);
+    assert.equal(run('list','--all')[0].running,false);
+    assert.ok(invoke(['logs','api']).some(r=>r.message==='api out'));
+    invoke(['start','api'],false);
+    for(const port of values)(await listen(port)).close();
+  });
+});
+
+test('named background sessions support live status and log following across terminals',async()=>{
+  const [a,b]=await ports();
+  await background({'package.json':'{}','index.js':"console.log('boot');\n"+service,'netba.json':'{"name":"node"}'},
+    async({run,invoke,cwd,env,wait})=>{
+      const first=run('start','--session','one','--port',String(a),'--wait');
+      const other=run('--background','--session','two','--port',String(b),'--wait');
+      assert.notEqual(first.pid,other.pid);
+      assert.equal(run('list').length,2);
+      const stream=(...args)=>{
+        const child=spawn(bin,['dev',...args,'--session','one','--json'],{cwd:join(cwd,'..'),env});
+        const exit=once(child,'exit');
+        let data='';
+        child.stdout.on('data',chunk=>{data+=chunk;});
+        return {child,exit,events:()=>data.split('\n').slice(0,-1).map(line=>JSON.parse(line))};
+      };
+      const status=stream('status','--watch');
+      const logs=stream('logs','node','--follow');
+      try{
+        for(let i=0;i<100 && (!logs.events().length || !status.events().length);i++)await delay(50);
+        run('stop','node','--session','one');
+        for(let i=0;i<100 && !status.events().some(s=>s.services.node.state==='stopped');i++)await delay(50);
+        assert.ok(status.events().some(s=>s.services.node.state==='stopped'));
+        run('start','node','--session','one');
+        await wait(s=>s.ready && s.services.node.pid!==first.services.node.pid,'--session','one');
+        run('stop','--session','one');
+        assert.equal(run('status','--session','two').services.node.pid,other.services.node.pid);
+        for(let i=0;i<100 && (logs.child.exitCode===null || status.child.exitCode===null);i++)await delay(50);
+        assert.equal(status.child.exitCode,0);
+        assert.equal(logs.child.exitCode,0);
+        assert.equal(logs.events().filter(e=>e.message==='boot').length,2);
+        assert.equal(new Set(logs.events().map(e=>e.seq)).size,logs.events().length);
+        assert.equal(status.events().at(-1).running,false);
+        invoke(['--background','--check'],false);
+        invoke(['status','--session','../one'],false);
+        invoke(['logs','--session','two','--tail','xyz'],false);
+      } finally {
+        logs.child.kill();
+        status.child.kill();
+        await Promise.all([logs.exit,status.exit]);
+      }
+    });
+});
+
+test('background NetbaUI preview can stop and restart independently',async()=>{
+  const values=await ports();
+  const files=projects(values);
+  delete files['web/index.js'];
+  delete files['web/package.json'];
+  files['web/netbaui.config.json']='{}';
+  files['web/src/pages/index.html']='<p>Initial</p>';
+  await background(files,async({run,wait,write})=>{
+    const first=run('--background','--wait','--reload');
+    assert.ok(first.services.web.preview);
+    run('stop','web');
+    assert.equal((await fetch(first.gateway)).status,503);
+    write('web/src/pages/index.html','<p>Resumed</p>');
+    run('start','web');
+    const next=await wait(p=>p.services.web.ready);
+    assert.equal(next.services.api.pid,first.services.api.pid);
+    assert.match(await (await fetch(first.gateway)).text(),/Resumed/);
+  });
+});
+
+test('background readiness failure returns an error and releases the session lock',async()=>{
+  const [port]=await ports();
+  await background({'package.json':'{}','index.js':'process.exit(3)','netba.json':'{"name":"example"}'},
+    async({run,invoke,write})=>{
+      invoke(['start','--wait','--port',String(port),'--no-restart'],false);
+      assert.deepEqual(run('list'),[]);
+      write('index.js',service);
+      assert.ok(run('start','--wait','--port',String(port)).ready);
+    });
+});
+
+test('background failure stays isolated and service controls survive invalid project edits',async()=>{
+  const files=projects(await ports());
+  await background(files,async({run,write,wait})=>{
+    const s=run('-d','--wait','--no-restart');
+    write('api/index.js','process.exit(5)');
+    const failed=await wait(p=>p.services.api.state==='failed');
+    assert.equal(failed.services.web.pid,s.services.web.pid);
+    assert.equal((await fetch(s.gateway+'api')).status,503);
+    write('netba.json','{');
+    write('api/index.js',service);
+    run('restart','api');
+    const recovered=await wait(p=>p.ready);
+    assert.ok(recovered.services.api.pid);
+    assert.equal(recovered.services.web.pid,s.services.web.pid);
+    run('stop');
+  });
+});
+
+test('background Rust captures diagnostics without consuming the Cargo artifact stream',
+  {skip:spawnSync('cargo',['version']).error?.code==='ENOENT'},async()=>{
+    await background({
+      'Cargo.toml':'[package]\nname="example"\nversion="1.0.0"\nedition="2021"\n',
+      'src/main.rs':`fn main(){
+        println!("from Rust");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        let server=std::net::TcpListener::bind(format!("127.0.0.1:{}",std::env::var("PORT").unwrap())).unwrap();
+        for stream in server.incoming() { drop(stream.unwrap()); }
+      }`
+    },async({run,wait,invoke,write})=>{
+      const [port]=await ports();
+      const s=run('-d','--wait','--port',String(port));
+      write('src/main.rs','invalid');
+      const failed=await wait(p=>p.services.example.lastError);
+      assert.equal(failed.services.example.pid,s.services.example.pid);
+      const logs=invoke(['logs','example']);
+      assert.ok(logs.some(r=>r.stream==='stdout' && r.message==='from Rust'),JSON.stringify(logs.filter(r=>r.stream==='event')));
+      assert.ok(logs.some(r=>r.stream==='stderr' && r.message.includes('error')));
+      assert.ok(!logs.some(r=>r.message.includes('"reason":"compiler-artifact"')));
     });
   });

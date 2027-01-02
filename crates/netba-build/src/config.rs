@@ -81,7 +81,7 @@ pub(crate) struct Config {
     pub node: Option<Node>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Rust {
     pub package: Option<String>,
@@ -91,7 +91,7 @@ pub(crate) struct Rust {
     pub linkers: BTreeMap<String, String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Go {
     pub main: Option<String>,
@@ -102,7 +102,7 @@ pub(crate) struct Go {
     pub ldflags: Option<Vec<String>>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Node {
     pub kind: Option<String>,

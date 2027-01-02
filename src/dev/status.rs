@@ -36,6 +36,12 @@ pub struct Service {
     pub kind: String,
     pub port: Option<u16>,
     pub pid: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_pid: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<Value>,
     pub ready: bool,
     pub restarts: u64,
     #[serde(skip)]
@@ -56,6 +62,7 @@ impl Snapshot {
                 let value = p.preview();
                 let item = Service {
                     state: "pending".into(),
+                    remote: value.get("remote").cloned(),
                     kind: value["type"].as_str().unwrap_or_default().into(),
                     port: p.port.map(|p| p.get()),
                     since: now(),
@@ -99,6 +106,7 @@ impl Snapshot {
         for item in self.services.values_mut() {
             item.ready = false;
             item.pid = None;
+            item.remote_pid = None;
             if item.state != "failed" {
                 item.state = "stopped".into();
             }
@@ -124,11 +132,23 @@ impl Snapshot {
             .map(|s| s.chars().take(1000).collect());
         match kind {
             "started" | "built" | "changed" | "warning" => return false,
+            "synced" => {
+                item.sync = Some(
+                    serde_json::json!({"files":event["files"],"changed":event["changed"],"removed":event["removed"],"bytes":event["bytes"],"at":now()}),
+                );
+                return true;
+            }
+            "connecting" => {
+                item.state = "connecting".into();
+                item.pid = event["pid"].as_u64();
+                item.ready = false;
+            }
             "preview" => item.preview = event["url"].as_str().map(String::from),
             "running" | "restarted" => {
                 item.restarts += u64::from(item.launched);
                 item.launched = true;
                 item.pid = event["pid"].as_u64();
+                item.remote_pid = event["remotePid"].as_u64();
                 item.ready = false;
                 item.state = "running".into();
             }
@@ -151,6 +171,7 @@ impl Snapshot {
                 }
                 if kind != "waiting" || item.pid.is_none() {
                     item.pid = None;
+                    item.remote_pid = None;
                     item.ready = false;
                 }
                 item.state = kind.into();

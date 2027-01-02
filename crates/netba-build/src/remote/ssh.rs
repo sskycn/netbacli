@@ -14,12 +14,12 @@ fn token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-pub(crate) fn absolute(path: &str) -> bool {
+pub fn absolute(path: &str) -> bool {
     path.strip_prefix('/')
         .is_some_and(|s| s.split('/').all(token))
 }
 
-pub(crate) fn destination(spec: &str) -> Result<(&str, &str)> {
+pub fn destination(spec: &str) -> Result<(&str, &str)> {
     let error = "Expected [user@]host:/absolute/path";
     let (host, path) = spec.split_once(':').ok_or(error)?;
     if host.starts_with('-')

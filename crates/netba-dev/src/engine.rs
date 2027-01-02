@@ -29,11 +29,12 @@ struct Running {
 
 impl Plan {
     pub fn supervise(mut self, stop: &AtomicBool, emit: impl FnMut(Value)) -> Result<()> {
+        self.check_forwards()?;
         let driver = if let Some(probe) = &self.service.probe {
             // Do not count another application's listener as this project's readiness.
             std::net::TcpListener::bind(probe.address)
                 .map_err(|e| format!("Cannot bind {}: {e}", probe.address))?;
-            Some(Driver::new()?)
+            self.remote.is_none().then(Driver::new).transpose()?
         } else {
             None
         };
@@ -47,6 +48,9 @@ impl Plan {
         slots: Option<&Slots>,
         driver: Option<&Driver>,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.supervise(self, stop, emit);
+        }
         let service = &self.service;
         let check = service.probe.as_ref().zip(driver);
         let mut watcher = self
@@ -136,6 +140,14 @@ impl Plan {
                 notify("changed", json!({"path":file}));
                 rebuild = true;
             }
+            if self
+                .changes
+                .as_ref()
+                .is_some_and(|signal| signal.swap(false, Ordering::AcqRel))
+            {
+                notify("changed", json!({}));
+                rebuild = true;
+            }
             let retry = retry_at.is_some_and(|deadline| Instant::now() >= deadline);
             if !rebuild && !retry {
                 let idle = Duration::from_millis(50);
@@ -151,7 +163,7 @@ impl Plan {
                     slots,
                     &mut notify,
                     running.as_ref().map(|r| r.child.pid()),
-                    watcher.is_some(),
+                    watcher.is_some() || self.changes.is_some(),
                 )?
                 else {
                     continue;

@@ -149,6 +149,8 @@ impl Config {
             command: self.command,
         });
         Ok(Plan {
+            remote: None,
+            changes: None,
             target,
             vars,
             environment: env.name.clone(),

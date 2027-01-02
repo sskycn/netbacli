@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn ignored(path: &Path) -> bool {
+pub(crate) fn ignored(path: &Path) -> bool {
     path.iter().any(|s| {
         let name = s.to_str().unwrap_or_default();
         matches!(
@@ -34,8 +34,8 @@ fn ignored(path: &Path) -> bool {
 
 #[derive(Clone)]
 pub struct Filter {
-    include: GlobSet,
-    exclude: GlobSet,
+    pub(crate) include: GlobSet,
+    pub(crate) exclude: GlobSet,
 }
 
 pub fn patterns(kind: Kind, extra: &[String], ignore: &[String]) -> Result<Filter> {
@@ -44,6 +44,10 @@ pub fn patterns(kind: Kind, extra: &[String], ignore: &[String]) -> Result<Filte
         Kind::Go => &["**/*.{go,c,h,s,cc,cpp}", "**/go.mod", "go.work"],
         _ => &["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts,vue,svelte,html,css,scss,json}"],
     };
+    filter(defaults, extra, ignore)
+}
+
+pub(crate) fn filter(defaults: &[&str], extra: &[String], ignore: &[String]) -> Result<Filter> {
     let mut include = GlobSetBuilder::new();
     let mut exclude = GlobSetBuilder::new();
     for (set, defaults, extra) in [

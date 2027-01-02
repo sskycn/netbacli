@@ -14,6 +14,13 @@ use std::{
     process::Command,
 };
 
+/// Shared, bounded transport primitives for authenticated SSH workers.
+pub mod transfer {
+    pub use crate::cache::wire::{bytes, field, read_files, validate_name, write_files};
+    pub use crate::remote::ssh::{absolute, destination};
+    pub use crate::worker::delta::hash;
+}
+
 pub struct Project {
     pub root: PathBuf,
     pub kind: Kind,
@@ -68,7 +75,40 @@ impl Layout {
     }
 }
 
+// The remote host resolves a fresh native launcher. Only send provider
+// settings, never the workspace manifest, dev variables or release settings.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Recipe {
+    kind: Kind,
+    version: Option<String>,
+    rust: Option<config::Rust>,
+    go: Option<config::Go>,
+    node: Option<config::Node>,
+}
+impl Recipe {
+    pub fn restore(self, root: PathBuf, name: String) -> Result<Project> {
+        let config = Config {
+            name: Some(name),
+            version: self.version,
+            rust: self.rust,
+            go: self.go,
+            node: self.node,
+            ..Default::default()
+        };
+        Project::from_config(root, config, Some(self.kind))
+    }
+}
 impl Project {
+    pub fn recipe(&self) -> Recipe {
+        let c = &self.config;
+        Recipe {
+            kind: self.kind,
+            version: c.version.clone(),
+            rust: c.rust.clone(),
+            go: c.go.clone(),
+            node: c.node.clone(),
+        }
+    }
     fn from_config(root: PathBuf, mut config: Config, kind: Option<Kind>) -> Result<Self> {
         let kind = match kind.or(config.kind) {
             Some(k) => k,

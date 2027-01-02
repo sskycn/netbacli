@@ -1,4 +1,4 @@
-# 本地开发
+# 本地与远程开发
 
 [English](dev.md) · [命令手册](commands.zh-CN.md) · [构建](build.zh-CN.md)
 
@@ -13,6 +13,69 @@ netba dev --project ./api --host 127.0.0.1 --port 9000
 netba dev --type rust --bin api --debounce 250
 netba dev --type netbaui --reload
 ```
+
+## 远程开发与前后端联合调试
+
+在本地编辑代码，用 `--remote [user@]host:/绝对目录` 将选定应用交给远端编译、启动和检查。单项目可运行 `netba dev --remote devbox:/srv/dev --port 9000`。目标只从命令行读取。未指定时，开发和监听仍在本机进行。
+
+### 准备与示例
+
+两端安装同一版本的 Netba。远端需要支持 POSIX shell 的 SSH 服务、已存在且可写的私有工作目录、对应语言工具链和项目依赖。先确认 `ssh devbox` 已能通过可信主机密钥和非交互认证登录。自定义端口、跳板机等用 OpenSSH 主机别名配置。远端非交互环境需要能找到 `netba`，也可加 `--remote-bin /opt/netba/bin/netba`。路径段仅使用 ASCII 字母、数字、点、下划线和连字符。
+
+以下工作区在本地运行前端，在远端运行 API。API 按 `HOST` 和 `PORT` 监听，提供返回 2xx 的 `/health`。Node 示例可在 `api/package.json` 中配置 `"scripts":{"dev":"node --inspect=127.0.0.1:9229 index.js"}`。调试器监听由应用启动，Netba 负责转发端口。
+
+```json
+{
+  "dev": {"port": 8080},
+  "projects": [
+    {
+      "name": "web", "path": "web",
+      "dev": {"role": "frontend", "port": 5173, "dependsOn": ["api"]}
+    },
+    {
+      "name": "api", "path": "api",
+      "dev": {
+        "role": "backend", "port": 9000,
+        "health": {"type": "http", "path": "/health"},
+        "env": {"LOG_LEVEL": "debug"},
+        "remote": {
+          "port": 19000,
+          "include": ["templates/**/*.txt"],
+          "exclude": ["fixtures/private/**"]
+        }
+      }
+    }
+  ]
+}
+```
+
+```sh
+netba dev --remote devbox:/srv/dev --remote-only api --check --json
+netba dev --remote devbox:/srv/dev --remote-only api --doctor
+netba dev --remote devbox:/srv/dev --remote-only api --remote-env LOG_LEVEL --forward 9230:9229 -d --wait
+netba dev status api --json
+netba dev logs api -f
+netba dev restart api
+netba dev stop api
+netba dev start api
+netba dev stop
+```
+
+访问 `http://127.0.0.1:8080/`，前端通过同源 `/api` 调用后端。网关沿用 HTTP、WebSocket 和 HMR 路由。本机 9000 转发到远端 19000，调试器连接本机 `127.0.0.1:9230`。在 IDE 中将本地 `api/` 映射到 `status --json` 的 `services.api.remote.directory`。Rust、Go 可使用同样的端口映射连接已配置的调试服务。仅转发可信的回环服务，调试端口不要暴露给公网。
+
+### 选择、转发与管理
+
+- `--only` 等选项先选择成员并补齐依赖，`--remote-only api,worker` 再决定其中哪些在远端运行。省略 `--remote-only` 时选中的 Rust、Go、JS 和 TS 应用都在同一目标上运行。网关、内置 NetbaUI 和 Docker 服务留在本机。每个远端成员独占一个 SSH 通道和工作目录，依赖按实际就绪状态放行。原生编译使用远端主机目标，`--jobs` 限制本地编译。
+- `dev.port` 是本地应用端口，`dev.remote.port` 默认与它相同。可在成员的 `dev.remote.forward` 中写 `["9230:9229"]`。仅一个远端应用时，可重复传 `--forward 本地端口:远端端口` 或 `--reverse 本地端口:远端端口`。例如 `--reverse 6379:16379` 允许远端访问本机 Redis。若它是该应用直接依赖的 `cache` 容器，自动设置远端 `NETBA_SERVICE_CACHE_HOST=127.0.0.1` 和 `NETBA_SERVICE_CACHE_PORT=16379`。反向转发须显式授权，确认服务端允许转发且 `GatewayPorts` 保持关闭。
+- `--check` 离线检查选择和端口，`--doctor` 连接 SSH 检查远端目录及 Netba 协议入口，不运行应用或上传项目。实际启动时，远端对有端口的应用默认执行 TCP 检查，支持覆盖为 HTTP。SSH 断开后按 `restart` 策略重连，并重新比对源码。可用 `--no-restart` 关闭重试。
+- 继续从本地会话管理服务。`pid` 是本机 SSH 进程，`remotePid` 是远端启动进程，`sync` 记录最近批次的文件总数、变化数、删除数和文件内容字节数。应用输出和 SSH 诊断进入该服务日志。停止服务时关闭通道，远端收到 EOF 后终止子进程树。断网时清理依赖 SSH 检测到断开。工作目录锁阻止另一个会话同时写入。
+
+### 同步范围与边界
+
+- 单向同步每个选中成员目录内的常用 Rust、Go、JS、TS、前端源文件、常见资源和依赖清单。用 `dev.remote.include` 补充模板、其他 JSON 等文件，`dev.remote.exclude` 和 `dev.ignore` 排除文件。使用项目相对 glob。不会自动同步成员目录外的共享库。同步范围独立于 Git，未提交文件也可能传输。
+- 跳过符号链接、隐藏路径、常见密钥、`.env` 类文件、配置引用的环境文件、`netba.json`、`netba.release.json`、依赖和构建输出目录。远端接收启动所需的语言配置。应用继承远端环境，另有 Netba 控制变量、所选环境名和显式列在 `--remote-env KEY1,KEY2` 中的已配置变量。值通过 SSH 数据流传递。项目源码和工具日志仍可能含敏感内容，请检查同步范围并使用可信主机。
+- 初次同步和重连按内容摘要比对。后续由本地文件事件触发，批量发送修改文件，重命名按删除和新增处理。远端校验后逐文件替换，仅删除受管文件。默认重启模式在批次完成后重新编译或重启，委托模式由框架在远端处理 HMR，`--no-watch` 只在连接时同步。每个成员最多 10 万个文件、2 GiB 内容，单帧元数据上限 32 MiB。
+- 远端源码保留在目标目录内的 `.netba-dev/<标识>/src`，标识由本地成员路径、成员名和环境名决定。可通过 `--check --json` 预览目录。依赖需自行预置，Netba 不会自动执行包安装。停止后保留源码和工具缓存，远端修改不会回传到本地。
 
 ## 多环境与 Docker 开发依赖
 
@@ -275,7 +338,7 @@ JS/TS 按 `node.packageManager`、`package.json` 的 `packageManager`、锁文�
 - `--no-watch` 关闭 Netba 的监听，保留脚本自身行为。未启用重试策略的单项目随外部程序退出。NetbaUI 只构建一次并持续提供预览，不能同时指定 `--reload`。
 - `restart` 模式用原生文件事件，默认合并 150 毫秒内的变更。`--debounce MS` 或 `dev.debounce` 接受 1 至 60000 毫秒。默认监听 Rust、Go 或前端源文件及相关清单。`dev.watch` 增加项目相对 glob，`dev.ignore` 排除匹配项。默认跳过 `target`、`node_modules`、`build`、`dist`、`.git`、`.netba-cache` 等输出和依赖目录。框架委托和 UI 预览沿用各自规则。
 - Rust 和 Go 复用工具链本地缓存。编译期间旧服务继续运行。编译失败会等待下次修改，成功后停止旧进程并启动新程序。切换期间可能短暂不可用。未启用重试策略的单项目在重启监听模式下退出后等待下一次修改。
-- 开发只使用本机。不会启用远程节点、写入 `build/` 的受管制品或发布归档。工具链、脚本和 UI 仍可能生成各自的文件。
+- 开发默认在本机运行，显式指定 SSH 时才会连接远端。不会启用构建节点池、写入 `build/` 的受管制品或发布归档。工具链、脚本和 UI 仍可能生成各自的文件。
 
 ## 检查和事件
 

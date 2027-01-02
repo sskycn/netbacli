@@ -457,3 +457,93 @@ fn workspace_filters_transitive_containers_before_loading_their_secrets() {
     );
     run(root, &["--check", "--backend", "--exclude", "db"], false);
 }
+
+#[test]
+fn ssh_development_is_explicit_validated_and_offline_during_planning() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("package.json"), "{}").unwrap();
+    fs::write(root.join("index.js"), "").unwrap();
+    fs::write(root.join("netba.json"),r#"{"name":"api","dev":{"port":9030,"env":{"PUBLIC":"example-only","KEY":"secret-value"},"remote":{"port":9031,"forward":["9230:9229"]}}}"#).unwrap();
+    assert!(run(root, &["--check"], true).get("remote").is_none());
+    let plan = run(
+        root,
+        &[
+            "--remote",
+            "user@dev:/srv/dev",
+            "--check",
+            "--forward",
+            "3000:3001",
+            "--reverse",
+            "6300:6301",
+            "--remote-env",
+            "PUBLIC",
+        ],
+        true,
+    );
+    let remote = &plan["remote"];
+    assert_eq!(remote["host"], "user@dev");
+    assert_eq!(remote["envKeys"], serde_json::json!(["PUBLIC"]));
+    assert_eq!(
+        remote["forward"][0],
+        serde_json::json!({"local":9030,"remote":9031})
+    );
+    assert_eq!(remote["forward"].as_array().unwrap().len(), 3);
+    assert_eq!(remote["reverse"][0]["remote"], 6301);
+    assert_eq!(plan["health"]["type"], "tcp");
+    assert!(!plan.to_string().contains("secret-value"));
+    assert!(!plan.to_string().contains("example-only"));
+    for args in [
+        &["--forward", "1111:2222"][..],
+        &["--remote", "-bad:/srv"],
+        &["--remote", "dev:/srv/../root"],
+        &["--remote", "dev:/srv;echo"],
+        &["--remote", "dev:relative"],
+        &["--remote", "dev:/srv", "--remote-bin", "netba other"],
+        &["--remote", "dev:/srv", "--remote-env", "PATH"],
+        &["--remote", "dev:/srv", "--remote-only", "missing"],
+        &["--remote", "dev:/srv", "--forward", "9230:9000"],
+        &["--remote", "dev:/srv", "--reverse", "9000:9031"],
+        &["--remote", "dev:/srv", "--forward", "0:9000"],
+        &["--remote", "dev:/srv", "--host", "0.0.0.0"],
+    ] {
+        run(root, &[&["--check"][..], args].concat(), false);
+    }
+}
+
+#[test]
+fn ssh_workspace_checks_local_and_remote_ports_before_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for name in ["api", "web"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(root.join(name).join("package.json"), "{}").unwrap();
+        fs::write(root.join(name).join("index.js"), "").unwrap();
+    }
+    fs::write(root.join("netba.json"),r#"{
+      "dev":{"services":{"db":{"type":"redis"}}},
+      "projects":[{"name":"api","path":"api","dev":{"dependsOn":["db"],"role":"backend","remote":{"port":3001}}},
+                  {"name":"web","path":"web","dev":{"remote":{"port":3001}}}]
+    }"#).unwrap();
+    let args = ["--check", "--remote", "dev:/srv"];
+    run(root, &args, false);
+    let api = [&args[..], &["--remote-only", "api"]].concat();
+    for port in ["8080:8000", "5173:8000", "6379:8000"] {
+        run(
+            root,
+            &[api.as_slice(), &["--forward", port]].concat(),
+            false,
+        );
+    }
+    let p = run(
+        root,
+        &[api.as_slice(), &["--reverse", "6379:16379"]].concat(),
+        true,
+    );
+    assert_eq!(
+        p["projects"][0]["remote"]["envKeys"],
+        serde_json::json!(["NETBA_SERVICE_DB_HOST", "NETBA_SERVICE_DB_PORT"])
+    );
+    assert!(p["projects"][1].get("remote").is_none());
+    assert!(p["projects"][2].get("remote").is_none());
+}

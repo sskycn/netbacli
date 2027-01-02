@@ -57,7 +57,14 @@ impl Owner {
                         .unwrap_or_else(|| v.to_string())
                 })
                 .unwrap_or_default();
-            let text = format!("{kind} {detail}");
+            let text = if kind == "synced" {
+                format!(
+                    "synced {} changed {} removed {} bytes",
+                    event["changed"], event["removed"], event["bytes"]
+                )
+            } else {
+                format!("{kind} {detail}")
+            };
             let write = logs.lock().unwrap().append(name, "event", text.trim_end());
             let result = write.and_then(|_| {
                 if snapshot.update(&event) {

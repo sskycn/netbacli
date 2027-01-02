@@ -25,6 +25,12 @@ Develop a trusted project or workspace. Ctrl+C stops a foreground session.
   dev logs [NAME] [-f] [--tail N]   Read or follow aggregated service logs
   dev start NAME | restart NAME     Start or restart a selected service
   dev stop [NAME]           Stop one service or the entire session
+  --remote HOST:/DIR       Run external applications over SSH with incremental sync
+  --remote-only NAMES      Run only these selected workspace applications remotely
+  --remote-bin PATH        Absolute remote netba path (default netba on PATH)
+  --remote-env KEYS        Send only named, configured variables (comma separated)
+  --forward LOCAL:REMOTE   Extra loopback forward, e.g. for a debugger (repeatable)
+  --reverse LOCAL:REMOTE   Expose a local service on remote loopback (repeatable)
   --env NAME               Select dev.environments.NAME
   --env-file FILE          Override application variables from a project file
   --project DIR            Project root (default current directory)
@@ -80,6 +86,12 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
                 | "--script"
                 | "--env"
                 | "--env-file"
+                | "--remote"
+                | "--remote-only"
+                | "--remote-bin"
+                | "--remote-env"
+                | "--forward"
+                | "--reverse"
                 | "--debounce"
                 | "--check"
                 | "--doctor"
@@ -104,7 +116,7 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
         } else {
             key
         };
-        if !seen.insert(unique.to_owned()) {
+        if !matches!(key, "--forward" | "--reverse") && !seen.insert(unique.to_owned()) {
             return Err(format!("Duplicate or conflicting option {key}"));
         }
         let mut value = || cli::option_value(key, inline, &mut args, false);
@@ -127,6 +139,12 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
                 )
             }
             "--bin" => opts.bin = Some(value()?),
+            "--remote" => opts.remote.destination = Some(value()?),
+            "--remote-only" => opts.remote.only = value()?.split(',').map(str::to_owned).collect(),
+            "--remote-bin" => opts.remote.bin = Some(value()?),
+            "--remote-env" => opts.remote.env = value()?.split(',').map(str::to_owned).collect(),
+            "--forward" => opts.remote.forward.push(value()?),
+            "--reverse" => opts.remote.reverse.push(value()?),
             "--env" => opts.environment = Some(value()?),
             "--env-file" => opts.env_file = Some(value()?),
             "--script" => opts.script = Some(value()?),
@@ -174,6 +192,18 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
 }
 
 pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
+    if let [cmd, mode] = args
+        && cmd == "dev"
+    {
+        if mode == "__remote-v1" {
+            netba_dev::serve_remote().map_err(|e| format!("NB5001 {e}"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if mode == "__probe-v1" {
+            outln!("netba {} dev-v1", env!("CARGO_PKG_VERSION"));
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     if flags.help || flags.version {
         let (key, detail) = if flags.help {
             ("help", HELP)
@@ -248,6 +278,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if mode == Mode::Doctor {
+        if let Some(report) = plan.remote_doctor() {
+            return crate::build::doctor(report, flags.json);
+        }
         let report = plan.app().expect("standalone application").doctor(|_| {
             ui.read_settings().map_err(|e| e.to_string())?;
             netba_tools::check_ui(&mut ui)?;
@@ -283,7 +316,14 @@ fn output(event: Value, json: bool, session: &Session) {
     } else {
         let name = event["project"].as_str().unwrap_or("dev");
         let kind = event["event"].as_str().unwrap_or_default();
-        if let Some(message) = event["message"].as_str() {
+        if kind == "synced" {
+            outln!(
+                "[{name}] synced {} changed {} removed {} bytes",
+                event["changed"],
+                event["removed"],
+                event["bytes"]
+            );
+        } else if let Some(message) = event["message"].as_str() {
             errln!("[{name}] {message}");
         } else {
             let detail = event["path"]
@@ -353,6 +393,9 @@ fn workspace(
             .iter()
             .filter_map(|m| m.plan.app().map(|app| (m, app)))
             .flat_map(|(m, app)| {
+                if let Some(report) = m.plan.remote_doctor() {
+                    return report.projects;
+                }
                 app.doctor(|_| {
                     let mut opts = options(&m.plan);
                     opts.read_settings().map_err(|e| e.to_string())?;

@@ -290,6 +290,23 @@ fn display(s: &Snapshot, json: bool) -> Result<()> {
             item.restarts,
             item.last_error.as_deref().unwrap_or("")
         );
+        if let Some(remote) = &item.remote {
+            outln!(
+                "    ssh={} remotePid={} forward={}",
+                remote["host"],
+                item.remote_pid.map_or("-".into(), |p| p.to_string()),
+                remote["forward"]
+            );
+            if let Some(sync) = &item.sync {
+                outln!(
+                    "    synced {} files, {} changed, {} removed, {} bytes",
+                    sync["files"],
+                    sync["changed"],
+                    sync["removed"],
+                    sync["bytes"]
+                );
+            }
+        }
     }
     if let Some(reason) = &s.error {
         outln!("  {reason}");

@@ -456,7 +456,7 @@ func main(){
     });
   });
 
-async function background(files, inspect) {
+async function background(files, inspect, polls=120) {
   const tmp = mkdtempSync(join(tmpdir(), 'netba-background-'));
   const cwd = join(tmp,'project');
   const env = {...process.env,NETBA_HOME:join(tmp,'home'),CARGO_NET_OFFLINE:'true'};
@@ -472,7 +472,7 @@ async function background(files, inspect) {
   };
   const run = (...args)=>invoke(args)[0];
   const wait = async (match,...args)=>{
-    for(let i=0;i<120;i++){
+    for(let i=0;i<polls;i++){
       const snapshot=run('status',...args);
       if(match(snapshot))return snapshot;
       await delay(70);
@@ -828,3 +828,146 @@ test('real Docker MySQL and Redis start, restart and release their containers',
       }
     });
   });
+
+// Run the actual worker protocol locally. The optional Linux job substitutes
+// an isolated OpenSSH server for this transport and exercises the same assertions.
+const localSSH=String.raw`#!/usr/bin/env node
+const {spawn}=require('node:child_process');
+const net=require('node:net');
+const args=process.argv.slice(2);
+const match=args.at(-1).match(/^cd ([a-zA-Z0-9_.\/-]+) && exec ([a-zA-Z0-9_.\/-]+) dev (__remote-v1|__probe-v1)$/);
+if(!match || args.at(-2)!=='devtest' || !args.includes('-oStrictHostKeyChecking=yes') ||
+   !args.includes('-oExitOnForwardFailure=yes') || !args.includes('-oBatchMode=yes'))process.exit(2);
+for(let i=0;i<args.length;i++){
+  if(!['-L','-R'].includes(args[i]))continue;
+  const [host,port,to,target]=args[++i].split(':');
+  if(host!=='127.0.0.1'||to!==host)process.exit(3);
+  net.createServer(socket=>{
+    const dest=net.connect(Number(target),to);
+    socket.on('error',()=>dest.destroy());
+    dest.on('error',()=>socket.destroy());
+    socket.pipe(dest).pipe(socket);
+  }).listen(Number(port),host);
+}
+const child=spawn(match[2],['dev',match[3]],{cwd:match[1],stdio:['pipe','inherit','inherit'],env:{PATH:process.env.PATH,HOME:process.env.HOME,RUSTUP_TOOLCHAIN:process.env.RUSTUP_TOOLCHAIN,CARGO_NET_OFFLINE:'true',GOWORK:'off'}});
+process.stdin.pipe(child.stdin);
+child.stdin.on('error',()=>{});
+child.on('exit',code=>process.exit(code??1));
+`;
+
+test('remote dev syncs deltas, forwards the API and inspector, and manages only the remote member',
+  {skip:process.platform==='win32'},async()=>{
+    const {chmodSync,existsSync,symlinkSync}=await import('node:fs');
+    const listeners=await Promise.all(Array.from({length:8},()=>listen(0)));
+    const [gateway,web,api,server,inspector,debug,local,back]=listeners.map(s=>s.address().port);
+    await Promise.all(listeners.map(s=>new Promise(resolve=>s.close(resolve))));
+    const files=projects([gateway,web,api]);
+    const config=JSON.parse(files['netba.json']);
+    config.projects[0].dev.dependsOn=['api'];
+    Object.assign(config.projects[1].dev,{env:{PUBLIC:'ok',PRIVATE:'undisclosed'},envFile:'private.js',
+      remote:{port:server,include:['**/*.txt'],exclude:['skip/**']},
+      health:{type:'http',path:'/health'}});
+    files['netba.json']=JSON.stringify(config);
+    Object.assign(files,{
+      'tools/ssh':localSSH,'api/.env':'secret','api/.git/test.js':'secret',
+      'api/private.js':'FILE_KEY=hidden','api/skip/ignore.js':'ignored','api/node_modules/pkg/a.js':'package',
+      'api/old.txt':'old','api/copy.env':'hidden','api/data.txt':'before',
+      'api/index.js':`
+        if(process.env.PUBLIC!=='ok'||process.env.PRIVATE||process.env.FILE_KEY)process.exit(12);
+        require('node:inspector').open(${debug},'127.0.0.1');
+        console.log('remote started');
+      `+service
+    });
+    await background(files,async({cwd,env,run,invoke,write,wait})=>{
+      const base=join(cwd,'..','server');
+      mkdirSync(base);
+      symlinkSync('index.js',join(cwd,'api','alias.js'));
+      if(!env.NETBA_TEST_SSH){
+        chmodSync(join(cwd,'tools','ssh'),0o700);
+        env.PATH=join(cwd,'tools')+':'+env.PATH;
+      }
+      const args=['--remote','devtest:'+resolve(base),'--remote-only','api','--remote-bin',bin,
+        '--forward',inspector+':'+debug,'--reverse',local+':'+back,'--remote-env','PUBLIC'];
+      const p=run('--check',...args);
+      const remote=p.projects.find(item=>item.name==='api').remote;
+      assert.deepEqual(remote.forward,[{local:api,remote:server},{local:inspector,remote:debug}]);
+      assert.equal(existsSync(remote.directory),false);
+      assert.equal(run('--doctor',...args).success,true);
+      const file=name=>join(remote.directory,name);
+      const localApp=(await import('node:http')).createServer((req,res)=>res.end('local')).listen(local,'127.0.0.1');
+      await once(localApp,'listening');
+      try {
+        const started=run('-d','--wait',...args);
+        const first=started.services.api;
+        assert.ok(first.remotePid && first.remotePid!==first.pid);
+        assert.equal(first.sync.changed,4);
+        assert.equal(first.sync.files,4);
+        assert.ok(!started.services.web.remote);
+        for(const path of ['.env','.git/test.js','private.js','skip/ignore.js','node_modules/pkg/a.js','copy.env','alias.js','netba.json']){
+          assert.equal(existsSync(file(path)),false,path);
+        }
+        const getPath=async url=>await (await fetch(url,{signal:AbortSignal.timeout(4000)})).json();
+        assert.equal((await getPath(started.gateway)).name,'web');
+        assert.equal((await getPath(started.gateway+'api/users')).name,'api');
+        assert.ok((await getPath('http://127.0.0.1:'+inspector+'/json/list'))[0].webSocketDebuggerUrl);
+        assert.equal(await (await fetch('http://127.0.0.1:'+back)).text(),'local');
+        await socketCheck(started.gateway.replace('http:','ws:')+'socket','vite-hmr','api/socket');
+        write('api/data.txt','after!');
+        const second=await wait(s=>s.ready && s.services.api.remotePid!==first.remotePid);
+        assert.equal(second.services.api.sync.changed,1);
+        assert.equal(second.services.api.sync.bytes,6);
+        assert.equal(readFileSync(file('data.txt'),'utf8'),'after!');
+        renameSync(join(cwd,'api','old.txt'),join(cwd,'api','moved.txt'));
+        await wait(s=>s.ready && s.services.api.sync.removed===1 && s.services.api.remotePid!==second.services.api.remotePid);
+        assert.ok(!existsSync(file('old.txt')) && existsSync(file('moved.txt')));
+        run('stop','api');
+        assert.equal(run('status').services.api.state,'stopped');
+        assert.equal((await fetch(started.gateway+'api')).status,503);
+        run('start','api');
+        const again=await wait(s=>s.ready);
+        assert.equal(again.services.api.sync.bytes,0);
+        run('restart','api');
+        const restarted=await wait(s=>s.ready && s.services.api.remotePid!==again.services.api.remotePid);
+        process.kill(restarted.services.api.pid,'SIGKILL');
+        const recovered=await wait(s=>s.ready && s.services.api.pid!==restarted.services.api.pid);
+        assert.equal(recovered.services.web.pid,started.services.web.pid);
+        const logs=invoke(['logs','api']);
+        assert.ok(logs.some(r=>r.message==='remote started'));
+        assert.doesNotMatch(JSON.stringify([p,logs,recovered]),/undisclosed|FILE_KEY/);
+        run('stop');
+        for(const port of [api,server,inspector,debug,back]) (await listen(port)).close();
+      }finally{localApp.close();}
+    });
+  });
+
+for(const [tool,manifest,entry,source] of [
+  ['cargo',{'Cargo.toml':'[package]\nname="example"\nversion="1.0.0"\nedition="2021"\n'},'src/main.rs',rust],
+  ['go',{'go.mod':'module example.org/demo\ngo 1.21\n'},'main.go',go]
+]){
+  test('remote native '+tool+' stages a new binary after a compile failure',{
+    skip:process.platform==='win32'||spawnSync(tool,['version']).error?.code==='ENOENT'
+  },async()=>{
+    const {chmodSync}=await import('node:fs');
+    await background({...manifest,[entry]:source('one'),'tools/ssh':localSSH,'netba.json':'{"name":"example"}'},
+      async({cwd,env,run,wait,write})=>{
+        const base=resolve(cwd,'..','server');
+        mkdirSync(base);
+        chmodSync(join(cwd,'tools','ssh'),0o700);
+        env.PATH=join(cwd,'tools')+':'+env.PATH;
+        const flags=['--remote','devtest:'+base,'--remote-bin',bin];
+        const dir=run('--check',...flags).remote.directory;
+        const version=()=>{try{return readFileSync(join(dir,'version'),'utf8');}catch{return '';}};
+        run('-d',...flags);
+        const first=await wait(s=>s.ready && version()==='one');
+        write(entry,'invalid');
+        const error=await wait(s=>s.services.example.lastError?.includes('Compilation failed'));
+        assert.equal(error.services.example.remotePid,first.services.example.remotePid);
+        assert.equal(version(),'one');
+        write(entry,source('two'));
+        const next=await wait(s=>s.ready && version()==='two');
+        assert.notEqual(next.services.example.remotePid,first.services.example.remotePid);
+        assert.equal(next.services.example.sync.changed,1);
+        run('stop');
+      },540); // Allow cold toolchain caches on CI.
+  });
+}

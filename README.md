@@ -31,7 +31,7 @@ For visual editing, install the matching [Netba Studio](https://github.com/sskyc
 
 ## Local development
 
-Run `netba dev` in a trusted Rust, Go, JS, TS or NetbaUI project or workspace. With `projects`, start the frontend and API together behind one HTTP, WebSocket and HMR gateway at `http://127.0.0.1:8080/`. Declare service dependencies with `dev.dependsOn` and use `netba dev --wait` for readiness, TCP or HTTP checks and automatic retries. Use `netba dev --check --json` to inspect the plan and `netba dev --doctor` to check tools. Run `netba dev -d --wait` to start in the background, then use `netba dev status`, `netba dev logs -f` and `netba dev stop`. Use `netba dev --env local` to select a profile and `dev.services` to start MySQL, Redis or custom Docker dependencies. See [workspaces, environments, sessions and service controls](docs/dev.md).
+Run `netba dev` in a trusted Rust, Go, JS, TS or NetbaUI project or workspace. With `projects`, start the frontend and API together behind one HTTP, WebSocket and HMR gateway at `http://127.0.0.1:8080/`. Declare service dependencies with `dev.dependsOn` and use `netba dev --wait` for readiness, TCP or HTTP checks and automatic retries. Use `netba dev --check --json` to inspect the plan and `netba dev --doctor` to check tools. Run `netba dev -d --wait` to start in the background, then use `netba dev status`, `netba dev logs -f` and `netba dev stop`. Use `netba dev --env local` to select a profile and `dev.services` to start MySQL, Redis or custom Docker dependencies. Run `netba dev --remote devbox:/srv/dev --remote-only api` to pair a local frontend with a remote API over SSH. See [workspaces, remote debugging, environments and service controls](docs/dev.md).
 
 ## Multi-language builds
 

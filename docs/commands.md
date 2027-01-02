@@ -10,6 +10,7 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | --- | --- |
 | `new [DIR]`, `init [DIR]` | Scaffold minimal (default), shell, admin or workshop with `--template`. |
 | `netba dev [--project DIR] [--type TYPE]` | [Develop a project or workspace](dev.md). Filter with `--only`, `--exclude`, `--frontend` or `--backend`. Use `--no-gateway` to skip HTTP, WebSocket and HMR forwarding. Use `--wait` for readiness, `--ready-timeout MS` for the probe deadline and `--no-restart` to disable failure retries. Inspect with `--check` or `--doctor`. |
+| `netba dev --remote HOST:/DIR [--remote-only NAMES]` | [Remote development and debugging](dev.md#remote-development-and-joint-debugging) over SSH. Supports incremental sync, `--remote-bin PATH`, `--remote-env KEYS`, `--forward LOCAL:REMOTE` and `--reverse LOCAL:REMOTE`. |
 | `netba dev --env NAME [--env-file FILE]` | [Select a profile](dev.md#environments-and-docker-dependencies), override application variables and manage Docker dependencies through `dev.services`. |
 | `netba dev -d [--session NAME]` | [Background sessions](dev.md). Use `dev list`, `dev status [SERVICE] --watch`, `dev logs [SERVICE] -f`, `dev start SERVICE`, `dev restart SERVICE` and `dev stop [SERVICE]`. |
 | `ui dev`, `run` | Start the application preview. Add `--reload` for live refresh. |

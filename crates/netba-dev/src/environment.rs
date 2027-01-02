@@ -10,7 +10,9 @@ use std::{
 };
 
 pub(crate) type Vars = BTreeMap<String, String>;
+#[derive(Default)]
 pub(crate) struct Environment {
+    pub private: Vec<PathBuf>,
     pub root: PathBuf,
     pub name: Option<String>,
     shared: Vars,
@@ -57,10 +59,37 @@ fn profile(value: &mut Value, name: Option<&str>, required: bool) -> Result<()> 
     Ok(())
 }
 
+// Protect explicitly named dotenv files too, including nonstandard extensions
+// and files referenced only by a different environment or container.
+fn private_files(root: &Path, settings: &Value, paths: &mut Vec<PathBuf>) {
+    if let Some(file) = settings.get("envFile").and_then(Value::as_str) {
+        let path = root.join(file);
+        if let Ok(real) = path.canonicalize()
+            && real != path
+        {
+            paths.push(real);
+        }
+        paths.push(path);
+    }
+    for key in ["services", "environments"] {
+        if let Some(map) = settings.get(key).and_then(Value::as_object) {
+            for value in map.values() {
+                private_files(root, value, paths);
+            }
+        }
+    }
+}
 impl Environment {
     pub fn read(opts: &Options, settings: &mut Option<Value>) -> Result<Self> {
         let root = opts.root.clone();
         let value = settings.get_or_insert_with(|| json!({}));
+        let mut private = Vec::new();
+        if opts.remote.destination.is_some() {
+            private_files(&root, value, &mut private);
+            if let Some(path) = opts.env_file.as_ref() {
+                private.push(root.join(path).canonicalize()?);
+            }
+        }
         let default = value
             .as_object_mut()
             .ok_or("Expected dev object")?
@@ -94,6 +123,7 @@ impl Environment {
             shared.extend(resolve(env, &scope)?);
         }
         Ok(Self {
+            private,
             root,
             name,
             shared,
@@ -102,8 +132,16 @@ impl Environment {
         })
     }
 
-    pub fn member(&self, settings: &mut Option<Value>) -> Result<()> {
+    pub fn member(
+        &mut self,
+        root: &Path,
+        remote: bool,
+        settings: &mut Option<Value>,
+    ) -> Result<()> {
         if let Some(value) = settings {
+            if remote {
+                private_files(root, value, &mut self.private);
+            }
             profile(value, self.name.as_deref(), false)?;
         }
         Ok(())

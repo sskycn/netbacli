@@ -1,4 +1,4 @@
-# Local development
+# Local and remote development
 
 [简体中文](dev.zh-CN.md) · [Command reference](commands.md) · [Builds](build.md)
 
@@ -13,6 +13,69 @@ netba dev --project ./api --host 127.0.0.1 --port 9000
 netba dev --type rust --bin api --debounce 250
 netba dev --type netbaui --reload
 ```
+
+## Remote development and joint debugging
+
+Edit locally and use `--remote [user@]host:/absolute/path` to compile, run and check selected applications on another machine. For one application, try `netba dev --remote devbox:/srv/dev --port 9000`. Only a CLI flag selects a destination. With no flag, applications run locally.
+
+### Setup and example
+
+Install matching Netba versions on both hosts. The remote host needs SSH with a POSIX shell, a private writable base directory that already exists, language tools and project dependencies. Verify the host key and noninteractive login with `ssh devbox` first. Use an OpenSSH host alias for custom ports or jump hosts. Make `netba` available on the noninteractive PATH or pass `--remote-bin /opt/netba/bin/netba`. Path segments accept ASCII letters, digits, dots, underscores and hyphens.
+
+This workspace runs the frontend locally and the API remotely. Have the API listen on `HOST` and `PORT` and return 2xx at `/health`. For Node, try `"scripts":{"dev":"node --inspect=127.0.0.1:9229 index.js"}` in `api/package.json`. The application starts the debugger listener and Netba forwards it.
+
+```json
+{
+  "dev": {"port": 8080},
+  "projects": [
+    {
+      "name": "web", "path": "web",
+      "dev": {"role": "frontend", "port": 5173, "dependsOn": ["api"]}
+    },
+    {
+      "name": "api", "path": "api",
+      "dev": {
+        "role": "backend", "port": 9000,
+        "health": {"type": "http", "path": "/health"},
+        "env": {"LOG_LEVEL": "debug"},
+        "remote": {
+          "port": 19000,
+          "include": ["templates/**/*.txt"],
+          "exclude": ["fixtures/private/**"]
+        }
+      }
+    }
+  ]
+}
+```
+
+```sh
+netba dev --remote devbox:/srv/dev --remote-only api --check --json
+netba dev --remote devbox:/srv/dev --remote-only api --doctor
+netba dev --remote devbox:/srv/dev --remote-only api --remote-env LOG_LEVEL --forward 9230:9229 -d --wait
+netba dev status api --json
+netba dev logs api -f
+netba dev restart api
+netba dev stop api
+netba dev start api
+netba dev stop
+```
+
+Open `http://127.0.0.1:8080/` and use same-origin `/api` requests. The gateway keeps its HTTP, WebSocket and HMR routes. Local port 9000 forwards to remote port 19000. Attach the debugger to `127.0.0.1:9230`. Map local `api/` to `services.api.remote.directory` from `status --json` in your IDE. The same forwarding works with a configured Rust or Go debug server. Keep debug listeners private and forward only trusted loopback services.
+
+### Selection, forwarding and control
+
+- Project filters such as `--only` first select members and their dependencies. Then `--remote-only api,worker` chooses which of those members run remotely. Omit it to run all selected Rust, Go, JS and TS applications on the specified host. The gateway, embedded NetbaUI and Docker services stay local. Each remote member has a dedicated SSH connection and checkout. Dependencies wait for actual application readiness. Native builds target the remote host. The `--jobs` limit applies to local compilation.
+- `dev.port` is the local application port. `dev.remote.port` defaults to that number. Add per-member tunnels with `dev.remote.forward` such as `["9230:9229"]`. With one remote application, repeat `--forward LOCAL:REMOTE` or `--reverse LOCAL:REMOTE`. For example, `--reverse 6379:16379` allows the remote application to use local Redis. If the local port belongs to a direct container dependency named `cache`, Netba supplies `NETBA_SERVICE_CACHE_HOST=127.0.0.1` and `NETBA_SERVICE_CACHE_PORT=16379` remotely. Reverse forwarding requires an explicit flag. Ensure that the server permits forwarding and keeps `GatewayPorts` disabled.
+- `--check` validates selection and port conflicts offline. `--doctor` contacts SSH to check the directory and Netba protocol entry point without launching applications or uploading files. The remote worker checks TCP readiness for applications with ports by default. HTTP probes are also supported. On disconnect the local supervisor reconnects according to the restart policy and reconciles sources again. Use `--no-restart` to disable retries.
+- Manage services through the local session. `pid` is the local SSH process and `remotePid` identifies the remote launch process. `sync` records the latest batch’s file count, changed files, removals and payload bytes. Service logs include application output and SSH diagnostics. Stopping closes the channel. The worker terminates its process tree on EOF. During a network partition cleanup depends on SSH detecting the disconnect. A checkout lock prevents simultaneous writers.
+
+### Sync scope and limits
+
+- One-way sync includes common Rust, Go, JS, TS and frontend sources, assets and package manifests inside the selected member. Add templates or extra JSON using `dev.remote.include`. Filter with `dev.remote.exclude` and `dev.ignore`. Use member-relative globs. Shared libraries outside that directory are not synchronized. Selection is independent of Git and can include uncommitted files.
+- The sender skips symlinks, hidden paths, common keys, dotenv files, configured environment files, `netba.json`, `netba.release.json`, dependency trees and build outputs. The worker receives the language settings needed to launch. Applications inherit the remote environment plus Netba controls, the selected environment name and configured values explicitly listed with `--remote-env KEY1,KEY2`. Values travel inside the SSH stream. Source and tool output can still contain secrets. Review the scope and use a trusted host.
+- Initial connections and reconnects compare content digests. Subsequent local filesystem events trigger batched transfers of changed files. Renames count as removal and addition. The worker verifies bytes before replacing individual files and only deletes previously managed files. Restart mode rebuilds or restarts after the batch. Delegated frameworks handle HMR remotely. With `--no-watch` sync occurs only on connection. Limits per member are 100,000 files and 2 GiB of content, with 32 MiB per metadata frame.
+- Checkouts persist under `.netba-dev/<id>/src` in the remote base. The local member path, name and environment determine the ID. Preview the directory using `--check --json`. Preinstall dependencies there as needed. Netba does not run package installation. Sources and tool caches survive shutdown. Remote edits never flow back to the local machine.
 
 ## Environments and Docker dependencies
 
@@ -275,7 +338,7 @@ Use `netba.json` with `netba.release.json` as a fallback. CLI flags override `de
 - `--no-watch` disables Netba watching. Scripts retain their own behavior. Standalone applications without a retry policy exit with the child. NetbaUI builds once and continues serving that preview. This conflicts with `--reload`.
 - In `restart` mode native filesystem events coalesce for 150 ms by default. `--debounce MS` or `dev.debounce` accepts 1 to 60000 milliseconds. Defaults cover language sources and relevant manifests. `dev.watch` adds project-relative globs and `dev.ignore` excludes matches. Generated and dependency directories including `target`, `node_modules`, `build`, `dist`, `.git` and `.netba-cache` are skipped. Delegated scripts and UI previews use their own rules.
 - Rust and Go reuse local toolchain caches. The previous service keeps running during compilation and on compile errors. Successful compilation stops the old process before starting the replacement. Switching can briefly interrupt service. Standalone applications without a retry policy wait for another edit in restart mode.
-- Development uses the local host and skips remote workers, managed build outputs and release archives. Toolchains, scripts and UI previews can still generate their own files.
+- Development runs locally unless you select SSH. It skips the build worker pool, managed build outputs and release archives. Toolchains, scripts and UI previews can still generate their own files.
 
 ## Inspection and events
 

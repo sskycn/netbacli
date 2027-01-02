@@ -66,9 +66,30 @@ impl Process {
         Ok(())
     }
 
+    pub fn channel(
+        cmd: &mut Command,
+        name: &str,
+        log: Option<&crate::LogSink>,
+    ) -> io::Result<(Self, std::process::ChildStdin, std::process::ChildStdout)> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        if log.is_some() {
+            cmd.stderr(Stdio::piped());
+        }
+        let mut process = Self::group(cmd)?;
+        if let (Some(log), Some(pipe)) = (log, process.child.stderr.take()) {
+            process.capture(pipe, name, "stderr", log.clone())?;
+        }
+        let input = process.child.stdin.take().unwrap();
+        let output = process.child.stdout.take().unwrap();
+        Ok((process, input, output))
+    }
+
     fn spawn(cmd: &mut Command) -> io::Result<Self> {
-        cmd.stdin(Stdio::null())
-            .env_remove("NETBA_CACHE_TOKEN")
+        Self::group(cmd.stdin(Stdio::null()))
+    }
+
+    fn group(cmd: &mut Command) -> io::Result<Self> {
+        cmd.env_remove("NETBA_CACHE_TOKEN")
             .env_remove("NETBA_DEPS_DIR");
         #[cfg(unix)]
         {

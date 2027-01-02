@@ -1,4 +1,4 @@
-//! A host-local development plan. The CLI owns signals, output and the
+//! A development plan for local and SSH applications. The CLI owns signals, output and the
 //! embedded UI adapter. Each external service owns its own supervisor.
 mod control;
 #[cfg(unix)]
@@ -13,6 +13,8 @@ mod lifecycle;
 mod workspace;
 pub use workspace::{Development, Role, Selection, Session, Workspace};
 mod process;
+mod remote;
+pub use remote::{Options as RemoteOptions, serve as serve_remote};
 mod watch;
 
 use netba_build::{
@@ -26,6 +28,7 @@ use std::{num::NonZeroU16, path::PathBuf};
 #[derive(Default)]
 pub struct Options {
     pub root: PathBuf,
+    pub remote: RemoteOptions,
     pub environment: Option<String>,
     pub env_file: Option<String>,
     pub kind: Option<Kind>,
@@ -43,6 +46,7 @@ pub struct Options {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Settings {
+    remote: remote::Config,
     env: Option<Value>,
     env_file: Option<String>,
     role: Option<Role>,
@@ -75,6 +79,8 @@ enum Target {
 
 pub struct Plan {
     target: Target,
+    remote: Option<Box<remote::Remote>>,
+    changes: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     vars: environment::Vars,
     pub environment: Option<String>,
     pub host: Option<String>,
@@ -120,7 +126,11 @@ impl Settings {
 }
 
 impl Options {
-    pub fn plan(mut self, selection: Selection) -> Result<Development> {
+    pub fn plan(self, selection: Selection) -> Result<Development> {
+        let remote = self.remote.clone();
+        remote.validate(self.resolve(selection)?)
+    }
+    fn resolve(mut self, selection: Selection) -> Result<Development> {
         let root = if self.root.as_os_str().is_empty() {
             std::path::Path::new(".")
         } else {
@@ -163,6 +173,7 @@ impl Options {
         settings: Settings,
         env: &environment::Environment,
     ) -> Result<Plan> {
+        let remote = self.remote.selected(project.name(), project.kind);
         let vars = env.vars(
             &project.root,
             settings.env_file.as_deref(),
@@ -173,7 +184,13 @@ impl Options {
             return Err("dev.dependsOn requires a workspace".into());
         }
         let kind = project.kind;
-        let host = self.host.or(settings.host);
+        let mut host = self.host.or(settings.host);
+        if remote {
+            if workspace::ip(host.as_deref())? != std::net::Ipv4Addr::LOCALHOST {
+                return Err("SSH forwarding requires 127.0.0.1".into());
+            }
+            host = Some("127.0.0.1".into());
+        }
         if host
             .as_ref()
             .is_some_and(|h| h.trim().is_empty() || h.contains(char::is_control))
@@ -191,6 +208,7 @@ impl Options {
         }
         let probe = settings
             .health
+            .or_else(|| (remote && port.is_some()).then(health::Health::default))
             .map(|health| {
                 let host = workspace::ip(host.as_deref())?;
                 let port = port.ok_or("Health checks require a dev port")?.get();
@@ -199,7 +217,7 @@ impl Options {
             .transpose()?;
         let mut restart = settings
             .restart
-            .or_else(|| probe.as_ref().map(|_| lifecycle::Restart::default()))
+            .or_else(|| (remote || probe.is_some()).then(lifecycle::Restart::default))
             .map(lifecycle::Restart::validate)
             .transpose()?;
         if self.no_restart
@@ -235,7 +253,8 @@ impl Options {
         if !(1..=60000).contains(&debounce) {
             return Err("Expected debounce of 1-60000 ms".into());
         }
-        let launcher = project.prepare(bin, script.as_deref())?;
+        let recipe = remote.then(|| project.recipe());
+        let launcher = project.prepare(bin.clone(), script.as_deref())?;
         let delegate = kind == Kind::Netbaui || launcher.script().is_some_and(self_watching);
         let mut mode = settings.watch_mode.unwrap_or(if delegate {
             WatchMode::Delegate
@@ -254,7 +273,9 @@ impl Options {
         let filter = (mode == WatchMode::Restart)
             .then(|| watch::patterns(kind, &settings.watch, &settings.ignore))
             .transpose()?;
-        Ok(Plan {
+        let mut plan = Plan {
+            remote: None,
+            changes: None,
             target: Target::App(launcher),
             vars,
             environment: env.name.clone(),
@@ -267,7 +288,19 @@ impl Options {
             patterns: settings.watch,
             ignore: settings.ignore,
             filter,
-        })
+        };
+        if let Some(recipe) = recipe {
+            plan.remote = Some(Box::new(remote::Remote::new(
+                &plan,
+                &self.remote,
+                settings.remote,
+                recipe,
+                bin,
+                script,
+                env.private.clone(),
+            )?));
+        }
+        Ok(plan)
     }
 }
 
@@ -309,6 +342,10 @@ impl Plan {
             "dependsOn":self.service.names(),"level":self.service.level,
             "health":self.service.probe.as_ref().map(|p| &p.config),
             "readyTimeoutMs":self.service.timeout_ms,"restart":self.service.restart});
+        if let Some(remote) = &self.remote {
+            value["remote"] = remote.preview(self);
+            value["envKeys"] = value["remote"]["envKeys"].clone();
+        }
         if let Target::Container(c) = &self.target {
             c.describe(&mut value);
         }

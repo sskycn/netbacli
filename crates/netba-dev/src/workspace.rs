@@ -178,6 +178,9 @@ impl Workspace {
             wait,
         }
     }
+    pub(crate) fn gateway_port(&self) -> Option<u16> {
+        self.gateway.as_ref().map(|g| g.address.port())
+    }
     pub fn wait_requested(&self) -> bool {
         self.wait
     }
@@ -187,7 +190,7 @@ impl Workspace {
         selection: Selection,
         settings: Option<Value>,
         projects: Vec<Project>,
-        env: Environment,
+        mut env: Environment,
     ) -> Result<Self> {
         if opts.bin.is_some() || opts.script.is_some() || opts.kind.is_some() {
             return Err("Configure bin, script and type on individual workspace members".into());
@@ -196,7 +199,11 @@ impl Workspace {
         let mut entries = Vec::with_capacity(projects.len());
         for mut project in projects {
             let name = project.name().ok_or("Expected member name")?.to_owned();
-            env.member(&mut project.settings)?;
+            env.member(
+                &project.root,
+                opts.remote.destination.is_some(),
+                &mut project.settings,
+            )?;
             let settings = Settings::read(&mut project).map_err(|e| format!("{name}: {e}"))?;
             let role = settings.role.unwrap_or_else(|| {
                 if project.server() || matches!(project.kind, Kind::Go | Kind::Rust) {
@@ -376,6 +383,7 @@ impl Workspace {
                         no_restart: opts.no_restart,
                         host: Some(host.to_string()),
                         no_watch: opts.no_watch,
+                        remote: opts.remote.clone(),
                         debounce,
                         ..Default::default()
                     }
@@ -425,6 +433,10 @@ impl Workspace {
                 if let Some((key, port)) = endpoints.get(dep) {
                     if !keys.insert(key) {
                         return Err("Conflicting container environment keys".into());
+                    }
+                    if let Some(remote) = &mut m.plan.remote {
+                        remote.dependency(key, port.get());
+                        continue;
                     }
                     m.plan
                         .vars
@@ -514,6 +526,7 @@ impl Workspace {
                 let signal = member.plan.service.available.clone();
                 session.on_stop(move || signal.wake());
             }
+            member.plan.check_forwards()?;
             if let Some(addr) = member.address {
                 TcpListener::bind(addr)
                     .map_err(|e| format!("{} cannot bind {addr}: {e}", member.plan.name()))?;
@@ -522,7 +535,7 @@ impl Workspace {
         let driver = self
             .members
             .iter()
-            .any(|m| m.plan.service.probe.is_some())
+            .any(|m| m.plan.remote.is_none() && m.plan.service.probe.is_some())
             .then(crate::health::Driver::new)
             .transpose()?;
         let slots = crate::engine::Slots::new(self.jobs);

@@ -14,7 +14,7 @@ const MAX_FILES: usize = 100_000;
 const MAX_INDEX: usize = 4 * 1024 * 1024;
 const MAX_NAME: usize = 4096;
 
-pub(crate) fn field(out: &mut impl Write, bytes: &[u8], limit: usize) -> Result<()> {
+pub fn field(out: &mut impl Write, bytes: &[u8], limit: usize) -> Result<()> {
     if bytes.is_empty() || bytes.len() > limit {
         return Err("Invalid cache metadata length".into());
     }
@@ -29,7 +29,7 @@ fn number(input: &mut impl Read) -> Result<u32> {
     Ok(u32::from_be_bytes(buf))
 }
 
-pub(crate) fn bytes(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
+pub fn bytes(input: &mut impl Read, limit: usize) -> Result<Vec<u8>> {
     let n = number(input)? as usize;
     if n == 0 || n > limit {
         return Err("Invalid cache field size".into());
@@ -90,7 +90,7 @@ pub(crate) fn decode(
     Ok((pending, files, digest))
 }
 
-pub(crate) fn write_files<'a>(
+pub fn write_files<'a>(
     out: &mut impl Write,
     files: impl ExactSizeIterator<Item = (&'a str, PathBuf)>,
     header: u64,
@@ -125,7 +125,7 @@ pub(crate) fn write_files<'a>(
     Ok(())
 }
 
-pub(crate) fn read_files(input: &mut impl Read, dir: &Path, dependencies: bool) -> Result<()> {
+pub fn read_files(input: &mut impl Read, dir: &Path, dependencies: bool) -> Result<()> {
     let n = number(input)? as usize;
     if n == 0 || n > MAX_FILES {
         return Err("Invalid file count".into());
@@ -156,7 +156,7 @@ pub(crate) fn read_files(input: &mut impl Read, dir: &Path, dependencies: bool) 
     Ok(())
 }
 
-pub(crate) fn validate_name(name: &str, dependencies: bool) -> Result<()> {
+pub fn validate_name(name: &str, dependencies: bool) -> Result<()> {
     if name.is_empty() || name.len() > MAX_NAME {
         return Err("Invalid remote path length".into());
     }

@@ -46,7 +46,7 @@ pub(crate) struct Sources {
     paths: BTreeMap<String, PathBuf>,
 }
 
-fn hash(path: &Path) -> Result<String> {
+pub fn hash(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0; 65536];

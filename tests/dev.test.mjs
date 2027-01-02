@@ -641,11 +641,30 @@ test('background Rust captures diagnostics without consuming the Cargo artifact 
       const [port]=await ports();
       const s=run('-d','--wait','--port',String(port));
       write('src/main.rs','invalid');
-      const failed=await wait(p=>p.services.example.lastError);
-      assert.equal(failed.services.example.pid,s.services.example.pid);
+      const failed=await wait(p=>p.services.example.lastError?.includes('Compilation failed'));
       const logs=invoke(['logs','example']);
+      const events=logs.filter(r=>r.stream==='event').map(r=>r.message);
+      assert.equal(failed.services.example.pid,s.services.example.pid,JSON.stringify(events));
+      assert.equal(events.filter(m=>m==='building').length,2,JSON.stringify(events));
       assert.ok(logs.some(r=>r.stream==='stdout' && r.message==='from Rust'),JSON.stringify(logs.filter(r=>r.stream==='event')));
       assert.ok(logs.some(r=>r.stream==='stderr' && r.message.includes('error')));
       assert.ok(!logs.some(r=>r.message.includes('"reason":"compiler-artifact"')));
     });
   });
+
+test('Linux inotify registers new directories and rebuilds only for source files', {skip:process.platform!=='linux'}, async()=>{
+  const entry="require('node:fs').writeFileSync('pid',String(process.pid)); setInterval(()=>{},1000)";
+  await session({'package.json':'{}','index.js':entry},async({cwd,read,wait,write,events})=>{
+    await wait(()=>read('pid'));
+    const first=read('pid');
+    mkdirSync(join(cwd,'empty'));
+    mkdirSync(join(cwd,'targetABC123'));
+    await delay(400);
+    renameSync(join(cwd,'targetABC123'),join(cwd,'target'));
+    assert.equal(read('pid'),first,JSON.stringify(events()));
+    mkdirSync(join(cwd,'target','pages'));
+    write('target/pages/app.js','export const x=1');
+    renameSync(join(cwd,'target','pages'),join(cwd,'empty','pages'));
+    await wait(()=>read('pid') && read('pid')!==first);
+  });
+});

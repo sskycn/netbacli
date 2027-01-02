@@ -79,6 +79,10 @@ struct Pending {
 }
 
 pub struct Monitor {
+    #[cfg(target_os = "linux")]
+    root: PathBuf,
+    #[cfg(target_os = "linux")]
+    patterns: Filter,
     watcher: RecommendedWatcher,
     pending: Arc<Mutex<Pending>>,
     delay: Duration,
@@ -108,6 +112,8 @@ impl Monitor {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let state = pending.clone();
         let base = root.to_owned();
+        #[cfg(target_os = "linux")]
+        let scan_patterns = patterns.clone();
         let owner = std::thread::current();
         #[cfg(target_os = "macos")]
         let since = std::time::SystemTime::now();
@@ -141,8 +147,8 @@ impl Monitor {
                                 ))
                                 && path.symlink_metadata().is_ok_and(|m| m.is_dir())
                             {
-                                state.directories.insert(path.clone());
-                                state.change = Some((Instant::now(), relative.into()));
+                                state.directories.insert(path);
+                                owner.unpark();
                                 continue;
                             }
                             if patterns.include.is_match(relative)
@@ -172,6 +178,10 @@ impl Monitor {
             Config::default().with_follow_symlinks(false),
         )?;
         let mut this = Self {
+            #[cfg(target_os = "linux")]
+            root: root.to_owned(),
+            #[cfg(target_os = "linux")]
+            patterns: scan_patterns,
             watcher,
             pending,
             delay,
@@ -183,18 +193,34 @@ impl Monitor {
     // Avoid allocating inotify watches for build trees and installed packages.
     #[cfg(target_os = "linux")]
     fn register(&mut self, root: &Path) -> Result<()> {
+        // Cargo creates a temporary directory and renames it to target.
+        // A new directory alone is not an edit. Look for matching files
+        // added before its watches were installed, including moved trees.
+        let scan = root != self.root;
+        let mut found = None;
         for entry in walkdir::WalkDir::new(root)
             .follow_root_links(false)
             .into_iter()
             .filter_entry(|e| {
-                e.depth() == 0 || e.file_type().is_dir() && !ignored(Path::new(e.file_name()))
+                e.depth() == 0
+                    || (scan || e.file_type().is_dir()) && !ignored(Path::new(e.file_name()))
             })
         {
             let entry = entry?;
             if entry.file_type().is_dir() {
                 self.watcher
                     .watch(entry.path(), RecursiveMode::NonRecursive)?;
+            } else if scan && found.is_none() && entry.file_type().is_file() {
+                let relative = entry.path().strip_prefix(&self.root)?;
+                if self.patterns.include.is_match(relative)
+                    && !self.patterns.exclude.is_match(relative)
+                {
+                    found = Some(relative.to_owned());
+                }
             }
+        }
+        if let Some(relative) = found {
+            self.pending.lock().unwrap().change = Some((Instant::now(), relative));
         }
         Ok(())
     }
@@ -209,8 +235,11 @@ impl Monitor {
         {
             let dirs = std::mem::take(&mut self.pending.lock().unwrap().directories);
             for dir in dirs {
-                if dir.is_dir() {
-                    self.register(&dir)?;
+                if dir.is_dir()
+                    && let Err(error) = self.register(&dir)
+                    && dir.exists()
+                {
+                    return Err(error);
                 }
             }
         }

@@ -34,6 +34,8 @@ For visual editing, install the matching [Netba Studio](https://github.com/sskyc
 Run `netba build` in a Rust, Go, JS, TS or NetbaUI project. Native builds default to release mode for the host. Use `--debug` for development. See [build configuration, targets and workspaces](docs/build.md).
 
 ```sh
+netba build --list-targets --type go
+netba build --doctor
 netba build --check --json
 netba build --test
 # In a Rust or Go project with a cross toolchain

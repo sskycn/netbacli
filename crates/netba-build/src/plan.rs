@@ -206,12 +206,14 @@ fn expand(
     let mut package_version = None;
     let mut has_node = false;
     let mut has_native = false;
+    let mut scoped = options.project_targets.keys().collect::<BTreeSet<_>>();
     for (dir, member) in members(root, cfg, options)? {
         let kind = match options.kind.or(member.kind) {
             Some(k) => k,
             None => config::detect(&dir)?,
         };
         member.validate(kind)?;
+        let tools = member.tools(kind)?;
         let ui = kind == Kind::Netbaui;
         let node = matches!(kind, Kind::Js | Kind::Ts);
         let native = matches!(kind, Kind::Rust | Kind::Go);
@@ -246,7 +248,15 @@ fn expand(
             &member.targets
         };
         unique(configured)?;
-        let targets = if !options.targets.is_empty() && (!workspace || native) {
+        let targets = if let Some(targets) = options.project_targets.get(&name) {
+            if !workspace || !native || targets.is_empty() {
+                return Err(
+                    format!("--project-target requires a native workspace member: {name}").into(),
+                );
+            }
+            scoped.remove(&name);
+            targets.as_slice()
+        } else if !options.targets.is_empty() && (!workspace || native) {
             options.targets.as_slice()
         } else if !configured.is_empty() {
             configured.as_slice()
@@ -256,7 +266,11 @@ fn expand(
             std::slice::from_ref(&default)
         };
         for target in targets {
-            target::validate(kind, target, server)?;
+            target::validate(kind, target, server).map_err(|e| format!("{name}: {e}"))?;
+            let mut build = build.clone();
+            if let Some(tool) = tools.get(target) {
+                build.tool(target, tool)?;
+            }
             let archive = archive(
                 options
                     .archive
@@ -285,9 +299,12 @@ fn expand(
                 } else {
                     vec![]
                 },
-                build: build.clone(),
+                build,
             });
         }
+    }
+    if let Some(name) = scoped.first() {
+        return Err(format!("Unknown or unselected --project-target member: {name}").into());
     }
     if options.install && !has_node {
         return Err("--install requires js or ts".into());
@@ -397,22 +414,31 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         }
     };
     normalize(&mut options.targets);
+    for (project, targets) in &mut options.project_targets {
+        component(project)?;
+        normalize(targets);
+        unique(targets)?;
+    }
     normalize(&mut cfg.targets);
     for project in cfg.projects.iter_mut().flatten() {
         normalize(&mut project.targets);
     }
 
     let workspace = cfg.projects.is_some();
-    if options.all && !options.targets.is_empty() {
-        return Err("Choose --all or --target".into());
+    if options.all && (!options.targets.is_empty() || !options.project_targets.is_empty()) {
+        return Err("Choose --all or target overrides".into());
     }
     unique(&options.targets)?;
+    if workspace {
+        for name in &options.targets {
+            if target::lookup(name).is_none() && *name != target::host() {
+                return Err(format!("Unsupported workspace target: {name}").into());
+            }
+        }
+    }
     unique(&cfg.targets)?;
-    let jobs = options.jobs.or(cfg.jobs).unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4)
-    });
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let jobs = options.jobs.or(cfg.jobs).unwrap_or(cpus.min(4));
     if !(1..=64).contains(&jobs) {
         return Err("Expected 1 to 64 jobs".into());
     }
@@ -438,6 +464,7 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         managed_output(output)?
     };
     let jobs = jobs.min(tasks.len());
+    let threads = (jobs > 1).then(|| (cpus / jobs).max(1).to_string());
     let mut seen = BTreeSet::new();
     for task in &mut tasks {
         if !release
@@ -447,7 +474,13 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         }
         task.check_sources(&output)?;
         task.build
-            .configure(&task.target, seen.insert(task.root.clone()), jobs)?;
+            .configure(
+                &task.target,
+                seen.insert(task.root.clone()),
+                threads.as_deref(),
+                &task.name,
+            )
+            .map_err(|e| format!("{} [{}]: {e}", task.name, task.target))?;
         task.build.bind(&task.name, &version);
     }
     let kind = if workspace {

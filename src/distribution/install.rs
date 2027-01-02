@@ -116,7 +116,8 @@ pub fn validate_options(args: &Args, target: &str) -> Result<()> {
     let machine = host();
     if target != machine
         && !(machine.starts_with("linux-") && target == format!("{machine}-musl"))
-        && !(machine == "windows-amd64" && target == "windows-amd64-gnu")
+        && !(matches!(machine.as_str(), "windows-amd64" | "windows-386")
+            && target == format!("{machine}-gnu"))
     {
         return Err(format!("Cannot install {target} on {machine}").into());
     }

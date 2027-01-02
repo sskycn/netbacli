@@ -12,6 +12,8 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `dev`, `run` | Start the application preview. Add `--reload` for live refresh. |
 | `watch` | Rebuild on changes without opening a listener. Stop with Ctrl+C. |
 | `netba build [--target OS-ARCH,...] [--jobs N]` | [Build Rust, Go, JS, TS and NetbaUI](build.md). Use `--check --json` to preview or `--debug` for development. |
+| `netba build --list-targets [--type rust]` | List platforms offline. Use `netba build --doctor --json` to inspect the selected projects' toolchains. |
+| `netba build --project-target api=linux-armv7,linux-riscv64 --project-target worker=host` | Set targets per workspace member. Combine with `--only` to filter projects. |
 | `netba ui build [--manifest]` | Compile production pages and assets. Use `--analyze` for optimization details. |
 | `check [--deep]` | Validate without publishing. Deep checks compare a previous production build. |
 | `test` | Check the rendered pages for accessibility and deprecated markup. |
@@ -21,7 +23,7 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `content [--write]` | Review or apply site content updates. |
 | `upgrade [--rollback ID]` | Review changes to generated files. Use `--write --expect HASH` with a reviewed plan. |
 | `publish` | Apply managed content, build and verify the application. |
-| `netba release [DIR]` | [Release Rust, Go, JS, TS or NetbaUI](release.md). Use `--target`, `--jobs` and `--only`. Inspect the plan with `--check`. |
+| `netba release [DIR]` | [Release Rust, Go, JS, TS or NetbaUI](release.md). Use `--target`, `--project-target`, `--jobs` and `--only`. Inspect the plan with `--check`. |
 | `netba release push DIR`, `netba release pull NAME VERSION DIR` | [Distribution, installation and rollback](distribution.md) via `--github OWNER/REPO` or `--registry PATH_OR_URL`. |
 | `netba install --release DIR`, `netba update --release DIR` | Switch the local registration. Restore with `netba rollback NAME VERSION`. |
 | `netba deploy HOST:/ROOT --release DIR` | Deploy a verified application. Restore with `netba rollback HOST:/ROOT ID`. |

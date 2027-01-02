@@ -1,5 +1,6 @@
 //! Shared project detection, target planning, bounded compilation and file collection.
 mod config;
+mod doctor;
 mod files;
 mod install;
 mod output;
@@ -9,6 +10,7 @@ mod scheduler;
 mod target;
 
 pub use config::{Archive, Kind, Profile, component};
+pub use doctor::Report as DoctorReport;
 pub use files::{Files, checked};
 pub use install::install_new;
 pub use output::{Artifact, BuildReport};
@@ -17,7 +19,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-pub use target::host;
+pub use target::{TARGETS, Target, host};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -33,6 +35,7 @@ pub struct Options {
     pub test: bool,
     pub install: bool,
     pub targets: Vec<String>,
+    pub project_targets: std::collections::BTreeMap<String, Vec<String>>,
     pub all: bool,
     pub only: Vec<String>,
     pub jobs: Option<usize>,
@@ -48,6 +51,10 @@ impl Locks {
     }
 }
 impl Plan {
+    pub(crate) fn projects(&self) -> Vec<&[Task]> {
+        self.tasks().chunk_by(|a, b| a.root == b.root).collect()
+    }
+
     pub fn lock(&self) -> Result<Locks> {
         let tasks = self.tasks();
         // Always lock canonical roots in the same order, including standalone
@@ -77,8 +84,12 @@ impl Plan {
         let tasks = self.tasks();
         // Install/test exactly once per project, on the host. No target starts
         // until the pre-build steps have succeeded.
-        let mut projects = tasks.iter().collect::<Vec<_>>();
-        projects.dedup_by_key(|task| &task.root);
+        let groups = self.projects();
+        let projects = groups
+            .iter()
+            .map(|g| &g[0])
+            .filter(|task| task.build.needs_preparation())
+            .collect::<Vec<_>>();
         scheduler::parallel(self.jobs, projects.len(), |i| {
             let task = projects[i];
             task.build
@@ -86,7 +97,7 @@ impl Plan {
                 .map_err(|e| format!("{}: {e}", task.name).into())
         })?;
 
-        scheduler::parallel(self.jobs, tasks.len(), |i| {
+        scheduler::targets(self.jobs, &groups, |i| {
             let task = &tasks[i];
             let work = stage.join(i.to_string());
             let run = || -> Result<T> {

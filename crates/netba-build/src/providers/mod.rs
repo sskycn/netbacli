@@ -16,10 +16,10 @@ use std::{
 
 #[derive(Clone, Serialize)]
 pub struct Step {
-    program: String,
+    pub(crate) program: String,
     args: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    env: BTreeMap<String, String>,
+    pub(crate) env: BTreeMap<String, String>,
 }
 
 impl Step {
@@ -109,7 +109,29 @@ pub(crate) fn prepare(
 }
 
 impl Build {
-    pub fn configure(&mut self, target: &str, first: bool, parallelism: usize) -> Result<()> {
+    pub(crate) fn tool(&mut self, name: &str, tool: &str) -> Result<()> {
+        let step = self.steps.last_mut().ok_or("Expected native build")?;
+        match self.payload {
+            Payload::Go => {
+                step.env.insert("CGO_ENABLED".into(), "1".into());
+                step.env.insert("CC".into(), tool.into());
+            }
+            Payload::Cargo { .. } => {
+                let key = crate::target::linker_key(crate::target::rust_triple(name)?);
+                step.env.insert(key, tool.into());
+            }
+            _ => return Err("Expected native build".into()),
+        }
+        Ok(())
+    }
+
+    pub fn configure(
+        &mut self,
+        target: &str,
+        first: bool,
+        threads: Option<&str>,
+        project: &str,
+    ) -> Result<()> {
         if !matches!(self.payload, Payload::Cargo { .. } | Payload::Go) {
             return Ok(());
         }
@@ -118,11 +140,25 @@ impl Build {
         }
         let build = self.steps.last_mut().unwrap();
         if matches!(self.payload, Payload::Go) {
-            let (os, arch) = target.split_once('-').unwrap();
+            let (os, arch, arm) = crate::target::go_target(target)?;
+            if let Some(arm) = arm {
+                build.env.insert("GOARM".into(), arm.into());
+            }
+            if arch == "wasm" && build.env.get("CGO_ENABLED").is_some_and(|v| v == "1") {
+                return Err("Go WebAssembly targets require cgo=false".into());
+            }
             build.env.insert("GOOS".into(), os.into());
             build.env.insert("GOARCH".into(), arch.into());
             if target != crate::target::host() {
-                build.env.entry("CGO_ENABLED".into()).or_insert("0".into());
+                // Android executables other than arm64 need the external linker.
+                let external = os == "android" && arch != "arm64";
+                let cgo = build
+                    .env
+                    .entry("CGO_ENABLED".into())
+                    .or_insert_with(|| u8::from(external).to_string());
+                if external && cgo == "0" {
+                    return Err(format!("{target} needs CGO and the Android NDK").into());
+                }
             }
         } else if target != crate::target::host() {
             let triple = crate::target::rust_triple(target)?;
@@ -130,18 +166,17 @@ impl Build {
         } else {
             build.args.push("--target=host-tuple".into());
         }
-        if parallelism > 1 {
-            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-            let threads = (cpus / parallelism).max(1).to_string();
+        if let Some(threads) = threads {
             for step in &mut self.steps {
                 if step.program == "cargo" {
                     // Cargo serializes builds sharing the same target directory.
-                    // Keep a reusable cache per platform for parallel releases.
+                    // Keep a reusable cache per target and project.
                     let cache = std::env::var_os("CARGO_TARGET_DIR")
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("target"))
                         .join("netba-release")
-                        .join(target);
+                        .join(target)
+                        .join(project);
                     step.env.insert(
                         "CARGO_TARGET_DIR".into(),
                         cache
@@ -149,9 +184,9 @@ impl Build {
                             .ok_or("Expected UTF-8 Cargo target directory")?
                             .into(),
                     );
-                    step.env.insert("CARGO_BUILD_JOBS".into(), threads.clone());
+                    step.env.insert("CARGO_BUILD_JOBS".into(), threads.into());
                 } else {
-                    step.env.insert("GOMAXPROCS".into(), threads.clone());
+                    step.env.insert("GOMAXPROCS".into(), threads.into());
                 }
             }
         }
@@ -173,6 +208,10 @@ impl Build {
             self.payload,
             Payload::Ui | Payload::Server { build: false, .. }
         )
+    }
+
+    pub(crate) fn needs_preparation(&self) -> bool {
+        self.steps.len() > usize::from(self.has_build())
     }
 
     pub fn prepare_project(&self, root: &Path) -> Result<()> {

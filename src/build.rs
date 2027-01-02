@@ -17,23 +17,34 @@ Build trusted Rust, Go, JS, TS and NetbaUI projects.
   --profile debug|release  Equivalent named profile
   --out-dir DIR            Output root (build, or the standalone UI site directory)
   --target OS-ARCH,...     Override native targets, e.g. linux-amd64,linux-arm64
+  --project-target NAME=OS-ARCH,...   Override one native member (repeatable)
   --all                    Require configured targets for selected native projects
   --only NAME,...          Select workspace members
   --jobs N                 Concurrent tasks (1-64, default up to 4)
   --install                Install locked Node dependencies before building
   --test                   Run tests once per project
+  --list-targets           List supported platforms (optional --type, no project)
+  --doctor                 Inspect selected tools and targets without building
   --check                  Preview the plan without running builds or writing
   --json                   Write a structured result to stdout
 
 Standalone NetbaUI supports --manifest and --analyze. See netba ui --help.
 Use netba release for versioned archives and checksums.";
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Run,
+    Check,
+    List,
+    Doctor,
+}
+
 pub(crate) fn parse(
     args: &[String],
     release: bool,
-) -> Result<(Options, bool, cli::Invocation), String> {
+) -> Result<(Options, Mode, cli::Invocation), String> {
     let mut request = Options::default();
-    let mut check = false;
+    let mut mode = Mode::Run;
     let mut seen = HashSet::new();
     let mut rest = vec![];
     let mut args = args.iter().cloned().peekable();
@@ -51,6 +62,7 @@ pub(crate) fn parse(
                 | "--jobs"
                 | "--all"
                 | "--target"
+                | "--project-target"
                 | "--only"
                 | "--check"
                 | "--test"
@@ -64,7 +76,12 @@ pub(crate) fn parse(
         } else {
             matches!(
                 key,
-                "--debug" | "--release" | "--profile" | "--build-config"
+                "--debug"
+                    | "--release"
+                    | "--profile"
+                    | "--build-config"
+                    | "--list-targets"
+                    | "--doctor"
             )
         };
         if !shared && !specific {
@@ -73,10 +90,11 @@ pub(crate) fn parse(
         }
         let canonical = match key {
             "--no-archive" => "--archive",
+            "--doctor" | "--check" | "--list-targets" => "inspection",
             "--debug" | "--release" => "--profile",
             _ => key,
         };
-        if !seen.insert(canonical.to_owned()) {
+        if !seen.insert(canonical.to_owned()) && key != "--project-target" {
             return Err(format!("Duplicate or conflicting option {key}"));
         }
         let mut value = || cli::option_value(key, inline, &mut args, false);
@@ -90,6 +108,22 @@ pub(crate) fn parse(
                 )
             }
             "--target" => request.targets = value()?.split(',').map(String::from).collect(),
+            "--project-target" => {
+                let spec = value()?;
+                let (project, targets) = spec
+                    .split_once('=')
+                    .ok_or("Expected --project-target NAME=OS-ARCH,...")?;
+                if request
+                    .project_targets
+                    .insert(
+                        project.into(),
+                        targets.split(',').map(String::from).collect(),
+                    )
+                    .is_some()
+                {
+                    return Err(format!("Duplicate --project-target for {project}"));
+                }
+            }
             "--only" => request.only = value()?.split(',').map(String::from).collect(),
             "--profile" => {
                 request.profile = Some(
@@ -118,7 +152,9 @@ pub(crate) fn parse(
             "--no-archive" => request.archive = Some(Archive::None),
             "--test" => request.test = true,
             "--install" => request.install = true,
-            "--check" => check = true,
+            "--check" => mode = Mode::Check,
+            "--doctor" => mode = Mode::Doctor,
+            "--list-targets" => mode = Mode::List,
             _ => unreachable!(),
         }
     }
@@ -144,7 +180,20 @@ pub(crate) fn parse(
         [dir] if !dir.is_empty() => request.output = Some(PathBuf::from(dir)),
         _ => return Err("Expected at most one output directory".into()),
     }
-    Ok((request, check, parsed))
+    if mode == Mode::List
+        && (seen
+            .iter()
+            .any(|k| !matches!(k.as_str(), "inspection" | "--type"))
+            || native.analyze
+            || parsed.options.config.is_some()
+            || parsed.options.ui_root.is_some()
+            || !parsed.options.overrides.is_empty()
+            || parsed.options.output.is_some()
+            || request.kind == Some(Kind::Workspace))
+    {
+        return Err("--list-targets only accepts --type and global flags".into());
+    }
+    Ok((request, mode, parsed))
 }
 
 fn apply_profile(options: &mut ProjectOptions, profile: Profile) {
@@ -189,7 +238,11 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let (mut request, check, parsed) = parse(args, false).map_err(|e| format!("NB5002 {e}"))?;
+    let (mut request, mode, parsed) = parse(args, false).map_err(|e| format!("NB5002 {e}"))?;
+    if mode == Mode::List {
+        return Ok(list(request.kind, flags.json));
+    }
+    let check = mode == Mode::Check;
     let Action::Native(native) = parsed.action else {
         unreachable!()
     };
@@ -231,7 +284,7 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("dist"),
             );
-        } else {
+        } else if mode == Mode::Run {
             if test {
                 test_ui(options.clone())?;
             }
@@ -250,6 +303,21 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         apply_profile(&mut opts, plan.profile);
         opts
     };
+    if mode == Mode::Doctor {
+        let report = plan
+            .doctor(|root| {
+                let mut opts = if standalone {
+                    options.clone()
+                } else {
+                    member(root)
+                };
+                opts.read_settings().map_err(|e| e.to_string())?;
+                netba_tools::check_ui(&mut opts)?;
+                Ok(netbaui_compiler::UI_VERSION.into())
+            })
+            .map_err(|e| format!("NB5001 {e}"))?;
+        return doctor(report, flags.json);
+    }
     if !standalone && (check || test) {
         for task in plan.tasks().iter().filter(|t| t.kind == Kind::Netbaui) {
             let opts = member(&task.root);
@@ -290,4 +358,90 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn list(kind: Option<Kind>, json: bool) -> ExitCode {
+    use serde_json::json;
+    let host = netba_build::host();
+    let mut targets = vec![];
+    for t in netba_build::TARGETS {
+        let mut types = vec![];
+        if t.rust.is_some() {
+            types.push(Kind::Rust)
+        }
+        if t.go.is_some() {
+            types.push(Kind::Go)
+        }
+        if t.name == host {
+            types.extend([Kind::Js, Kind::Ts]);
+        }
+        if kind.is_some_and(|k| !types.contains(&k)) {
+            continue;
+        }
+        let mut value = json!(t);
+        value["types"] = json!(types);
+        targets.push(value);
+    }
+    if matches!(kind, None | Some(Kind::Js | Kind::Ts | Kind::Netbaui)) {
+        targets.push(json!({"name":"web","types":["js","ts","netbaui"]}));
+    }
+    if json {
+        outln!("{}", json!({"host":host,"targets":targets}));
+    } else {
+        outln!("{:<23} {:<38} {:<20} Types", "Target", "Rust", "Go");
+        for t in targets {
+            let mut go = t["go"].as_str().unwrap_or("-").to_owned();
+            if let Some(arm) = t["goArm"].as_str() {
+                go.push_str(&format!(" GOARM={arm}"))
+            }
+            let types = t["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            outln!(
+                "{:<23} {:<38} {:<20} {types}",
+                t["name"].as_str().unwrap(),
+                t["rust"].as_str().unwrap_or("-"),
+                go
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn doctor(report: netba_build::DoctorReport, json: bool) -> Result<ExitCode, String> {
+    if json {
+        outln!(
+            "{}",
+            serde_json::to_string(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        outln!("Host  {}", report.host);
+        for project in &report.projects {
+            outln!("{}", project.name);
+            for (tool, version) in &project.tools {
+                outln!("  {tool}  {version}");
+            }
+            for message in &project.errors {
+                errln!("  {message}");
+            }
+            for target in &project.targets {
+                outln!(
+                    "  {:<8} {}  {}",
+                    target.status,
+                    target.target,
+                    target.detail
+                );
+            }
+        }
+    }
+    if report.success {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        errln!("NB5001 Toolchain checks failed");
+        Ok(ExitCode::FAILURE)
+    }
 }

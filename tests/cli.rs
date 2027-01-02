@@ -1311,6 +1311,19 @@ fn build_dispatch_preserves_standalone_ui_and_verifies_workspace_sites() {
     let plan = kit.json(&["build", "--project", "front", "--check", "--json"], 0);
     assert_eq!(plan["type"], "netbaui");
     assert_eq!(plan["tasks"][0]["target"], "web");
+    let doctor = kit.json(
+        &[
+            "build",
+            "--project",
+            "front",
+            "--doctor",
+            "--test",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(doctor["success"], true);
+    assert!(doctor["projects"][0]["tools"]["netbaui"].is_string());
     assert!(!kit.file("front/dist").exists());
     kit.run(&["build", "--project", "front", "--manifest", "--analyze"]);
     kit.run(&["serve", "--out-dir", "front/dist", "--check"]);

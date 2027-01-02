@@ -29,6 +29,7 @@ fn takes_value(flag: &str) -> bool {
                 | "--profile"
                 | "--release-config"
                 | "--jobs"
+                | "--project-target"
                 | "--target"
                 | "--only"
                 | "--type"

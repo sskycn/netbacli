@@ -88,21 +88,28 @@ JS/TS 配置示例
 netba release --target linux-amd64,linux-arm64,windows-amd64 --jobs 3
 netba release --all --check --json
 netba release --only api,web --jobs 2
+netba release --only api,worker --project-target api=linux-armv7,linux-riscv64 --project-target worker=host --jobs 3
 ```
 
 单项目可在配置中设置 `"targets": ["linux-amd64", "linux-arm64"]`。未配置时构建本机目标。默认构建所有已配置目标，`--all` 额外要求每个选中的原生项目都已配置目标，避免在 CI 中意外回退到本机。`--target` 覆盖配置，不能与 `--all` 同用。多个目标用英文逗号分隔。
 
-| 目标名 | Rust 目标 | Go |
+| 目标名 | Rust | Go |
 | --- | --- | --- |
-| `linux-amd64`、`linux-arm64` | x86_64、aarch64 的 Linux GNU 目标 | 支持 |
-| `linux-amd64-musl`、`linux-arm64-musl` | Linux musl | 不支持此后缀 |
-| `darwin-amd64`、`darwin-arm64` | Apple Darwin | 支持 |
-| `windows-amd64`、`windows-arm64` | Windows MSVC | 支持 |
-| `windows-amd64-gnu` | x86_64-pc-windows-gnu | 不支持此后缀 |
+| `linux-` 加 amd64、arm64、386、armv5、armv6、armv7、riscv64、loong64、ppc64、ppc64le、s390x | GNU | 支持 |
+| 上一行除 s390x 外的目标加 `-musl` | musl | 不支持 |
+| `linux-` 加 mips、mipsle、mips64、mips64le | 不支持 | 支持 |
+| `darwin-` 加 amd64、arm64 | Apple Darwin | 支持 |
+| `windows-` 加 amd64、arm64、386 | MSVC | 支持 |
+| `windows-amd64-gnu`、`windows-386-gnu` | GNU | 不支持 |
+| `freebsd-` 加 amd64、arm64、386 | FreeBSD | 支持 |
+| `android-` 加 arm64、armv7、amd64、386 | Android | 支持 |
+| `wasm32-wasi`、`wasm32-web` | wasm32-wasip1、wasm32-unknown-unknown | wasip1/wasm、js/wasm |
 
-Rust 本机使用当前工具链的 host-tuple。交叉编译前安装目标标准库，配置相应链接器、SDK 和原生库。可通过 `--check --json` 查看 Cargo 参数。例如 `linux-arm64` 需要 `aarch64-unknown-linux-gnu`，可用 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` 指定链接器。Netba 不会自动安装工具链。Go 根据目标设置 GOOS 和 GOARCH，交叉编译默认关闭 CGO，显式开启时需提供可用的交叉 C 编译器。
+用 `netba build --list-targets` 查看完整映射。别名包括 `macos`、`win`、`x86_64`、`x64`、`aarch64`、`i686`、`armv7l` 和 `riscv64gc`。`host` 表示本机。Go 的 armv5、armv6、armv7 分别设置 `GOARCH=arm` 和对应的 `GOARM=5/6/7`。Rust 本机构建使用 Cargo 的 host-tuple。请提前准备交叉编译所需的标准库、链接器、SDK 和依赖。
 
-`--jobs` 覆盖 `jobs`，范围 1 到 64。默认取可用 CPU 数和 4 中的较小值，实际并发数不超过任务数。设为 1 可串行排查。并发时按任务分配 Cargo 和 Go 的并行预算。Cargo 使用 `target/netba-release/<目标>/` 下的独立缓存，若设置了 CARGO_TARGET_DIR 则以它代替 target。首次并行构建会填充缓存。
+`--project-target` 仅覆盖指定的 Rust 或 Go 成员，优先于 `--target`，与 `--all` 互斥。用 `netba build --doctor --build-config netba.release.json` 检查指定发布配置，传入与发布相同的成员和目标选项。参见[工具链配置](build.zh-CN.md#目标与工具链检测)、[Rust 平台支持](https://doc.rust-lang.org/rustc/platform-support.html)和 [Go 架构参数](https://go.dev/doc/install/source)。
+
+`--jobs` 覆盖 `jobs`，范围 1 到 64。默认取可用 CPU 数和 4 中的较小值，实际并发数不超过任务数。设为 1 可串行排查。并发时按任务分配 Cargo 和 Go 的并行预算。Cargo 使用 `target/netba-release/<目标>/<成员名>/` 下的独立缓存，若设置了 CARGO_TARGET_DIR 则以它代替 target。首次并行构建会填充缓存。
 
 ## 多项目联合发布
 

@@ -88,21 +88,28 @@ Select a workspace package with `rust.package`. Empty `bins` builds all selected
 netba release --target linux-amd64,linux-arm64,windows-amd64 --jobs 3
 netba release --all --check --json
 netba release --only api,web --jobs 2
+netba release --only api,worker --project-target api=linux-armv7,linux-riscv64 --project-target worker=host --jobs 3
 ```
 
 Set `"targets": ["linux-amd64", "linux-arm64"]` for a single project. The default builds all configured targets or the host when none are set. Use `--all` to require an explicit target list for every selected native project in CI. A comma-separated `--target` overrides configuration and conflicts with `--all`.
 
-| Targets | Rust | Go |
+| Target names | Rust | Go |
 | --- | --- | --- |
-| `linux-amd64`, `linux-arm64` | x86_64 and aarch64 Linux GNU | Yes |
-| `linux-amd64-musl`, `linux-arm64-musl` | Linux musl | No |
-| `darwin-amd64`, `darwin-arm64` | Apple Darwin | Yes |
-| `windows-amd64`, `windows-arm64` | Windows MSVC | Yes |
-| `windows-amd64-gnu` | x86_64-pc-windows-gnu | No |
+| `linux-` plus amd64, arm64, 386, armv5, armv6, armv7, riscv64, loong64, ppc64, ppc64le, s390x | GNU | Yes |
+| Previous row except s390x, with `-musl` appended | musl | No |
+| `linux-` plus mips, mipsle, mips64, mips64le | No | Yes |
+| `darwin-` plus amd64, arm64 | Apple Darwin | Yes |
+| `windows-` plus amd64, arm64, 386 | MSVC | Yes |
+| `windows-amd64-gnu`, `windows-386-gnu` | GNU | No |
+| `freebsd-` plus amd64, arm64, 386 | FreeBSD | Yes |
+| `android-` plus arm64, armv7, amd64, 386 | Android | Yes |
+| `wasm32-wasi`, `wasm32-web` | wasm32-wasip1, wasm32-unknown-unknown | wasip1/wasm, js/wasm |
 
-Rust uses host-tuple for the host. Install the target standard library, linker, SDK and native dependencies for cross builds. Inspect Cargo arguments with `--check --json`. For example, `linux-arm64` maps to `aarch64-unknown-linux-gnu` and accepts a linker via `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`. Netba does not install toolchains. Go sets GOOS and GOARCH for each target. Cross builds disable CGO by default. Enabling it requires a suitable C cross compiler.
+Run `netba build --list-targets` for exact mappings. Aliases include `macos`, `win`, `x86_64`, `x64`, `aarch64`, `i686`, `armv7l` and `riscv64gc`. Use `host` for the current platform. Go uses `GOARCH=arm` with `GOARM=5`, `6` or `7` for armv5, armv6 and armv7 respectively. Rust uses Cargo's host-tuple on the host. Prepare standard libraries, linkers, SDKs and dependencies before cross-compiling.
 
-`--jobs` overrides `jobs` and accepts 1 through 64. The default is the smaller of the available CPU count and four, capped at the task count. Use one to debug serially. Parallel tasks share a CPU budget for Cargo and Go. Parallel Cargo builds use independent caches under `target/netba-release/<target>/`, with CARGO_TARGET_DIR replacing target if set. The first parallel build populates those caches.
+`--project-target` overrides `--target` for the named Rust or Go member and conflicts with `--all`. To inspect a release configuration, run `netba build --doctor --build-config netba.release.json` with the same member and target options. See [toolchain settings](build.md#targets-and-toolchain-checks), [Rust platform support](https://doc.rust-lang.org/rustc/platform-support.html) and [Go architecture settings](https://go.dev/doc/install/source).
+
+`--jobs` overrides `jobs` and accepts 1 through 64. The default is the smaller of the available CPU count and four, capped at the task count. Use one to debug serially. Parallel tasks share a CPU budget for Cargo and Go. Parallel Cargo builds use independent caches under `target/netba-release/<target>/<project>/`, with CARGO_TARGET_DIR replacing target if set. The first parallel build populates those caches.
 
 ## Workspace releases
 

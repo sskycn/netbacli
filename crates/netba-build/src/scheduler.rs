@@ -1,14 +1,58 @@
-//! Workers claim tasks in plan order. Stop admitting work after failure,
-//! joining running processes before the caller removes the staging tree.
+//! Workers claim tasks in admission order. Results always follow the plan.
+//! Stop admitting work after failure and join running processes before cleanup.
 use crate::Result;
 use std::{
+    collections::VecDeque,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
 
+// Each project contributes one target per round. Ranges refer to the
+// contiguous tasks of each project, so this takes linear time and space.
+fn interleave(groups: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let mut next = 0;
+    let mut queue = VecDeque::new();
+    for length in groups {
+        queue.push_back(next..next + length);
+        next += length;
+    }
+    let mut order = Vec::with_capacity(next);
+    while let Some(mut range) = queue.pop_front() {
+        if let Some(i) = range.next() {
+            order.push(i)
+        }
+        if !range.is_empty() {
+            queue.push_back(range);
+        }
+    }
+    order
+}
+
+pub fn targets<T: Send>(
+    jobs: usize,
+    groups: &[&[crate::Task]],
+    work: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let count = groups.iter().map(|g| g.len()).sum();
+    if jobs == 1 || groups.len() == 1 || groups.len() == count {
+        return parallel(jobs, count, work);
+    }
+    let order = interleave(groups.iter().map(|g| g.len()));
+    schedule(jobs, count, |index| order[index], work)
+}
+
 pub fn parallel<T: Send>(
     jobs: usize,
     count: usize,
+    work: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    schedule(jobs, count, |i| i, work)
+}
+
+fn schedule<T: Send>(
+    jobs: usize,
+    count: usize,
+    index_for: impl Fn(usize) -> usize + Sync,
     work: impl Fn(usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     if count <= 1 || jobs == 1 {
@@ -25,6 +69,7 @@ pub fn parallel<T: Send>(
                     if index >= count {
                         break;
                     }
+                    let index = index_for(index);
                     let result = work(index);
                     if result.is_err() {
                         next.store(count, Ordering::Relaxed);
@@ -34,12 +79,13 @@ pub fn parallel<T: Send>(
                 completed
             })?);
         }
-        let mut results = Vec::with_capacity(count);
+        let mut results: Vec<_> = (0..count).map(|_| None).collect();
         for worker in workers {
-            results.extend(worker.join().map_err(|_| "Build worker panicked")?);
+            for (index, value) in worker.join().map_err(|_| "Build worker panicked")? {
+                results[index] = Some(value);
+            }
         }
-        results.sort_unstable_by_key(|(index, _)| *index);
-        results.into_iter().map(|(_, result)| result).collect()
+        results.into_iter().flatten().collect()
     })
 }
 
@@ -47,6 +93,15 @@ pub fn parallel<T: Send>(
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    #[test]
+    fn admission_rotates_between_projects_and_output_keeps_plan_order() {
+        let order = interleave([3, 1, 2]);
+        assert_eq!(order, [0, 3, 4, 1, 5, 2]);
+        assert_eq!(
+            schedule(2, 6, |i| order[i], Ok).unwrap(),
+            [0, 1, 2, 3, 4, 5]
+        );
+    }
     #[test]
     fn bounded_pool_runs_concurrently_and_keeps_plan_order() {
         let barrier = Barrier::new(2);

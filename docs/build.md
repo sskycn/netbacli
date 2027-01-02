@@ -14,6 +14,36 @@ netba build --target linux-amd64,linux-arm64,windows-amd64 --jobs 3
 
 `--check` reads configuration, project manifests and available Git metadata. It takes no write lock, creates no directories and runs no installation, test or compilation steps. It does not check tool availability. The `tasks` in `--check --json` show targets, output directories, arguments and environment overrides. The placeholder `<stage>/binary` is bound to a temporary file during execution.
 
+## Targets and toolchain checks
+
+```sh
+netba build --list-targets
+netba build --list-targets --type rust --json
+netba build --project ./api --target linux-armv7,linux-riscv64 --doctor --json
+```
+
+`--list-targets` needs no project or compiler. It lists the [target matrix](release.md#targets-and-parallel-builds), Rust triples and Go platforms. Static sites use `web`. Both `wasm32-web` and `wasm32-wasi` produce standalone `.wasm` modules. Supply the loader and runtime separately. Android builds produce command-line binaries without APK packaging.
+
+`--doctor` uses the build's project and target selection. It probes tools once per project, with an eight-second timeout per command. Choose one of `--doctor`, `--check` and `--list-targets`. Inspection invokes local tools for versions and target information. It skips project installation, tests and compilation and never installs toolchains itself. Normal builds skip these probes.
+
+- Rust checks Cargo, rustc, the target standard library and explicitly configured linkers. For missing libraries, run the suggested `rustup target add <triple>`. A warning may ask you to verify Cargo settings and the SDK when cross-compiling without an explicit linker.
+- Go checks the platform and CGO support against the local `go tool dist list -json`. Cross builds default to CGO off except Android 386, amd64 and armv7, which require CGO and an NDK compiler. Set `go.compilers` or `CC` for CGO cross builds.
+- JS and TS check Node and the package manager used by the plan. Bun-only static builds check Bun alone. NetbaUI validates the settings and matching runtime.
+- `--json` returns `host`, `success` and ordered `projects` with `tools`, `targets` and `errors`. Target status is `ok`, `warning` or `error`. Warnings allow CI to proceed. Errors preserve the report and exit nonzero. Path checks for compilers and linkers cannot verify the SDK, ABI or project dependencies. Confirm them with a real build.
+
+Set these fields on the appropriate workspace members. For single projects, use the matching provider at the root. Use program names on PATH or absolute paths without arguments.
+
+```json
+{
+  "projects": [
+    {"name": "worker", "path": "worker", "rust": {"linkers": {"linux-arm64": "aarch64-linux-gnu-gcc"}}},
+    {"name": "api", "path": "api", "go": {"compilers": {"linux-armv7": "arm-linux-gnueabihf-gcc"}}}
+  ]
+}
+```
+
+`rust.linkers` sets the corresponding `CARGO_TARGET_<TRIPLE>_LINKER`. Each `go.compilers` entry sets `CC` and `CGO_ENABLED=1` only for its target and conflicts with `go.cgo: false`. Use `--check --json` to see the overrides.
+
 ## Detection and profiles
 
 `--type rust|go|js|ts|netbaui` overrides the configured `type`. Automatic detection only examines the selected root. Specify a type if several match. Builds can execute project code. Only build trusted projects.
@@ -64,14 +94,18 @@ netba build --all --check --json
 # Override the native target for two selected members. The site builds once.
 netba build --only api,web --target linux-arm64 --jobs 2
 
+# Three API targets, one native worker and one site
+netba build --only api,worker,web --project-target api=linux-armv7,linux-riscv64,wasm32-wasi \
+  --project-target worker=host --jobs 3
+
 # Test first and then build in parallel
 netba build --test --all --json
 ```
 
 - Put `type`, `rust`, `go` or `node` at the root for a single project. Workspaces configure members inline under `projects` with unique names and directories. Member build description files are not read recursively. Each project must maintain its own script output directory.
-- Native targets follow `--target`, member `targets`, root `build.targets`, then the host. `--all` conflicts with `--target`. Root `jobs` and `targets` are accepted alternatives to `build.jobs` and `build.targets`. Do not set the same option twice. `release` shares targets and concurrency but always uses the release profile and its own output rules.
-- Linux, macOS and Windows accept amd64 and arm64. Rust also supports `linux-amd64-musl`, `linux-arm64-musl` and `windows-amd64-gnu`. `host` selects the current platform. Aliases include `macos` for `darwin`, `win` for `windows`, `x86_64` and `x64` for `amd64` and `aarch64` for `arm64`. Prepare Rust target libraries, linkers and SDKs in advance. Go cross builds disable CGO by default. Enabling CGO requires a cross C compiler. See the [target matrix](release.md#targets-and-parallel-builds).
-- `--jobs` accepts 1 to 64 and defaults to the smaller of available CPUs and 4, capped at the task count. `--test` runs once per project on the host. Target builds start after all preparation succeeds. Parallel jobs share CPU budgets for Cargo and Go. Native caches are reused. Results stay in plan order.
+- Native targets follow `--project-target`, `--target`, member `targets`, root `build.targets`, then the host. `--all` conflicts with both overrides. Root `jobs` and `targets` are accepted alternatives to `build.jobs` and `build.targets`. Do not set the same option twice. `release` shares targets and concurrency but always uses the release profile and its own output rules.
+- Repeat `--project-target NAME=targets` once per selected Rust or Go member. Repeated targets are rejected after alias normalization. Examples include `host` (current platform), `win-i686` (`windows-386`), `linux-armhf` (`linux-armv7`) and `linux-loongarch64` (`linux-loong64`).
+- `--jobs` accepts 1 to 64 and defaults to the smaller of available CPUs and 4, capped at the task count. `--test` runs once per project on the host. Target builds start after all preparation succeeds. Parallel workers take one target per project per round. Cargo and Go share the available CPUs with at least one thread per task. Native caches are reused. Results stay in plan order.
 
 ## Outputs and failures
 

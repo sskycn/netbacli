@@ -192,7 +192,7 @@ fn go_parallel_cross_build_outputs_match_cpu_and_os() {
         p,
         &[
             "build",
-            "--target=linux-amd64,linux-arm64,windows-amd64",
+            "--target=linux-amd64,linux-arm64,windows-amd64,linux-armv7,linux-riscv64,wasm32-web",
             "--jobs=3",
         ],
         true,
@@ -201,6 +201,9 @@ fn go_parallel_cross_build_outputs_match_cpu_and_os() {
         ("linux-amd64", 62),
         ("linux-arm64", 183),
         ("windows-amd64", 0),
+        ("linux-armv7", 40),
+        ("linux-riscv64", 243),
+        ("wasm32-web", 0),
     ]
     .iter()
     .enumerate()
@@ -209,7 +212,9 @@ fn go_parallel_cross_build_outputs_match_cpu_and_os() {
         assert_eq!(item["target"], *target);
         let file = p.join("build").join(item["path"].as_str().unwrap());
         let bytes = fs::read(&file).unwrap();
-        if *machine == 0 {
+        if *target == "wasm32-web" {
+            assert!(file.ends_with("api.wasm") && bytes.starts_with(b"\0asm"));
+        } else if *machine == 0 {
             assert!(file.ends_with("api.exe") && bytes.starts_with(b"MZ"));
         } else {
             assert!(bytes.starts_with(b"\x7fELF"));
@@ -339,4 +344,180 @@ fn rejects_symlinked_outputs_and_input_aliases_before_build() {
     }
     assert_eq!(fs::read(p.join("dist/index.html")).unwrap(), b"keep");
     assert!(!p.join(".netba-release.lock").exists());
+}
+
+#[test]
+fn list_targets_needs_no_project_and_filters_by_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    for kind in ["go", "rust", "js", "ts", "netbaui"] {
+        let report = run(p, &["build", "--list-targets", "--type", kind], true);
+        let entries = report["targets"].as_array().unwrap();
+        assert!(!entries.is_empty());
+        for item in entries {
+            assert!(item["types"].as_array().unwrap().contains(&json!(kind)));
+        }
+        let has = |name: &str| entries.iter().any(|item| item["name"] == name);
+        assert_eq!(has("web"), matches!(kind, "js" | "ts" | "netbaui"));
+        assert_eq!(has("linux-mipsle"), kind == "go");
+        assert_eq!(has("windows-386-gnu"), kind == "rust");
+        assert_eq!(has("wasm32-wasi"), matches!(kind, "rust" | "go"));
+    }
+    for flag in [
+        "--doctor",
+        "--check",
+        "--type=workspace",
+        "--target=host",
+        "--jobs=1",
+    ] {
+        run(p, &["build", "--list-targets", flag], false);
+    }
+    assert_eq!(fs::read_dir(p).unwrap().count(), 0);
+}
+
+#[test]
+fn workspace_overrides_match_release_and_isolate_target_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    write(p, "api/go.mod", "module example.net/api");
+    for member in ["worker", "client"] {
+        write(
+            p,
+            &format!("{member}/Cargo.toml"),
+            "[package]\nname='tool'\nversion='1.0.0'",
+        );
+    }
+    write(
+        p,
+        "web/package.json",
+        r#"{"scripts":{"build":"exit 1","test":"exit 1"}}"#,
+    );
+    write(
+        p,
+        "netba.json",
+        r#"{
+      "targets":["linux-arm64"],
+      "projects":[
+        {"name":"api","path":"api","go":{"compilers":{"linux-armhf":"cross-cc"}}},
+        {"name":"worker","path":"worker","targets":["host"],"rust":{"linkers":{"linux-riscv64-musl":"cross-ld"}}},
+        {"name":"client","path":"client"},
+        {"name":"web","path":"web"}
+      ]
+    }"#,
+    );
+    for cmd in ["build", "release"] {
+        let report = run(
+            p,
+            &[
+                cmd,
+                "--check",
+                "--test",
+                "--jobs=3",
+                "--target=linux-riscv64gc-musl",
+                "--project-target",
+                "api=linux-armv5,linux-armv6l,linux-armv7l,wasip1-wasm,win-i686",
+                "--project-target=worker=linux-riscv64-musl,wasm32-unknown-unknown",
+            ],
+            true,
+        );
+        let tasks = report["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 9);
+        let step = |i: usize| tasks[i]["steps"].as_array().unwrap().last().unwrap();
+        for (i, version) in ["5", "6", "7"].iter().enumerate() {
+            assert_eq!(step(i)["env"]["GOARCH"], "arm");
+            assert_eq!(step(i)["env"]["GOARM"], *version);
+            assert!(step(i)["env"]["GOMAXPROCS"].is_string());
+        }
+        assert_eq!(tasks[0]["steps"][0]["args"][0], "test");
+        assert_eq!(tasks[1]["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(step(2)["env"]["CC"], "cross-cc");
+        assert_eq!(step(2)["env"]["CGO_ENABLED"], "1");
+        assert!(step(3)["env"].get("CC").is_none());
+        assert_eq!(step(3)["env"]["GOOS"], "wasip1");
+        assert_eq!(step(3)["env"]["GOARCH"], "wasm");
+        assert_eq!(step(4)["env"]["GOARCH"], "386");
+        let key = "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER";
+        assert_eq!(step(5)["env"][key], "cross-ld");
+        assert!(step(6)["env"].get(key).is_none());
+        assert!(
+            step(6)["args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("--target=wasm32-unknown-unknown"))
+        );
+        assert_eq!(tasks[7]["target"], "linux-riscv64-musl");
+        assert!(step(7)["env"].get(key).is_none());
+        assert_ne!(
+            step(5)["env"]["CARGO_TARGET_DIR"],
+            step(7)["env"]["CARGO_TARGET_DIR"]
+        );
+        assert_eq!(tasks[8]["target"], "web");
+    }
+    for flags in [
+        &["--project-target=api=linux-386,linux-x86"][..],
+        &["--project-target=api=linux-armv5-musl"],
+        &["--project-target=client=linux-mipsle"],
+        &[
+            "--project-target=api=host",
+            "--project-target=api=linux-386",
+        ],
+        &["--project-target=web=host"],
+        &["--project-target=none=host"],
+        &["--only=client", "--project-target=api=host"],
+        &["--project-target=api=host", "--all"],
+        &["--project-target=api"],
+        &["--project-target=api="],
+        &["--doctor"],
+    ] {
+        let report = run(p, &[&["build", "--check"][..], flags].concat(), false);
+        assert_eq!(report["error"]["code"], "NB5002");
+    }
+}
+
+#[test]
+fn go_rejects_incompatible_cross_compilers_and_cgo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    write(p, "go.mod", "module api");
+    for (target, go) in [
+        ("android-armv7", json!({"cgo":false})),
+        ("wasm32-web", json!({"cgo":true})),
+        (
+            "linux-arm64",
+            json!({"compilers":{"linux-arm64":"cc"},"cgo":false}),
+        ),
+        (
+            "linux-arm64",
+            json!({"compilers":{"linux-arm64":"cc","linux-aarch64":"cc"}}),
+        ),
+        ("linux-arm64", json!({"compilers":{"linux-arm64":""}})),
+    ] {
+        write(p, "netba.json", &json!({"go":go}).to_string());
+        run(p, &["build", "--target", target, "--check"], false);
+    }
+}
+
+#[test]
+#[ignore = "requires rustup target add wasm32-wasip1"]
+fn rust_wasi_and_host_build_together() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    write(
+        p,
+        "Cargo.toml",
+        "[package]\nname='tool'\nversion='1.0.0'\nedition='2021'",
+    );
+    write(p, "src/main.rs", "fn main() {}");
+    write(
+        p,
+        "netba.json",
+        r#"{"targets":["host","wasm32-wasi"],"rust":{"bins":["tool"]}}"#,
+    );
+    let report = run(p, &["build", "--doctor"], true);
+    assert_eq!(report["projects"][0]["targets"][1]["status"], "ok");
+    let result = run(p, &["build", "--jobs=2"], true);
+    let file = p
+        .join("build")
+        .join(result["artifacts"][1]["path"].as_str().unwrap());
+    assert!(file.ends_with("tool.wasm") && fs::read(file).unwrap().starts_with(b"\0asm"));
 }

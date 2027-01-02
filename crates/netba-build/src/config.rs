@@ -1,6 +1,7 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -81,6 +82,7 @@ pub(crate) struct Rust {
     pub bins: Vec<String>,
     pub features: Vec<String>,
     pub locked: Option<bool>,
+    pub linkers: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -88,6 +90,7 @@ pub(crate) struct Rust {
 pub(crate) struct Go {
     pub main: Option<String>,
     pub cgo: Option<bool>,
+    pub compilers: BTreeMap<String, String>,
     pub trimpath: Option<bool>,
     pub tags: Vec<String>,
     pub ldflags: Option<Vec<String>>,
@@ -138,6 +141,33 @@ impl Config {
             }
         }
         Ok(cfg)
+    }
+
+    pub fn tools(&self, kind: Kind) -> Result<BTreeMap<String, &str>> {
+        use crate::target;
+        let mut tools = BTreeMap::new();
+        let map = if let Some(rust) = &self.rust {
+            &rust.linkers
+        } else if let Some(go) = &self.go {
+            if go.cgo == Some(false) && !go.compilers.is_empty() {
+                return Err("go.compilers conflicts with cgo=false".into());
+            }
+            &go.compilers
+        } else {
+            return Ok(tools);
+        };
+        for (name, tool) in map {
+            let key = target::normalize(name);
+            target::validate(kind, &key, false)?;
+            if tool.trim().is_empty()
+                || tool.starts_with('-')
+                || tool.chars().any(char::is_control)
+                || tools.insert(key, tool.as_str()).is_some()
+            {
+                return Err(format!("Invalid tool or duplicate target for {name}").into());
+            }
+        }
+        Ok(tools)
     }
 
     pub fn validate(&self, kind: Kind) -> Result<()> {

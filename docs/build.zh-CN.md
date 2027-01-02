@@ -14,6 +14,36 @@ netba build --target linux-amd64,linux-arm64,windows-amd64 --jobs 3
 
 `--check` 读取配置、项目清单和可用的 Git 元数据。它不获取写锁、不创建目录、不安装依赖、不执行测试和构建，也不保证工具链可用。`--check --json` 的 `tasks` 会列出目标、输出目录、工具参数和环境变量覆盖值。计划中的 `<stage>/binary` 代表执行时分配的临时文件。
 
+## 目标与工具链检测
+
+```sh
+netba build --list-targets
+netba build --list-targets --type rust --json
+netba build --project ./api --target linux-armv7,linux-riscv64 --doctor --json
+```
+
+`--list-targets` 无需项目或编译器，列出支持的[目标矩阵](release.zh-CN.md#多平台和并行构建)、Rust 三元组和 Go 平台。列表中的 `web` 用于静态站点，`wasm32-web` 和 `wasm32-wasi` 生成独立的 `.wasm` 文件，加载器和运行时需自行准备。Android 目标生成命令行程序，不包含 APK。
+
+`--doctor` 使用与构建相同的成员和目标选择规则，按项目探测一次工具链，单次调用限时 8 秒。它与 `--check`、`--list-targets` 互斥。它会调用本机工具读取版本与目标信息，不执行项目安装、测试和构建步骤，不自动安装工具链。普通构建不额外执行这些探测。
+
+- Rust 检查 Cargo、rustc、目标标准库和显式指定的链接器。缺少标准库时按提示运行 `rustup target add <三元组>`。交叉目标缺少显式链接器时可能提示核实 Cargo 配置及 SDK。
+- Go 根据本地 `go tool dist list -json` 检查系统、架构及 CGO 支持。跨平台默认关闭 CGO，Android 的 386、amd64 和 armv7 需要启用 CGO 并配置 NDK 编译器。交叉编译启用 CGO 时请设置 `go.compilers` 或 `CC`。
+- JS/TS 按计划检查 Node 和包管理器。仅用 Bun 构建的静态站点只检查 Bun。NetbaUI 验证配置和匹配的运行库。
+- `--json` 返回 `host`、`success` 和按计划排序的 `projects`，各项目含 `tools`、`targets` 和 `errors`。目标状态为 `ok`、`warning` 或 `error`。警告不阻断 CI，出错时保留报告并以非零状态退出。编译器和链接器路径检查无法验证 SDK、ABI 或项目依赖，仍需实际构建。
+
+可在工作区的对应成员中配置下列字段，单项目则只使用匹配语言的字段。值使用 PATH 中的程序名或绝对路径，不含参数。
+
+```json
+{
+  "projects": [
+    {"name": "worker", "path": "worker", "rust": {"linkers": {"linux-arm64": "aarch64-linux-gnu-gcc"}}},
+    {"name": "api", "path": "api", "go": {"compilers": {"linux-armv7": "arm-linux-gnueabihf-gcc"}}}
+  ]
+}
+```
+
+`rust.linkers` 设置对应的 `CARGO_TARGET_<TRIPLE>_LINKER`。`go.compilers` 仅对匹配的目标设置 `CC` 和 `CGO_ENABLED=1`，与 `go.cgo: false` 互斥。用 `--check --json` 查看实际覆盖值。
+
 ## 识别与构建模式
 
 `--type rust|go|js|ts|netbaui` 优先于配置中的 `type`。省略类型时只识别所选目录。多个候选类型需要显式指定。构建可执行项目中的代码，请先确认来源可信。
@@ -64,14 +94,18 @@ netba build --all --check --json
 # 只构建两个成员，原生目标覆盖为 Linux ARM64，静态站点只构建一次
 netba build --only api,web --target linux-arm64 --jobs 2
 
+# API 编译三个目标，worker 编译本机，web 构建一次
+netba build --only api,worker,web --project-target api=linux-armv7,linux-riscv64,wasm32-wasi \
+  --project-target worker=host --jobs 3
+
 # 执行测试后并行构建
 netba build --test --all --json
 ```
 
 - 单项目将 `type`、`rust`、`go` 或 `node` 等字段直接放在根对象。工作区在 `projects` 中内联配置成员，成员名和目录必须唯一。成员配置不会继续读取子目录中的构建描述文件。各项目需独立维护自己的构建目录。
-- 原生目标选择顺序为 `--target`、成员 `targets`、根 `build.targets`、本机。`--all` 与 `--target` 互斥。根级 `jobs` 和 `targets` 可作为 `build.jobs` 和 `build.targets` 的旧写法，同一字段不能重复设置。`release` 共享目标与并发配置，始终采用 release 模式及其自身的输出规则。
-- 支持 Linux、macOS 和 Windows 的 amd64、arm64。Rust 还支持 `linux-amd64-musl`、`linux-arm64-musl` 和 `windows-amd64-gnu`。`host` 表示当前平台。`macos`、`win`、`x86_64`、`x64` 和 `aarch64` 会规范化为对应的 `darwin`、`windows`、`amd64` 和 `arm64`。Rust 交叉编译需事先准备目标标准库、链接器及 SDK。Go 跨平台默认关闭 CGO，显式开启时需要交叉 C 编译器。参见[目标矩阵](release.zh-CN.md#多平台和并行构建)。
-- `--jobs` 可设 1 至 64，默认取可用 CPU 数与 4 的较小值，实际并发不超过任务数。`--test` 按项目在本机执行一次，所有准备步骤成功后才启动目标构建。并发时分配 Cargo 和 Go 的并行预算。复用原生缓存，报告保持计划顺序。
+- 原生目标选择顺序为 `--project-target`、`--target`、成员 `targets`、根 `build.targets`、本机。`--all` 与两种覆盖参数互斥。根级 `jobs` 和 `targets` 可作为 `build.jobs` 和 `build.targets` 的旧写法，同一字段不能重复设置。`release` 共享目标与并发配置，始终采用 release 模式及其自身的输出规则。
+- `--project-target NAME=目标列表` 可重复指定不同的已选 Rust 或 Go 成员。每个成员只写一次。别名归一化后禁止重复目标。例子包括 `host`（本机）、`win-i686`（`windows-386`）、`linux-armhf`（`linux-armv7`）和 `linux-loongarch64`（`linux-loong64`）。
+- `--jobs` 可设 1 至 64，默认取可用 CPU 数与 4 的较小值，实际并发不超过任务数。`--test` 按项目在本机执行一次，所有准备步骤成功后才启动目标构建。并行构建时按成员轮流取一个目标，Cargo 和 Go 平分可用 CPU 预算，每个任务至少一个线程。复用原生缓存，报告保持计划顺序。
 
 ## 产物与失败处理
 

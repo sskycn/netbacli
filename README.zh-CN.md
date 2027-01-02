@@ -32,6 +32,8 @@ netba package release-v1
 在项目根目录执行 `netba build`。原生项目默认构建本机 Release，使用 `--debug` 切换到调试模式。支持 Rust、Go、JS、TS 和 NetbaUI。详见[构建配置、目标和工作区](docs/build.zh-CN.md)。
 
 ```sh
+netba build --list-targets --type go
+netba build --doctor
 netba build --check --json
 netba build --test
 # 已准备交叉编译工具链的 Rust 或 Go 项目

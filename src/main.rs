@@ -40,6 +40,7 @@ Usage: netba [ui | studio] <command> [options]
   dev | run | watch      Preview, or rebuild on edits without a listener
   build                  Build Rust, Go, JS, TS or NetbaUI projects
     --target OS-ARCH,... --jobs N --only NAME,... --debug | --release
+    --list-targets | --doctor   List platforms or inspect build tools
   check | test           Verify or audit a NetbaUI project
   clean [--check]        Retire unchanged managed outputs, or preview the plan
   generate | openapi     Generate or sync pages from OpenAPI

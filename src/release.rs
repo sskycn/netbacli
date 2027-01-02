@@ -14,6 +14,7 @@ Release trusted projects for one or more targets.
   --release-config FILE    Relative to project (default netba.release.json)
   --release-version VALUE  Override the project or Git version
   --target OS-ARCH,...     Select native targets, e.g. linux-amd64,linux-arm64
+  --project-target NAME=OS-ARCH,...   Override one native member (repeatable)
   --all                    Require and build all configured native targets
   --only NAME,...          Select members of a projects configuration
   --jobs N                 Concurrent tasks (1-64, default up to 4)
@@ -46,8 +47,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let (mut request, check, parsed) =
+    let (mut request, mode, parsed) =
         crate::build::parse(args, true).map_err(|e| format!("NB5002 {e}"))?;
+    let check = mode == crate::build::Mode::Check;
     let Action::Native(mut native) = parsed.action else {
         unreachable!()
     };

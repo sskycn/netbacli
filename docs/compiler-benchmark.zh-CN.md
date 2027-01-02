@@ -76,3 +76,15 @@ Apple M4、macOS arm64、Rust 1.100.0、Node 24.22.3。旧 CLI 为链接编辑�
 | 最后一次无变更构建的重编译页数 | 0 | 0 |
 
 独立版 version 命令的最大 RSS 为 5,488,640 字节；生产测试的 examples 构建为 28,475,392 字节。1,000 页 Rust 基准全量、单页、无变更和共享布局修改分别为 107.79、4.87、4.20 和 265.04 ms。大范围失效可能比全量构建更慢。依赖已缓存时编译器库 release 构建耗时 9.73 秒；未测量冷工具链构建。
+
+## 常驻构建分阶段测量
+
+在仓库根目录准备匹配的 kit 后执行以下命令。
+
+```sh
+cargo run --locked --release -p netba-compiler --features benchmark --example benchmark -- 30 > target/phases.jsonl
+```
+
+可选的 benchmark 功能只在调用线程采集。数字参数指定预热一轮后的采样轮数。每轮轮换 1000 页的六种场景，每次都重新打开项目并使用独立输出目录。fresh 直接构建布局 B。full 和 layout 先发布 A，再分别全量或增量构建 B。resave 用相同内容覆盖 B，page 修改 B 下的一页，unchanged 提交空变更集。计时覆盖 Project::build，包括获取锁和保留依赖图。准备输入、对照干净构建逐字节核对清单与完整输出目录均在计时区间外。
+
+每行 JSON 的 ns 字段记录各阶段墙钟时间，单位为纳秒。writes 和 bytes 统计计划写入的文件数和字节数，包括所有权记录，不计删除。lock 为获取锁，entries 为入口枚举和排序，pages 包含资源汇总。发布阶段包含 plan（含旧内容校验）、stage（暂存）、replace（含换出文件校验）、metadata（提交所有权记录和最终检查）、cleanup（清理）和 publicationTail（含刷新文件快照）。跳过的阶段不输出。工作线程的耗时计入调用阶段。按场景对 total 计算中位数和最近秩 P95，避免相加各阶段的百分位数。

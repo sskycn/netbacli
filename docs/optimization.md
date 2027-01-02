@@ -4,6 +4,27 @@
 
 The baseline is `4b395d2`. The priority is reducing preview latency after a shared layout edit on a large site, while preserving single-page edit latency, publication consistency and offline operation.
 
+## P0 and P1 results
+
+The [phase benchmark](compiler-benchmark.md#retained-build-phases) alternated rebuilt P0 (`155e959`) and P1 binaries on macOS arm64 with Rust 1.100.0 and NetbaUI 0.13.0. Each version ran three groups of ten measured rounds after warmup per group. Times are milliseconds across 30 samples per case. Every case checked the manifest and output tree. The Linux test host timed out, so the measurements cover macOS only.
+
+| 1,000 pages | P0 median | P1 median | P0 P95 | P1 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh full build | 89.84 | 63.04 | 92.91 | 66.32 |
+| Full rebuild in place | 165.01 | 131.63 | 177.25 | 143.62 |
+| Shared layout edit | 165.16 | 118.60 | 179.03 | 120.67 |
+| Identical save | 66.46 | 38.86 | 70.76 | 39.65 |
+| Single page edit | 3.60 | 3.57 | 5.06 | 5.34 |
+| Unchanged | 2.74 | 2.69 | 3.49 | 4.01 |
+
+Median layout edit time fell 28.2%. Publication took about 60% of the baseline. Eight threads showed no consistent advantage, so the limit remains four. For large sites with unchanged output names, publication checks replacement digests in parallel and reports conflicts in the original order. Large macOS transactions split staging and cleanup across directories. Layout edit planning fell from 19.67 to 7.37 ms and cleanup from 21.24 to 15.36 ms.
+
+Page processing fell from 62.46 to 35.33 ms. The compiler reuses regular file checks. On multicore macOS and Linux hosts, rebuilding all entries of a site with at least 256 pages uses one reader thread with up to four queued inputs of at most 64 KiB each. Templates, large inputs and read failures use the normal loader. Entry discovery took less than 25% of unchanged build time, so no entry cache was added.
+
+Peak RSS across the three benchmark processes per version was 30,162,944 and 30,146,560 bytes respectively. The separate five-run median for a full build of the 11-page shared example changed from 26.80 to 26.77 ms.
+
+Reversing the order for another 30 samples per version gave median layout edit times of 165.35 and 118.93 ms. Single-page P95 changed from 5.12 to 4.94 ms. Unchanged median time went from 2.72 to 2.68 ms, but P95 rose from 3.96 to 4.22 ms. Most of the difference in slow samples was in publication planning. The cause remains unclear. Unchanged builds trigger neither read-ahead nor batch digest checks. The new standard kit binary measures 20,238,192 bytes. Warm --version startup including Python subprocess launch had a median of 3.14 ms over 21 runs.
+
 ## Architecture and costs
 
 - The CLI handles arguments, output and signals; netba-tools manages development sessions; the compiler owns the project dependency graph. Measure long-running development and one-shot commands separately because their cache lifetimes differ. Product management and Studio startup do not need compiler optimization.

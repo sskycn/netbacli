@@ -179,11 +179,11 @@ impl Files {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;
-    #[cfg(unix)]
+
     #[test]
     fn links_are_rejected_at_the_root_and_in_subdirectories() {
         use std::os::unix::fs::symlink;

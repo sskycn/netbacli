@@ -179,11 +179,26 @@ fn render(site: &Site, job: Job) {
 /// Build beside the requested destination. Only expose the verified tree,
 /// leaving compiler ownership data and the private routes outside it.
 pub fn publish(
-    mut options: ProjectOptions,
+    options: ProjectOptions,
     directory: &str,
     routes: Option<PathBuf>,
     json: bool,
 ) -> Result<(), String> {
+    let (target, report) = publish_member(options, directory, routes)?;
+    if json {
+        outln!("{}", serde_json::to_string(&report).unwrap());
+    } else {
+        super::report(&report);
+        outln!("Verified release at {}", target.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_member(
+    mut options: ProjectOptions,
+    directory: &str,
+    routes: Option<PathBuf>,
+) -> Result<(PathBuf, netbaui_compiler::BuildReport), String> {
     options.overrides.insert("manifest".into(), true.into());
     options.overrides.insert("outDir".into(), directory.into());
     let target = Project::production(options.clone())
@@ -216,13 +231,7 @@ pub fn publish(
         .map_err(|e| e.to_string())?;
     netba_release::install_release(&site, &target)
         .map_err(|e| format!("NB5001 Cannot install release: {e}"))?;
-    if json {
-        outln!("{}", serde_json::to_string(&report).unwrap());
-    } else {
-        super::report(&report);
-        outln!("Verified release at {}", target.display());
-    }
-    Ok(())
+    Ok((target, report))
 }
 
 pub fn run(

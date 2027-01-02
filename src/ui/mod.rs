@@ -4,6 +4,7 @@ mod analyze;
 mod embed;
 pub(crate) mod native;
 mod serve;
+pub(crate) use serve::publish_member;
 
 use crate::cli::{self, Action};
 use netba_tools::{Command, Development, Event, Message, ProjectOptions, ToolReport};

@@ -5,6 +5,7 @@ use serde::Deserialize;
 #[serde(rename_all = "camelCase")]
 struct Package {
     name: Option<String>,
+    main: Option<PathBuf>,
     version: Option<String>,
     package_manager: Option<String>,
     #[serde(default)]
@@ -27,11 +28,52 @@ pub(super) fn prepare(
     let package: Package = serde_json::from_slice(&fs::read(root.join("package.json"))?)?;
     let defaults = Default::default();
     let settings = cfg.node.as_ref().unwrap_or(&defaults);
-    if settings.kind.as_deref().unwrap_or("static") != "static" {
-        return Err("Only static Node outputs are supported".into());
-    }
-    let directory = settings.output.clone().unwrap_or_else(|| "dist".into());
-    crate::artifact::relative(&directory)?;
+    let server = match settings.kind.as_deref().unwrap_or("static") {
+        "static" => false,
+        "server" | "service" => true,
+        _ => return Err("Expected node.kind static or server".into()),
+    };
+    let script = settings
+        .build_script
+        .as_deref()
+        .or_else(|| (!server || package.scripts.contains_key("build")).then_some("build"));
+    let payload = if server {
+        let directory = settings
+            .output
+            .clone()
+            .or_else(|| script.map(|_| PathBuf::from("dist")));
+        if let Some(dir) = &directory {
+            crate::artifact::relative(dir)?;
+        }
+        let entry = settings.entry.clone().or(package.main).unwrap_or_else(|| {
+            if let Some(dir) = &directory {
+                dir.join("index.js")
+            } else if root.join("server.js").is_file() {
+                "server.js".into()
+            } else {
+                "index.js".into()
+            }
+        });
+        crate::artifact::relative(&entry)?;
+        if !matches!(
+            entry.extension().and_then(|s| s.to_str()),
+            Some("js" | "cjs" | "mjs")
+        ) {
+            return Err("Expected a runnable JS file for node.entry".into());
+        }
+        Payload::Server {
+            entry,
+            directory,
+            build: script.is_some(),
+        }
+    } else {
+        if settings.entry.is_some() {
+            return Err("node.entry requires node.kind server".into());
+        }
+        let directory = settings.output.clone().unwrap_or_else(|| "dist".into());
+        crate::artifact::relative(&directory)?;
+        Payload::Static { directory }
+    };
     let locked = |files: &&[&str]| files.iter().any(|s| root.join(s).is_file());
     let manager = if let Some(tool) = settings
         .package_manager
@@ -74,11 +116,7 @@ pub(super) fn prepare(
         };
         steps.push(Step::new(manager, args));
     }
-    for script in test
-        .then_some("test")
-        .into_iter()
-        .chain([settings.build_script.as_deref().unwrap_or("build")])
-    {
+    for script in test.then_some("test").into_iter().chain(script) {
         if script.is_empty()
             || !script
                 .bytes()
@@ -88,7 +126,18 @@ pub(super) fn prepare(
         {
             return Err(format!("Expected package.json script: {script}").into());
         }
-        steps.push(Step::new(manager, &["run", script]));
+        let mut run = Step::new(manager, &["run", script]);
+        if manager == "pnpm" {
+            // Keep installs in the explicit, locked --install step. Some pnpm
+            // versions otherwise auto-install before even running a script.
+            for key in [
+                "pnpm_config_verify_deps_before_run",
+                "npm_config_verify_deps_before_run",
+            ] {
+                run.env.insert(key.into(), "false".into());
+            }
+        }
+        steps.push(run);
     }
     let name = package
         .name
@@ -98,9 +147,6 @@ pub(super) fn prepare(
             name,
             version: package.version,
         },
-        Build {
-            steps,
-            payload: Payload::Static { directory },
-        },
+        Build { steps, payload },
     ))
 }

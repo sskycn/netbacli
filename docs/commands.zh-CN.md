@@ -15,7 +15,7 @@
 | 更新内容 | `netba ui content [--write]` | 适用于 Studio 生成的内容站点，默认预览 |
 | 升级或恢复生成代码 | `netba ui upgrade [--rollback ID]` | 写入需要 `--write --expect HASH` |
 | 构建并校验应用 | `netba ui publish --json` | 可写入受管内容并深度校验 |
-| [多语言本地发布](release.zh-CN.md) | `netba release [目录]` | 自动识别 Rust、Go、JS、TS 或 NetbaUI，使用 `--check` 查看计划 |
+| [多语言本地发布](release.zh-CN.md) | `netba release [目录]` | 使用 `--target`、`--jobs` 和 `--only` 选择平台、并发和成员，`--check` 查看计划 |
 | 创建独立发布目录 | `netba ui release releases/v1` | 父目录需存在，目标目录必须是新的 |
 | 验证或启动站点 | `netba ui serve`、`netba ui preview` | 两者等价，`--check` 只校验 |
 | 计划静态部署 | `netba ui deploy user@host:/srv/site --check --json` | 只计算清单，无 SSH 连接。去掉 `--check` 才会执行远端切换 |

@@ -82,7 +82,7 @@ fn planning_is_read_only_explicit_and_strict() {
         json!({"schemaVersion":2}),
         json!({"unknown":1}),
         json!({"type":"js","node":{"output":"../other"}}),
-        json!({"type":"go","targets":["linux-amd64","darwin-arm64"]}),
+        json!({"type":"go","targets":["linux-amd64","linux-amd64"]}),
         json!({"type":"go","include":[".env"]}),
         json!({"projects":[]}),
     ] {
@@ -282,4 +282,317 @@ fn git_version_uses_the_exact_tag_then_a_commit_id() {
     );
     git(&["tag", "v1.2.3"]);
     assert_eq!(release(p, &["--check"], true)["version"], "1.2.3");
+}
+
+#[test]
+fn target_plans_limit_workers_and_select_native_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("worker")).unwrap();
+    fs::create_dir(root.join("api")).unwrap();
+    fs::write(
+        root.join("worker/Cargo.toml"),
+        "[package]\nname='demo'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(root.join("api/go.mod"), "module example.org/app").unwrap();
+    let config = json!({"name":"suite","version":"1.5.0","targets":["linux-arm64","windows-amd64"],"projects":[
+        {"name":"worker","path":"worker","type":"rust","rust":{"bins":["demo"]}},
+        {"name":"server","path":"api","go":{"cgo":false}}
+    ]});
+    fs::write(root.join("netba.release.json"), config.to_string()).unwrap();
+    let plan = release(root, &["--all", "--check", "--jobs=3", "--test"], true);
+    let tasks = plan["tasks"].as_array().unwrap();
+    assert_eq!(plan["jobs"], 3);
+    assert_eq!(tasks.len(), 4);
+    assert_eq!(tasks[0]["steps"][0]["args"][0], "test");
+    assert_eq!(tasks[1]["steps"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        tasks[0]["steps"][1]["env"]["CARGO_TARGET_DIR"],
+        tasks[1]["steps"][0]["env"]["CARGO_TARGET_DIR"]
+    );
+    assert_eq!(tasks[2]["steps"][1]["env"]["GOARCH"], "arm64");
+    assert_eq!(tasks[3]["steps"][0]["env"]["GOOS"], "windows");
+    assert_eq!(tasks[3]["archive"], "zip");
+    let one = release(
+        root,
+        &["--check", "--only=worker", "--target=linux-amd64-musl"],
+        true,
+    );
+    assert_eq!(one["tasks"].as_array().unwrap().len(), 1);
+    assert!(
+        one["tasks"][0]["steps"][0]["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--target=x86_64-unknown-linux-musl"))
+    );
+    for args in [
+        &["--only=absent"][..],
+        &["--jobs=0"],
+        &["--jobs=999"],
+        &["--only=worker,worker"],
+        &["--target=bad"],
+        &["--target=linux-amd64", "--all"],
+        &["--target=linux-amd64,"],
+    ] {
+        release(root, args, false);
+    }
+    assert!(!root.join(".netba-release.lock").exists());
+    assert!(!root.join("releases").exists());
+}
+
+#[test]
+fn go_cross_compiles_real_binaries_in_target_order() {
+    if Command::new("go").arg("version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("go.mod"), "module example.org/demo\ngo 1.22\n").unwrap();
+    fs::write(p.join("main.go"), "package main\nfunc main(){}\n").unwrap();
+    let report = release(
+        p,
+        &[
+            "cross",
+            "--jobs",
+            "2",
+            "--target",
+            "windows-arm64,linux-amd64",
+            "--no-archive",
+        ],
+        true,
+    );
+    let out = p.join("cross");
+    verify(&out, &report);
+    assert_eq!(report["artifacts"][0]["file"], "windows-arm64/demo.exe");
+    let windows = fs::read(out.join("windows-arm64/demo.exe")).unwrap();
+    assert_eq!(&windows[..2], b"MZ");
+    let pe = u32::from_le_bytes(windows[60..64].try_into().unwrap()) as usize;
+    assert_eq!(&windows[pe..pe + 6], b"PE\0\0\x64\xaa");
+    let linux = fs::read(out.join("linux-amd64/demo")).unwrap();
+    assert_eq!(&linux[..4], b"\x7fELF");
+    assert_eq!(&linux[18..20], &[62, 0]);
+}
+
+fn write_package(root: &Path, data: Value, code: &str) {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("package.json"), data.to_string()).unwrap();
+    fs::write(root.join("index.js"), code).unwrap();
+}
+
+#[test]
+fn service_runs_in_isolation_with_only_production_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let deployment = tempfile::tempdir().unwrap();
+    let out = deployment.path().join("isolated");
+    write_package(
+        p,
+        json!({"name":"app","version":"1.0.0","main":"index.js",
+        "dependencies":{"@app/core":"1","lib":"1"},"devDependencies":{"unused":"1"},
+        "optionalDependencies":{"missing":"1"},"scripts":{"postinstall":"exit 1"}}),
+        "console.log(require('@app/core') + require('lib'))",
+    );
+    fs::write(
+        p.join("netba.release.json"),
+        r#"{"node":{"kind":"server"}}"#,
+    )
+    .unwrap();
+    let modules = p.join("node_modules");
+    write_package(
+        &modules.join("@app/core"),
+        json!({"name":"@app/core","dependencies":{"lib":"2","shared":"1"}}),
+        "module.exports=require('lib')+require('shared')",
+    );
+    write_package(
+        &modules.join("@app/core/node_modules/lib"),
+        json!({"name":"lib","version":"2.0.0"}),
+        "module.exports='nested-'",
+    );
+    write_package(
+        &modules.join("lib"),
+        json!({"name":"lib","version":"1.0.0"}),
+        "module.exports='root'",
+    );
+    write_package(
+        &modules.join("unused"),
+        json!({"name":"unused"}),
+        "module.exports=0",
+    );
+    let failed = release(p, &["failed", "--no-archive"], false);
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shared")
+    );
+    assert!(!p.join("failed").exists());
+    write_package(
+        &modules.join("shared"),
+        json!({"name":"shared"}),
+        "module.exports='shared-'",
+    );
+    fs::write(modules.join("shared/.env.local"), "excluded").unwrap();
+    let report = release(p, &[out.to_str().unwrap(), "--no-archive"], true);
+    verify(&out, &report);
+    assert!(!out.join("node_modules/unused").exists());
+    assert!(!out.join("node_modules/shared/.env.local").exists());
+    let pkg: Value = serde_json::from_slice(&fs::read(out.join("package.json")).unwrap()).unwrap();
+    assert!(pkg.get("devDependencies").is_none());
+    assert_eq!(pkg["scripts"], json!({"start":"node ./index.js"}));
+    let run = Command::new("node")
+        .arg(".")
+        .current_dir(out)
+        .env_remove("NODE_PATH")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8(run.stdout).unwrap().trim(),
+        "nested-shared-root"
+    );
+}
+
+#[test]
+fn joint_release_is_atomic_and_only_skips_unselected_builds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["alpha", "beta"] {
+        write_package(&root.join(name), json!({"name":name}), "console.log('ok')");
+    }
+    fs::write(
+        root.join("netba.release.json"),
+        json!({"name":"suite","projects":[
+            {"name":"alpha","path":"alpha","node":{"kind":"server"}},
+            {"name":"beta","path":"beta","node":{"kind":"server","entry":"missing.js"}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    release(root, &["out", "--jobs=2"], false);
+    assert!(!root.join("out").exists());
+    let part = release(root, &["part", "--only", "alpha", "--no-archive"], true);
+    verify(&root.join("part"), &part);
+    assert!(!root.join("part/beta").exists());
+    fs::write(root.join("beta/missing.js"), "console.log('ok')").unwrap();
+    let full = release(
+        root,
+        &[
+            "out",
+            "--jobs=2",
+            "--only=beta,alpha",
+            "--release-version=2.0.0",
+        ],
+        true,
+    );
+    assert_eq!(full["type"], "workspace");
+    assert_eq!(full["version"], "2.0.0");
+    assert_eq!(full["artifacts"][0]["project"], "alpha");
+    assert_eq!(full["artifacts"][1]["project"], "beta");
+    verify(&root.join("out"), &full);
+    release(root, &["out"], false);
+    verify(&root.join("out"), &full);
+}
+
+#[test]
+fn typescript_service_keeps_compiled_tree_and_workspace_production_modules() {
+    let workspace = tempfile::tempdir().unwrap();
+    let p = workspace.path();
+    let api = p.join("api");
+    fs::create_dir(&api).unwrap();
+    let manager = if cfg!(windows) || Command::new("npm").arg("--version").output().is_ok() {
+        "npm"
+    } else {
+        "pnpm"
+    };
+    fs::write(api.join("tsconfig.json"), "{}").unwrap();
+    fs::write(api.join("package.json"),json!({"type":"module","name":"api","dependencies":{"greeting":"1"},"scripts":{"compile":"node build.cjs"}}).to_string()).unwrap();
+    fs::write(api.join("build.cjs"),r#"const fs=require('node:fs')
+fs.mkdirSync('dist')
+fs.writeFileSync('dist/api.js',"import message from 'greeting'; import {name} from './config.js'; console.log(message+name)")
+fs.writeFileSync('dist/config.js',"export const name='Netba'")
+"#).unwrap();
+    write_package(
+        &p.join("node_modules/greeting"),
+        json!({"name":"greeting"}),
+        "module.exports='hello '",
+    );
+    fs::write(p.join("netba.release.json"),json!({"projects":[{"path":"api","name":"api","node":{"kind":"server","packageManager":manager,"buildScript":"compile","output":"dist","entry":"dist/api.js"}}]}).to_string()).unwrap();
+    let isolated = tempfile::tempdir().unwrap();
+    let out = isolated.path().join("out");
+    let report = release(p, &[out.to_str().unwrap(), "--no-archive"], true);
+    verify(&out, &report);
+    let target = report["artifacts"][0]["target"].as_str().unwrap();
+    let app = out.join("api").join(target);
+    assert!(app.join("dist/config.js").is_file());
+    assert!(!app.join("build.cjs").exists());
+    let run = Command::new("node")
+        .arg(".")
+        .current_dir(app)
+        .env_remove("NODE_PATH")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), "hello Netba");
+}
+
+#[cfg(unix)]
+#[test]
+fn installed_package_links_must_stay_in_the_dependency_store() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_package(
+        root,
+        json!({"name":"service","dependencies":{"linked":"1"}}),
+        "console.log(require('linked'))",
+    );
+    fs::write(
+        root.join("netba.release.json"),
+        r#"{"node":{"kind":"server"}}"#,
+    )
+    .unwrap();
+    let modules = root.join("node_modules");
+    let store = modules.join(".pnpm/linked@1/node_modules/linked");
+    write_package(&store, json!({"name":"linked"}), "module.exports='linked'");
+    symlink(&store, modules.join("linked")).unwrap();
+    release(root, &["valid", "--no-archive"], true);
+    let result = root.join("valid/node_modules/linked");
+    assert!(!result.is_symlink());
+    assert!(result.join("index.js").is_file());
+    fs::remove_file(modules.join("linked")).unwrap();
+    symlink(root, modules.join("linked")).unwrap();
+    let report = release(root, &["bad"], false);
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside workspace")
+    );
+    assert!(!root.join("bad").exists());
+}
+
+#[test]
+fn rejects_conflicting_or_out_of_tree_members_before_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("api")).unwrap();
+    fs::write(root.join("api/go.mod"), "module api").unwrap();
+    for members in [
+        json!([{"name":"api","path":"api"},{"name":"API","path":"other"}]),
+        json!([{"name":"api","path":"api"},{"name":"other","path":"./api"}]),
+        json!([{"name":"api","path":"../api"}]),
+        json!([{"name":"api","path":"api","projects":[]}]),
+        json!([{"name":"api","path":"api","version":"1"}]),
+        json!([{"name":"api","path":"api","targets":["linux-amd64","web"]}]),
+    ] {
+        fs::write(
+            root.join("netba.release.json"),
+            json!({"projects":members}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(release(root, &["bad"], false)["error"]["code"], "NB5002");
+    }
+    assert!(!root.join(".netba-release.lock").exists());
+    assert!(!root.join("bad").exists());
 }

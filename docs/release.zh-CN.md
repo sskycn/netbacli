@@ -2,7 +2,7 @@
 
 [English](release.md) · [命令手册](commands.zh-CN.md)
 
-在可信项目根目录执行 `netba release`。用 `--project DIR` 选择其他项目。每次发布一个项目，Rust 和 Go 构建本机目标，JS 和 TS 生成静态文件，NetbaUI 生成可供 `netba serve` 读取的站点。命令不会创建 Git 标签、上传文件或切换线上版本。
+在可信项目根目录执行 `netba release`。用 `--project DIR` 选择其他项目。可按平台并行构建 Rust 和 Go，联合发布多个项目，打包 JS 和 TS 静态文件或 Node 服务，NetbaUI 生成可供 `netba serve` 读取的站点。命令不会创建 Git 标签、上传文件或切换线上版本。
 
 ```sh
 netba release --check --json
@@ -26,7 +26,7 @@ netba release --project ./backend --type go --test --no-archive
 
 `--test` 在外部项目构建前执行 Cargo 测试、`go test ./...` 或包管理器的 test 脚本。JS/TS 按 `node.packageManager`、package.json 的 `packageManager`、锁文件、npm 的顺序选择工具。支持 npm、pnpm、Yarn、Bun。锁文件冲突时显式选定工具。默认复用本地依赖。只有 `--install` 才会在测试和构建前按锁文件安装依赖。npm 使用 `ci`，现代 Yarn 使用 `install --immutable`，Yarn 1 请在 package.json 声明 `yarn@1.x`，其余使用 `install --frozen-lockfile`。
 
-JS/TS 的构建脚本应维护独立的公开输出目录并移除旧文件。Netba 会收集该目录中已有的文件，不会自动清空它或推断 Node 服务的运行依赖。请把发布目录放在构建目录和附加文件目录之外。
+JS/TS 的构建脚本应维护独立的公开输出目录并移除旧文件。Netba 收集目录中已有的文件，不会自动清空它。请把发布目录放在构建目录和附加文件目录之外。
 
 ## 配置
 
@@ -66,7 +66,7 @@ Go 配置示例
 }
 ```
 
-`ldflags` 替换默认值，支持 `${name}`、`${version}`。省略 `cgo` 时尊重 Go 环境。
+`ldflags` 替换默认值，支持 `${name}`、`${version}`。本机构建省略 `cgo` 时尊重 Go 环境。
 
 JS/TS 配置示例
 
@@ -82,15 +82,83 @@ JS/TS 配置示例
 }
 ```
 
+## 多平台和并行构建
+
+```sh
+netba release --target linux-amd64,linux-arm64,windows-amd64 --jobs 3
+netba release --all --check --json
+netba release --only api,web --jobs 2
+```
+
+单项目可在配置中设置 `"targets": ["linux-amd64", "linux-arm64"]`。未配置时构建本机目标。默认构建所有已配置目标，`--all` 额外要求每个选中的原生项目都已配置目标，避免在 CI 中意外回退到本机。`--target` 覆盖配置，不能与 `--all` 同用。多个目标用英文逗号分隔。
+
+| 目标名 | Rust 目标 | Go |
+| --- | --- | --- |
+| `linux-amd64`、`linux-arm64` | x86_64、aarch64 的 Linux GNU 目标 | 支持 |
+| `linux-amd64-musl`、`linux-arm64-musl` | Linux musl | 不支持此后缀 |
+| `darwin-amd64`、`darwin-arm64` | Apple Darwin | 支持 |
+| `windows-amd64`、`windows-arm64` | Windows MSVC | 支持 |
+| `windows-amd64-gnu` | x86_64-pc-windows-gnu | 不支持此后缀 |
+
+Rust 本机使用当前工具链的 host-tuple。交叉编译前安装目标标准库，配置相应链接器、SDK 和原生库。可通过 `--check --json` 查看 Cargo 参数。例如 `linux-arm64` 需要 `aarch64-unknown-linux-gnu`，可用 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` 指定链接器。Netba 不会自动安装工具链。Go 根据目标设置 GOOS 和 GOARCH，交叉编译默认关闭 CGO，显式开启时需提供可用的交叉 C 编译器。
+
+`--jobs` 覆盖 `jobs`，范围 1 到 64。默认取可用 CPU 数和 4 中的较小值，实际并发数不超过任务数。设为 1 可串行排查。并发时按任务分配 Cargo 和 Go 的并行预算。Cargo 使用 `target/netba-release/<目标>/` 下的独立缓存，若设置了 CARGO_TARGET_DIR 则以它代替 target。首次并行构建会填充缓存。
+
+## 多项目联合发布
+
+在仓库根目录写一份 `netba.release.json`。以下示例生成两个 Go 包、一个 Rust 包、一个静态站点包和一个本机 Node 服务包。
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "store",
+  "version": "2.1.0",
+  "jobs": 3,
+  "targets": ["linux-amd64", "linux-arm64"],
+  "projects": [
+    {"name": "api", "path": "backend", "type": "go", "go": {"main": "./cmd/api"}},
+    {"name": "worker", "path": "worker", "type": "rust", "targets": ["linux-arm64-musl"]},
+    {"name": "web", "path": "frontend", "type": "ts", "node": {"output": "dist"}},
+    {"name": "events", "path": "events", "type": "js", "node": {"kind": "server", "entry": "server.js"}}
+  ]
+}
+```
+
+- `projects` 中的 `name` 唯一，`path` 为根目录下各自独立的相对目录。省略 `type` 时按成员目录识别。成员参数直接写在此列表中，不会读取各子目录的发布配置。各成员的构建脚本应独立，使用各自的输出目录。
+- 根配置统一指定版本、并发数和校验文件开关。原生目标优先级为命令行、成员、根配置、本机。静态站点和 Node 服务各构建一次。`--only` 只构建列出的成员，输出顺序与配置一致。顶层 `--type` 仅用于单项目。
+- `--install` 只应用到选中的 JS/TS 项目。`--test` 在本机按项目运行一次。准备阶段全部成功后才开始目标构建。某个任务失败后停止分配新任务，等待正在运行的任务退出，清理暂存区。外部工具写入的依赖、缓存和工作目录不会回滚。
+- 所有成员共用一个新版本目录、一份 `release.json` 和校验清单。归档放在 `<成员名>/` 下，散文件放在 `<成员名>/<目标>/` 下。单项目多目标散文件直接按目标分目录。单项目单目标保留原有布局。联合发布的 NetbaUI 站点先由内置编译器校验，再按成员配置归档或输出到 `<成员名>/web/`。发布目录只在全部任务成功后出现。
+
+## Node 服务
+
+```json
+{
+  "type": "ts",
+  "node": {
+    "kind": "server",
+    "entry": "dist/server.js",
+    "output": "dist",
+    "buildScript": "build"
+  },
+  "include": ["views", "config.example.json"]
+}
+```
+
+解包到空目录后执行 `node .`。运行环境需要兼容的 Node.js。服务使用本机平台标记，含原生扩展时还需匹配系统库和 Node ABI。跨平台发布 Node 服务时，请在对应平台构建。
+
+`entry` 相对项目根目录，支持 js、cjs、mjs。省略时先取 package.json 的 main，再尝试输出目录的 index.js，或无输出目录时的 server.js、index.js。有 build 脚本时默认执行它并保留 dist 目录层级。纯 JS 服务可省略构建脚本，使用 `include` 补充入口之外的本地源码、模板和运行文件。运行版 package.json 更新 main，移除开发依赖及原有脚本，常规入口会生成 start 脚本。
+
+打包器按已安装的 node_modules 解析生产依赖、传递依赖和 peerDependencies。缺少必需依赖时报错，未安装的可选依赖会跳过。联合发布可读取根目录提升的依赖。支持指向工作区内 node_modules 的包目录链接，包括 pnpm 本地虚拟存储。其他符号链接、外部工作区源码链接和无 node_modules 的 PnP 布局不支持。动态加载的额外文件需显式列出。本地构建前请确保依赖与锁文件一致。
+
 ## 产物与版本
 
 版本依次取自 `--release-version`、配置 `version`、根项目版本、当前提交的精确 Git 标签（去掉开头的 v）、`dev-<提交前八位>`、`dev`。`auto` 启用自动取值。`--version` 显示 CLI 版本。名称和版本使用 ASCII 字母、数字、点、加号、下划线和短横线，不能以点或短横线开头，也不能以点结尾。
 
-默认目录为 `releases/v<版本>/`，可用位置参数指定新目录。外部项目生成 `<名称>-<版本>-<目标>.tar.gz`，Windows 原生目标默认 ZIP，静态目标标记为 web。`--archive auto|tar.gz|zip|none` 覆盖配置。`--no-archive` 等同于 `--archive none`，直接输出文件。`targets` 可省略或仅列出当前目标，暂不支持交叉编译和多项目配置。
+默认目录为 `releases/v<版本>/`，可用位置参数指定新目录。外部项目生成 `<名称>-<版本>-<目标>.tar.gz`，Windows 原生目标默认 ZIP，静态目标标记为 web。`--archive auto|tar.gz|zip|none` 覆盖配置。`--no-archive` 等同于 `--archive none`，直接输出文件。
 
 - `release.json` 记录名称、版本、类型、提交和各产物的路径、目标、字节数及 SHA-256。`--json` 在 stdout 输出同一份报告，工具日志写入 stderr。
 - `checksums.sha256` 可以在发布目录执行 `sha256sum -c checksums.sha256` 校验。设置 `checksum: false` 仅省略该文件。
 - `include` 接受项目内文件或目录的相对路径，不展开通配符。拒绝符号链接和冲突路径，过滤 .env、.env.*、.git、node_modules、常见私钥和凭据文件名。发布前请检查实际内容，文件名过滤无法识别所有敏感信息。
 - 同一项目的外部发布通过 `.netba-release.lock` 串行执行。请保留该文件并将它和 releases/ 加入版本控制忽略列表。所有产物写入临时目录后一次性安装，拒绝覆盖已有目标。失败时清理暂存内容，外部工具的缓存及构建目录保留。
 
-NetbaUI 始终直接生成站点，沿用原有报告和站点清单，不写通用发布元数据。使用 `netba ui release DIR` 或 `netba package DIR` 可固定使用 UI 流程，需先创建父目录。
+单独发布 NetbaUI 时直接生成站点，沿用原有报告和站点清单，不写通用发布元数据。使用 `netba ui release DIR` 或 `netba package DIR` 可固定使用 UI 流程，需先创建父目录。

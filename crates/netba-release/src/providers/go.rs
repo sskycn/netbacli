@@ -71,8 +71,10 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
     build.args.push(main);
     steps.push(build);
     for step in &mut steps {
-        step.env.insert("GOOS".into(), crate::host_os().into());
-        step.env.insert("GOARCH".into(), crate::host_arch().into());
+        step.env
+            .insert("GOOS".into(), crate::target::host_os().into());
+        step.env
+            .insert("GOARCH".into(), crate::target::host_arch().into());
         if let Some(cgo) = settings.cgo {
             step.env
                 .insert("CGO_ENABLED".into(), u8::from(cgo).to_string());

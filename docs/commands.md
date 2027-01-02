@@ -20,7 +20,7 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `content [--write]` | Review or apply site content updates. |
 | `upgrade [--rollback ID]` | Review changes to generated files. Use `--write --expect HASH` with a reviewed plan. |
 | `publish` | Apply managed content, build and verify the application. |
-| `netba release [DIR]` | [Release Rust, Go, JS, TS or NetbaUI](release.md). Inspect the plan with `--check`. |
+| `netba release [DIR]` | [Release Rust, Go, JS, TS or NetbaUI](release.md). Use `--target`, `--jobs` and `--only`. Inspect the plan with `--check`. |
 | `package DIR`, `ui release DIR` | Create a verified release in a new directory under an existing parent. Optional `--ssr FILE`. |
 | `serve`, `preview` | Read the published site. Use `--check` to verify or `--ssr FILE` for a private route configuration. |
 | `deploy HOST:/ROOT --check`, `rollback HOST:/ROOT ID` | Plan a static deployment or activate an earlier release. Removing `--check` from deploy uses SSH and tar to switch a dedicated Linux release store. |

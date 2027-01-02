@@ -29,11 +29,13 @@ netba package release-v1
 
 ## 多语言发布
 
-在可信的 Rust、Go、JavaScript、TypeScript 或 NetbaUI 项目中执行以下命令。外部项目需安装对应工具链。详见[发布配置与产物](docs/release.zh-CN.md)。
+在可信的 Rust、Go、JavaScript、TypeScript 或 NetbaUI 项目中执行以下命令。外部项目需安装对应工具链。详见[联合发布、交叉编译和 Node 服务打包](docs/release.zh-CN.md)。
 
 ```sh
 netba release --check
 netba release
+# 已配置交叉编译工具链的 Rust 或 Go 项目
+netba release releases/cross --target linux-amd64,linux-arm64 --jobs 2
 ```
 
 ## 构建和验证

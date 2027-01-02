@@ -31,11 +31,13 @@ For visual editing, install the matching [Netba Studio](https://github.com/sskyc
 
 ## Local releases
 
-Run these commands in a trusted Rust, Go, JavaScript, TypeScript or NetbaUI project. Install the corresponding toolchain for external projects. See [release configuration and outputs](docs/release.md).
+Run these commands in a trusted Rust, Go, JavaScript, TypeScript or NetbaUI project. Install the corresponding toolchain for external projects. See [multi-project releases, cross builds and Node services](docs/release.md).
 
 ```sh
 netba release --check
 netba release
+# Rust or Go with cross-compilation tools
+netba release releases/cross --target linux-amd64,linux-arm64 --jobs 2
 ```
 
 ## Build and verify

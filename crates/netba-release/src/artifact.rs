@@ -1,5 +1,6 @@
 //! Collect an explicit, sorted set of files. Never archive the project root.
-use crate::{Archive, Plan, Result, providers::Payload};
+mod service;
+use crate::{Archive, Result, plan::Task, providers::Payload};
 use flate2::{Compression, write::GzEncoder};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -18,6 +19,8 @@ pub struct Artifact {
     pub size: u64,
     pub sha256: String,
     pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 fn excluded(name: &str) -> bool {
@@ -44,11 +47,15 @@ fn excluded(name: &str) -> bool {
 }
 
 pub(crate) fn relative(path: &Path) -> Result<()> {
+    validate(path, false)
+}
+fn validate(path: &Path, dependencies: bool) -> Result<()> {
     if path.file_name().is_none()
         || path.components().any(|c| match c {
-            Component::Normal(s) => s
-                .to_str()
-                .is_none_or(|s| excluded(s) || s.contains(['\\', ':', '\r', '\n'])),
+            Component::Normal(s) => s.to_str().is_none_or(|s| {
+                (excluded(s) && !(dependencies && s == "node_modules"))
+                    || s.contains(['\\', ':', '\r', '\n'])
+            }),
             Component::CurDir => false,
             _ => true,
         })
@@ -58,7 +65,7 @@ pub(crate) fn relative(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn checked(root: &Path, path: &Path) -> Result<PathBuf> {
+pub(crate) fn checked(root: &Path, path: &Path) -> Result<PathBuf> {
     relative(path)?;
     let mut full = root.to_owned();
     for part in path.components() {
@@ -75,7 +82,11 @@ struct Files(BTreeMap<String, PathBuf>);
 
 impl Files {
     fn add(&mut self, source: &Path, dest: &Path) -> Result<()> {
-        relative(dest)?;
+        self.insert(source, dest, false)
+    }
+
+    fn insert(&mut self, source: &Path, dest: &Path, dependencies: bool) -> Result<()> {
+        validate(dest, dependencies)?;
         if !source.symlink_metadata()?.is_file() {
             return Err(format!("Expected regular file: {}", source.display()).into());
         }
@@ -96,6 +107,10 @@ impl Files {
     }
 
     fn tree(&mut self, dir: &Path, prefix: &Path) -> Result<()> {
+        self.walk(dir, prefix, false)
+    }
+
+    fn walk(&mut self, dir: &Path, prefix: &Path, dependencies: bool) -> Result<()> {
         for entry in WalkDir::new(dir)
             .min_depth(1)
             .follow_root_links(false)
@@ -104,15 +119,33 @@ impl Files {
         {
             let entry = entry?;
             if !entry.file_type().is_dir() {
-                self.add(entry.path(), &prefix.join(entry.path().strip_prefix(dir)?))?;
+                self.insert(
+                    entry.path(),
+                    &prefix.join(entry.path().strip_prefix(dir)?),
+                    dependencies,
+                )?;
             }
         }
         Ok(())
     }
 
-    fn collect(plan: &Plan, built: &[PathBuf]) -> Result<Self> {
+    fn collect(plan: &Task, workspace: &Path, work: &Path, built: &[PathBuf]) -> Result<Self> {
         let mut files = Self::default();
-        if let Payload::Static { directory } = &plan.build.payload {
+        if let Payload::Server {
+            entry, directory, ..
+        } = &plan.build.payload
+        {
+            service::collect(
+                &mut files,
+                workspace,
+                &plan.root,
+                work,
+                entry,
+                directory.as_deref(),
+            )?;
+        } else if matches!(plan.build.payload, Payload::Ui) {
+            files.tree(&work.join("site"), Path::new(""))?;
+        } else if let Payload::Static { directory } = &plan.build.payload {
             let dir = checked(&plan.root, directory)?;
             if !dir.is_dir() {
                 return Err("Expected a build output directory".into());
@@ -214,13 +247,21 @@ impl Output {
             size: self.size,
             sha256: hex,
             target: target.into(),
+            project: None,
         }
     }
 }
 
-pub(crate) fn package(plan: &Plan, out: &Path, built: &[PathBuf]) -> Result<Vec<Artifact>> {
-    let files = Files::collect(plan, built)?;
-    fs::create_dir(out)?;
+pub(crate) fn package(
+    plan: &Task,
+    workspace: &Path,
+    version: &str,
+    out: &Path,
+    work: &Path,
+    built: &[PathBuf],
+) -> Result<Vec<Artifact>> {
+    let files = Files::collect(plan, workspace, work, built)?;
+    fs::create_dir_all(out)?;
     if plan.archive == Archive::None {
         let mut artifacts = vec![];
         for (name, path) in files.0 {
@@ -238,7 +279,7 @@ pub(crate) fn package(plan: &Plan, out: &Path, built: &[PathBuf]) -> Result<Vec<
     } else {
         "tar.gz"
     };
-    let name = format!("{}-{}-{}.{ext}", plan.name, plan.version, plan.target);
+    let name = format!("{}-{}-{}.{ext}", plan.name, version, plan.target);
     let mut file = Output::create(&out.join(&name))?;
     if plan.archive == Archive::Zip {
         files.zip(&mut file)?;

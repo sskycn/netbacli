@@ -33,7 +33,7 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
         name: name.map(String::from),
         version: version.map(String::from),
     };
-    let mut common = vec!["--release".to_owned(), "--target=host-tuple".to_owned()];
+    let mut common = vec!["--release".to_owned()];
     if settings
         .locked
         .unwrap_or_else(|| root.join("Cargo.lock").is_file())
@@ -49,7 +49,7 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
     }
     let mut steps = vec![];
     if test {
-        let mut step = Step::new("cargo", &["test"]);
+        let mut step = Step::new("cargo", &["test", "--target=host-tuple"]);
         step.args.extend(common.clone());
         steps.push(step);
     }
@@ -78,7 +78,7 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
 }
 
 /// Cargo knows the actual target directory, target triple and filename.
-pub(super) fn build(mut cmd: Command, bins: &[String]) -> Result<Vec<PathBuf>> {
+pub(super) fn build(mut cmd: Command, bins: &[String], target: &str) -> Result<Vec<PathBuf>> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .spawn()
@@ -100,7 +100,10 @@ pub(super) fn build(mut cmd: Command, bins: &[String]) -> Result<Vec<PathBuf>> {
     let status = child.wait()?;
     read?;
     if !status.success() {
-        return Err(format!("cargo build failed ({status})").into());
+        return Err(format!(
+            "cargo build failed ({status}). Check the installed Rust target and linker for {target}"
+        )
+        .into());
     }
     if paths.is_empty()
         || bins.iter().any(|name| {
@@ -108,7 +111,7 @@ pub(super) fn build(mut cmd: Command, bins: &[String]) -> Result<Vec<PathBuf>> {
                 p.file_name()
                     == Some(std::ffi::OsStr::new(&format!(
                         "{name}{}",
-                        std::env::consts::EXE_SUFFIX
+                        crate::target::suffix(target)
                     )))
             })
         })

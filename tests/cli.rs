@@ -1253,3 +1253,17 @@ fn automatic_release_uses_the_ui_adapter_without_external_tools() {
     kit.run(&["release", "site", "--config", "demo/netbaui.config.json"]);
     assert!(kit.file("demo/site/netbaui-manifest.json").is_file());
 }
+
+#[test]
+fn workspace_ui_site_keeps_the_verified_manifest() {
+    let kit = Kit::new();
+    kit.run(&["init", "front"]);
+    fs::write(
+        kit.file("netba.release.json"),
+        r#"{"projects":[{"name":"site","path":"front","type":"netbaui"}]}"#,
+    )
+    .unwrap();
+    let report = kit.json(&["release", "out", "--no-archive", "--json"], 0);
+    assert_eq!(report["type"], "workspace");
+    kit.run(&["serve", "--out-dir", "out/site/web", "--check"]);
+}

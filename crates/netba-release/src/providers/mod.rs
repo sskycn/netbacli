@@ -14,7 +14,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Step {
     program: String,
     args: Vec<String>,
@@ -51,16 +51,25 @@ impl Step {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "source", rename_all = "camelCase")]
 pub(crate) enum Payload {
-    Cargo { bins: Vec<String> },
+    Cargo {
+        bins: Vec<String>,
+    },
     Go,
-    Static { directory: PathBuf },
+    Static {
+        directory: PathBuf,
+    },
+    Server {
+        entry: PathBuf,
+        directory: Option<PathBuf>,
+        build: bool,
+    },
     Ui,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Build {
     pub steps: Vec<Step>,
     #[serde(flatten)]
@@ -87,6 +96,7 @@ pub(crate) fn prepare(
         Kind::Rust => rust::prepare(root, cfg, test),
         Kind::Go => go::prepare(root, cfg, test),
         Kind::Js | Kind::Ts => node::prepare(root, cfg, test, install),
+        Kind::Workspace => Err("Use projects to define a workspace".into()),
         Kind::Netbaui => Ok((
             Metadata::default(),
             Build {
@@ -98,34 +108,95 @@ pub(crate) fn prepare(
 }
 
 impl Build {
+    pub fn configure(&mut self, target: &str, first: bool, parallelism: usize) -> Result<()> {
+        if !matches!(self.payload, Payload::Cargo { .. } | Payload::Go) {
+            return Ok(());
+        }
+        if !first {
+            self.steps.drain(..self.steps.len() - 1);
+        }
+        let build = self.steps.last_mut().unwrap();
+        if matches!(self.payload, Payload::Go) {
+            let (os, arch) = target.split_once('-').unwrap();
+            build.env.insert("GOOS".into(), os.into());
+            build.env.insert("GOARCH".into(), arch.into());
+            if target != crate::target::host() {
+                build.env.entry("CGO_ENABLED".into()).or_insert("0".into());
+            }
+        } else if target != crate::target::host() {
+            let triple = crate::target::rust_triple(target)?;
+            build.args.push(format!("--target={triple}"));
+        } else {
+            build.args.push("--target=host-tuple".into());
+        }
+        if parallelism > 1 {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            let threads = (cpus / parallelism).max(1).to_string();
+            for step in &mut self.steps {
+                if step.program == "cargo" {
+                    // Cargo serializes builds sharing the same target directory.
+                    // Keep a reusable cache per platform for parallel releases.
+                    let cache = std::env::var_os("CARGO_TARGET_DIR")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("target"))
+                        .join("netba-release")
+                        .join(target);
+                    step.env.insert(
+                        "CARGO_TARGET_DIR".into(),
+                        cache
+                            .to_str()
+                            .ok_or("Expected UTF-8 Cargo target directory")?
+                            .into(),
+                    );
+                    step.env.insert("CARGO_BUILD_JOBS".into(), threads.clone());
+                } else {
+                    step.env.insert("GOMAXPROCS".into(), threads.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn bind(&mut self, name: &str, version: &str) {
         if matches!(self.payload, Payload::Go) {
-            for step in &mut self.steps {
-                for arg in &mut step.args {
+            for arg in &mut self.steps.last_mut().unwrap().args {
+                if arg.starts_with("-ldflags=") {
                     *arg = arg.replace("${version}", version).replace("${name}", name);
                 }
             }
         }
     }
 
-    pub fn run(&self, root: &Path, stage: &Path, name: &str) -> Result<Vec<PathBuf>> {
-        let (build, before) = self
-            .steps
-            .split_last()
-            .ok_or("Missing external build step")?;
-        for step in before {
+    fn has_build(&self) -> bool {
+        !matches!(
+            self.payload,
+            Payload::Ui | Payload::Server { build: false, .. }
+        )
+    }
+
+    pub fn prepare_project(&self, root: &Path) -> Result<()> {
+        let before = self.steps.len() - usize::from(self.has_build());
+        for step in &self.steps[..before] {
             run(&mut step.command(root, None))?;
         }
+        Ok(())
+    }
+
+    pub fn run(&self, root: &Path, stage: &Path, name: &str, target: &str) -> Result<Vec<PathBuf>> {
+        if !self.has_build() {
+            return Ok(vec![]);
+        }
+        let build = self.steps.last().ok_or("Missing external build step")?;
         match &self.payload {
-            Payload::Cargo { bins } => rust::build(build.command(root, None), bins),
+            Payload::Cargo { bins } => rust::build(build.command(root, None), bins, target),
             Payload::Go => {
                 let dir = stage.join("bin");
                 fs::create_dir(&dir)?;
-                let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+                let path = dir.join(format!("{name}{}", crate::target::suffix(target)));
                 run(&mut build.command(root, Some(&path)))?;
                 Ok(vec![path])
             }
-            Payload::Static { .. } => {
+            Payload::Static { .. } | Payload::Server { .. } => {
                 run(&mut build.command(root, None))?;
                 Ok(Vec::new())
             }

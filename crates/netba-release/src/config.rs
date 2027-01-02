@@ -14,6 +14,8 @@ pub enum Kind {
     Ts,
     #[serde(alias = "ui")]
     Netbaui,
+    #[serde(skip_deserializing)]
+    Workspace,
 }
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,13 +32,16 @@ pub enum Archive {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Config {
-    schema_version: Option<u32>,
+    pub schema_version: Option<u32>,
+    pub path: Option<PathBuf>,
+    pub jobs: Option<usize>,
+    pub projects: Option<Vec<Config>>,
     pub name: Option<String>,
     pub version: Option<String>,
     #[serde(rename = "type")]
     pub kind: Option<Kind>,
     pub targets: Vec<String>,
-    pub archive: Archive,
+    pub archive: Option<Archive>,
     pub checksum: Option<bool>,
     pub include: Vec<PathBuf>,
     pub rust: Option<Rust>,
@@ -68,6 +73,7 @@ pub(crate) struct Node {
     pub kind: Option<String>,
     pub package_manager: Option<String>,
     pub build_script: Option<String>,
+    pub entry: Option<PathBuf>,
     pub output: Option<PathBuf>,
 }
 

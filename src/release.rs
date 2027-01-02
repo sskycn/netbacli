@@ -8,11 +8,15 @@ use std::{collections::HashSet, fs, path::PathBuf, process::ExitCode};
 
 const HELP: &str = "netba release [DIRECTORY] [options]
 
-Release one trusted project for this host or build a static web directory.
+Release trusted projects for one or more targets.
   --project DIR            Project root (default current directory)
   --type rust|go|js|ts|netbaui   Override automatic detection
   --release-config FILE    Relative to project (default netba.release.json)
   --release-version VALUE  Override the project or Git version
+  --target OS-ARCH,...     Select native targets, e.g. linux-amd64,linux-arm64
+  --all                    Require and build all configured native targets
+  --only NAME,...          Select members of a projects configuration
+  --jobs N                 Concurrent tasks (1-64, default up to 4)
   --check                  Show the plan without building or writing
   --test                   Run project tests before the external build
   --install                Install Node dependencies using a lockfile
@@ -42,6 +46,10 @@ fn parse(args: &[String]) -> Result<(Options, bool, cli::Invocation), String> {
             "--type"
                 | "--project"
                 | "--release-config"
+                | "--jobs"
+                | "--all"
+                | "--target"
+                | "--only"
                 | "--release-version"
                 | "--archive"
                 | "--no-archive"
@@ -63,6 +71,15 @@ fn parse(args: &[String]) -> Result<(Options, bool, cli::Invocation), String> {
         let mut value = || cli::option_value(key, inline, &mut args, false);
         match key {
             "--project" => request.project = Some(value()?.into()),
+            "--jobs" => {
+                request.jobs = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "Expected positive job count")?,
+                )
+            }
+            "--target" => request.targets = value()?.split(',').map(String::from).collect(),
+            "--only" => request.only = value()?.split(',').map(String::from).collect(),
             "--release-config" => request.config = Some(value()?.into()),
             "--release-version" => request.version = Some(value()?),
             "--type" => {
@@ -78,6 +95,7 @@ fn parse(args: &[String]) -> Result<(Options, bool, cli::Invocation), String> {
                 )
             }
             _ if inline.is_some() => return Err(format!("Unexpected value for {key}")),
+            "--all" => request.all = true,
             "--no-archive" => request.archive = Some(Archive::None),
             "--test" => request.test = true,
             "--install" => request.install = true,
@@ -123,7 +141,6 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
     };
     let mut options = parsed.options;
     let ui_options = options.config.is_some()
-        || options.ui_root.is_some()
         || options.output.is_some()
         || !options.overrides.is_empty()
         || native.ssr.is_some();
@@ -134,7 +151,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
     }
     let plan = netba_release::plan(request).map_err(|e| format!("NB5002 {e}"))?;
-    if plan.kind() != Kind::Netbaui && ui_options {
+    if plan.kind() != Kind::Netbaui
+        && (ui_options || options.ui_root.is_some() && plan.kind() != Kind::Workspace)
+    {
         return Err("NB5002 UI options require --type netbaui".into());
     }
     if plan.kind() == Kind::Netbaui {
@@ -162,7 +181,19 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
         return ui::native::run(native, options, flags.json, false);
     } else {
-        let report = plan.execute().map_err(|e| format!("NB5001 {e}"))?;
+        let ui_root = options.ui_root.map(|p| plan.root().join(p));
+        let report = plan
+            .execute_with_ui(|root, out| {
+                let mut opts = netba_tools::ProjectOptions {
+                    cwd: root.into(),
+                    ui_root: ui_root.clone(),
+                    ..Default::default()
+                };
+                netba_tools::check_ui(&mut opts)?;
+                ui::publish_member(opts, out.to_str().ok_or("Expected UTF-8 path")?, None)?;
+                Ok(())
+            })
+            .map_err(|e| format!("NB5001 {e}"))?;
         if flags.json {
             outln!(
                 "{}",

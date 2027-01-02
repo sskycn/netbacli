@@ -2,7 +2,7 @@
 
 [简体中文](release.zh-CN.md) · [Command reference](commands.md)
 
-Run `netba release` in a trusted project or select one with `--project DIR`. Each invocation builds one project for the host or emits static web files. No Git tags, uploads or remote activations are performed.
+Run `netba release` in a trusted project or select one with `--project DIR`. Cross-compile Rust and Go in parallel, publish workspaces, or package static sites and Node services. No Git tags, uploads or remote activations are performed.
 
 ```sh
 netba release --check --json
@@ -26,7 +26,7 @@ netba release --project ./backend --type go --test --no-archive
 
 `--test` runs Cargo tests, `go test ./...` or the package manager's test script before the build. Node projects select npm, pnpm, Yarn or Bun using `node.packageManager`, then package.json's `packageManager`, then lockfiles, defaulting to npm. Resolve conflicting lockfiles explicitly. Dependencies are reused unless `--install` requests a locked install before tests and builds. npm uses `ci`, modern Yarn uses `install --immutable`, and other managers use `install --frozen-lockfile`. Declare Yarn 1 with `yarn@1.x` in package.json.
 
-Use a dedicated public output tree for JS/TS. The script must remove stale files. Netba collects existing files there and does not infer server runtime dependencies. Keep the release directory separate from build outputs and included paths.
+Use a dedicated public output tree for JS/TS. The script must remove stale files. Netba collects existing files there. Keep the release directory separate from build outputs and included paths.
 
 ## Configuration
 
@@ -66,7 +66,7 @@ Select a workspace package with `rust.package`. Empty `bins` builds all selected
 }
 ```
 
-`ldflags` replaces the defaults and supports `${name}` and `${version}`. Omit `cgo` to retain the Go environment.
+`ldflags` replaces the defaults and supports `${name}` and `${version}`. Omit `cgo` to retain the Go environment on host builds.
 
 ### JavaScript and TypeScript
 
@@ -82,15 +82,83 @@ Select a workspace package with `rust.package`. Empty `bins` builds all selected
 }
 ```
 
+## Targets and parallel builds
+
+```sh
+netba release --target linux-amd64,linux-arm64,windows-amd64 --jobs 3
+netba release --all --check --json
+netba release --only api,web --jobs 2
+```
+
+Set `"targets": ["linux-amd64", "linux-arm64"]` for a single project. The default builds all configured targets or the host when none are set. Use `--all` to require an explicit target list for every selected native project in CI. A comma-separated `--target` overrides configuration and conflicts with `--all`.
+
+| Targets | Rust | Go |
+| --- | --- | --- |
+| `linux-amd64`, `linux-arm64` | x86_64 and aarch64 Linux GNU | Yes |
+| `linux-amd64-musl`, `linux-arm64-musl` | Linux musl | No |
+| `darwin-amd64`, `darwin-arm64` | Apple Darwin | Yes |
+| `windows-amd64`, `windows-arm64` | Windows MSVC | Yes |
+| `windows-amd64-gnu` | x86_64-pc-windows-gnu | No |
+
+Rust uses host-tuple for the host. Install the target standard library, linker, SDK and native dependencies for cross builds. Inspect Cargo arguments with `--check --json`. For example, `linux-arm64` maps to `aarch64-unknown-linux-gnu` and accepts a linker via `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`. Netba does not install toolchains. Go sets GOOS and GOARCH for each target. Cross builds disable CGO by default. Enabling it requires a suitable C cross compiler.
+
+`--jobs` overrides `jobs` and accepts 1 through 64. The default is the smaller of the available CPU count and four, capped at the task count. Use one to debug serially. Parallel tasks share a CPU budget for Cargo and Go. Parallel Cargo builds use independent caches under `target/netba-release/<target>/`, with CARGO_TARGET_DIR replacing target if set. The first parallel build populates those caches.
+
+## Workspace releases
+
+Put one `netba.release.json` in the workspace root. This example produces two Go packages, a Rust package, a static site and a host Node service.
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "store",
+  "version": "2.1.0",
+  "jobs": 3,
+  "targets": ["linux-amd64", "linux-arm64"],
+  "projects": [
+    {"name": "api", "path": "backend", "type": "go", "go": {"main": "./cmd/api"}},
+    {"name": "worker", "path": "worker", "type": "rust", "targets": ["linux-arm64-musl"]},
+    {"name": "web", "path": "frontend", "type": "ts", "node": {"output": "dist"}},
+    {"name": "events", "path": "events", "type": "js", "node": {"kind": "server", "entry": "server.js"}}
+  ]
+}
+```
+
+- Give each member a unique `name` and its own relative `path` below the root. Omit `type` to detect it in that directory. Declare provider options directly in the list. Child release configuration files are not read. Use independent scripts and separate build directories.
+- Set version, jobs and checksum at the root. Native targets follow CLI, member, root, then host priority. Static sites and Node services build once. `--only` selects members, retaining configuration order. Top-level `--type` is for single projects.
+- `--install` applies to selected JS/TS projects. Tests run once per external project on the host. Target builds wait for all preparation steps. A failure stops new tasks, waits for active processes and discards staging. External tools retain their dependencies, caches and workspace changes.
+- All members share a new directory, `release.json` and checksum list. Archives go under `<member>/`, loose files under `<member>/<target>/`. Loose files for one project with multiple targets are grouped by target only. Single-target projects keep their original layout. The built-in compiler verifies workspace NetbaUI sites before packaging or publishing under `<member>/web/`. The destination appears only on complete success.
+
+## Node services
+
+```json
+{
+  "type": "ts",
+  "node": {
+    "kind": "server",
+    "entry": "dist/server.js",
+    "output": "dist",
+    "buildScript": "build"
+  },
+  "include": ["views", "config.example.json"]
+}
+```
+
+Extract into an empty directory and run `node .` with a compatible Node.js runtime. Services carry the host platform label. Native add-ons also need matching system libraries and Node ABI. Build on each deployment platform.
+
+`entry` is a project-relative js, cjs or mjs file. It defaults to package.json main, then index.js in the output directory, or server.js and index.js for unbuilt projects. If a build script exists it runs by default and preserves the dist directory structure. Plain JS can omit a build step. List additional source files, templates and runtime assets in `include`. The runtime package.json points main at the entry and drops development dependencies and original scripts. Conventional entry names receive a start script.
+
+Netba resolves installed production, transitive and peer dependencies in node_modules. Missing required packages fail the release. Absent optional dependencies are skipped. Workspace members may use hoisted packages. Package directory links must resolve inside workspace node_modules, including local pnpm virtual stores. Other symlinks, external workspace source links and PnP without node_modules are unsupported. Include additional dynamically loaded files explicitly. Keep installed dependencies consistent with the lockfile.
+
 ## Versions and files
 
 Version priority is `--release-version`, configured `version`, root package version, exact Git tag without its leading v, `dev-<first eight commit characters>`, then `dev`. Use `auto` for discovery. `--version` prints the CLI version. Names and versions accept ASCII letters, digits, dots, plus, underscore and hyphen. Avoid a leading dot or hyphen and a trailing dot.
 
-The default directory is `releases/v<VERSION>/`. A positional directory overrides it. External projects produce `<name>-<version>-<target>.tar.gz`, with ZIP as the default for Windows binaries. Static assets use target web. Override the format with `--archive auto|tar.gz|zip|none`. Use `--no-archive` for loose files. Omit `targets` or list just the current target. Cross builds and multi-project configurations are not supported yet.
+The default directory is `releases/v<VERSION>/`. A positional directory overrides it. External projects produce `<name>-<version>-<target>.tar.gz`, with ZIP as the default for Windows binaries. Static assets use target web. Override the format with `--archive auto|tar.gz|zip|none`. Use `--no-archive` for loose files.
 
 - `release.json` contains name, version, type, commit and each artifact's file, target, size and SHA-256. `--json` prints the same report to stdout. External tool logs go to stderr.
 - Run `sha256sum -c checksums.sha256` from the release directory. Setting `checksum` to false omits only this file.
 - `include` accepts relative project files and directories without globs. Links and conflicting paths are rejected. Common private key and credential names, .env, .env.*, .git and node_modules are filtered. Review files before distribution because filename filters cannot identify all sensitive data.
 - External releases serialize on `.netba-release.lock`. Keep this file and ignore it and releases/ in version control. Staged outputs are installed together without replacing existing destinations. Failed releases clean up staging and retain external tool caches and build directories.
 
-NetbaUI retains its site layout, manifest and report. `netba ui release DIR` and `netba package DIR` always use the UI workflow and require an existing parent.
+Standalone NetbaUI retains its site layout, manifest and report. `netba ui release DIR` and `netba package DIR` always use the UI workflow and require an existing parent.

@@ -1,5 +1,7 @@
 # Netba CLI 优化方案
 
+[English](optimization.md) · [基准测试](compiler-benchmark.zh-CN.md) · [架构](design.zh-CN.md)
+
 基线为 `4b395d2`。优先缩短大型站点修改共享布局后的预览等待时间，同时守住单页编辑延迟、发布一致性和离线运行能力。
 
 ## 架构与成本
@@ -11,7 +13,7 @@
 
 ## 本机样本
 
-macOS arm64，Rust 1.100.0。直接运行已有的 `target/release/examples/benchmark` 和 `kit/ui`，未确认产物与源码逐字对应。每项为 5 次进程内测量的中位数，单位为毫秒。复现及独立 CLI、静态读取实验见[基准说明](compiler-benchmark.md)。
+macOS arm64，Rust 1.100.0。直接运行已有的 `target/release/examples/benchmark` 和 `kit/ui`，未确认产物与源码逐字对应。每项为 5 次进程内测量的中位数，单位为毫秒。复现及独立 CLI、静态读取实验见[基准说明](compiler-benchmark.zh-CN.md)。
 
 | 项目 | 新目录全量 | 单页修改 | 布局修改 | 无变更 |
 | --- | ---: | ---: | ---: | ---: |

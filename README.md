@@ -1,6 +1,6 @@
 # Netba CLI
 
-[简体中文](README.zh-CN.md) · [Commands](docs/commands.md) · [Architecture](docs/design.md) · [Migration and rollback](docs/migration.md)
+[简体中文](README.zh-CN.md) · [Commands](docs/commands.md) · [Architecture](docs/design.md) · [Migration and rollback](docs/migration.md) · [Benchmarks](docs/compiler-benchmark.md) · [Optimization plan](docs/optimization.md)
 
 Use `netba` to create, preview, build, check and publish NetbaUI applications. The same executable manages local product registrations. The Rust workspace builds independently from the UI and Studio repositories.
 

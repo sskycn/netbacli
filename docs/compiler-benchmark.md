@@ -1,5 +1,7 @@
 # Compiler measurements
 
+[简体中文](compiler-benchmark.zh-CN.md) · [Optimization plan](optimization.md) · [Architecture](design.md)
+
 Use a release checkout of NetbaCLI and record the Rust version, CPU, OS and UI input revision. Build the kit before running the Rust benchmark. The in-process runs report five-sample medians for full builds, file edits, unchanged inputs and SSG model edits.
 
 ```sh

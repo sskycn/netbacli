@@ -1,6 +1,6 @@
 # Netba CLI
 
-[English](README.md) · [命令手册](docs/commands.zh-CN.md) · [架构](docs/design.zh-CN.md) · [审核清单与迁移](docs/migration.zh-CN.md)
+[English](README.md) · [命令手册](docs/commands.zh-CN.md) · [架构](docs/design.zh-CN.md) · [审核清单与迁移](docs/migration.zh-CN.md) · [基准测试](docs/compiler-benchmark.zh-CN.md) · [优化方案](docs/optimization.zh-CN.md)
 
 一个 `netba` 命令提供前端开发工具和本地产品管理。Rust Workspace 独立构建，无需 NetbaUI 或 NetbaStudio 源码。安装包包含 netba、ui/ 和 manifest.json。运行时无需 Node.js、Rust 或网络连接。访问外部 API 和远程部署需要相应连接。
 
@@ -9,7 +9,8 @@
 校验压缩包旁的 `.sha256`，解压到独立目录，将该目录加入 PATH，保持 `netba` 与 `ui/` 同级。Windows 文件名为 `netba.exe`。在源码仓库完成构建后，也可用 `export PATH="$PWD/kit:$PATH"` 试用。
 
 ```sh
-netba ui init demo --template shell
+netba doctor
+netba new demo --template shell
 cd demo
 netba dev --reload
 ```
@@ -17,14 +18,14 @@ netba dev --reload
 打开打印的本机地址预览应用。按 Ctrl+C 退出。已有项目可直接进入项目目录执行最后一行，无需转换。安装 Studio 后可改用 `netba studio dev --reload` 进行可视化编辑。只打开可信项目。
 
 ```sh
-netba ui build --manifest
-netba ui check --deep
-netba ui test --json
-netba ui serve --check
-netba ui serve
+netba build --manifest
+netba check --deep
+netba test --json
+netba serve --check
+netba package release-v1
 ```
 
-`dev` 监听源码，`serve` 使用已发布的产物。服务端渲染使用 `netba ui serve --ssr netbaui.ssr.json`，详细参数见 `netba ui serve --help`。使用静态服务器部署时，只提供公开应用文件，保留 SSR 配置和私有构建信息在站点目录之外。
+`dev` 监听源码，`serve` 使用已发布的产物；`package` 创建独立的发布目录。服务端渲染使用 `netba ui serve --ssr netbaui.ssr.json`，详细参数见 `netba ui serve --help`。使用静态服务器部署时，只提供公开应用文件，保留 SSR 配置和私有构建信息在站点目录之外。
 
 
 ## 构建和验证

@@ -44,10 +44,19 @@ fn prune(created: std::collections::BTreeSet<PathBuf>) -> bool {
 }
 
 const BATCH_MIN: usize = 32;
+pub(super) const LARGE_BATCH: usize = 256;
+
+fn worker_count(len: usize) -> usize {
+    if len < BATCH_MIN {
+        return 1;
+    }
+    let max = if len >= LARGE_BATCH { 4 } else { 2 };
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(max))
+}
 
 // Large batches use the caller and up to three workers. Stop on the first
 // error and join every worker before inspecting the per-path rollback steps.
-fn batch<T: Send>(
+pub(super) fn batch<T: Send>(
     items: &mut [T],
     work: impl Fn(usize, &mut T) -> io::Result<()> + Sync,
 ) -> io::Result<()> {
@@ -55,12 +64,7 @@ fn batch<T: Send>(
         sync::atomic::{AtomicBool, Ordering},
         thread,
     };
-    let max = if items.len() >= 256 { 4 } else { 2 };
-    let workers = if items.len() < BATCH_MIN {
-        1
-    } else {
-        thread::available_parallelism().map_or(1, |n| n.get().min(max))
-    };
+    let workers = worker_count(items.len());
     if workers == 1 {
         return items
             .iter_mut()
@@ -286,7 +290,24 @@ pub(super) fn apply(
     let staging = tempfile::Builder::new()
         .prefix(".netbaui-stage-")
         .tempdir_in(parent)?;
-    let stage = |i: usize| staging.path().join(format!("next-{i}"));
+    // On macOS, avoid contending on one directory when removing large
+    // batches of exchanged files. Rollback uses the same index mapping.
+    let mut dirs = Vec::new();
+    if cfg!(target_os = "macos") && changes.len() >= LARGE_BATCH {
+        let workers = worker_count(changes.len());
+        if workers > 1 {
+            for i in 0..workers {
+                let dir = staging.path().join(i.to_string());
+                fs::create_dir(&dir)?;
+                dirs.push(dir);
+            }
+        }
+    }
+    let width = changes.len().div_ceil(dirs.len().max(1)).max(1);
+    let stage = |i: usize| {
+        let parent = dirs.get(i / width).map_or(staging.path(), PathBuf::as_path);
+        parent.join(format!("next-{i}"))
+    };
     let backup = |i: usize| staging.path().join(format!("old-{i}"));
     write_stage(
         changes
@@ -426,6 +447,9 @@ pub(super) fn apply(
         }
         Ok(())
     })?;
+    for dir in dirs {
+        let _ = fs::remove_dir(dir);
+    }
     if fs::remove_dir(staging.path()).is_ok() {
         let _ = staging.keep();
     }
@@ -435,6 +459,35 @@ pub(super) fn apply(
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_sizes_survive_batch_boundaries() {
+        let large = vec![9; 96 * 1024];
+        for count in [31, 32, 255, 256] {
+            let dir = tempfile::tempdir().unwrap();
+            let changes: Vec<_> = (0..count)
+                .map(|i| {
+                    let dest = dir.path().join(i.to_string());
+                    fs::write(&dest, b"old").unwrap();
+                    Change {
+                        dest,
+                        existed: true,
+                        previous: None,
+                        data: Some(if i % 13 == 0 {
+                            large.as_slice()
+                        } else {
+                            b"small"
+                        }),
+                    }
+                })
+                .collect();
+            apply(dir.path(), &changes, install, &|_| Ok(())).unwrap();
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), count);
+            for change in changes {
+                assert_eq!(fs::read(change.dest).unwrap(), change.data.unwrap());
+            }
+        }
+    }
 
     #[test]
     fn large_replacements_restore_sparse_failures_and_commit_metadata_last() {

@@ -483,6 +483,7 @@ pub(super) fn publish(
         next.files.reserve(files.len());
     }
     let mut changes = vec![];
+    let mut replacements = Vec::new();
     let mut snapshots = if cfg!(unix) && last.is_some() {
         Verified::with_capacity(files.len())
     } else {
@@ -517,7 +518,9 @@ pub(super) fn publish(
             }
         }
     }
-    for (index, name) in names.iter().enumerate() {
+    // Keep validation failures in canonical order even when a later path
+    // fails inspection before we finish checking the preceding digests.
+    let planned = names.iter().enumerate().try_for_each(|(index, name)| {
         let dest = cfg.out.join(name);
         let mut existing = inspect(&dest, &mut checked)?;
         if !unchanged_names
@@ -552,6 +555,9 @@ pub(super) fn publish(
                 if let Some(current) = current {
                     snapshots.insert((*name).clone(), current);
                 }
+            } else if !dry_run && unchanged_names && names.len() >= transaction::LARGE_BATCH {
+                // With identical names this file must become the next change.
+                replacements.push((changes.len(), *name, saved, false));
             } else if fs::File::open(&dest)
                 .and_then(|file| paths::file_digest(file, &mut buffer))
                 .map_err(|_| conflict(name))?
@@ -564,7 +570,7 @@ pub(super) fn publish(
         // A read-only check still verifies every destination, including
         // retirements, but never needs a second ownership map or write plan.
         if dry_run {
-            continue;
+            return Ok(());
         }
         if let Some(file) = file {
             if !unchanged_names {
@@ -591,7 +597,7 @@ pub(super) fn publish(
             } else if variant {
                 next.brotli.push((*name).clone());
             }
-            continue;
+            return Ok(());
         }
         let existed = existing.is_some();
         let current = if existed { old } else { None };
@@ -609,7 +615,21 @@ pub(super) fn publish(
                 data: file.map(|f| f.data.as_ref()),
             });
         }
+        Ok(())
+    });
+    if !replacements.is_empty() {
+        transaction::batch(&mut replacements, |_, (i, _, saved, valid)| {
+            *valid = fs::File::open(&changes[*i].dest)
+                .and_then(|file| paths::file_digest(file, &mut [0; 8192]))
+                .is_ok_and(|hash| hash == **saved);
+            Ok(())
+        })
+        .map_err(install_error)?;
+        if let Some((_, name, _, _)) = replacements.iter().find(|item| !item.3) {
+            return Err(conflict(name));
+        }
     }
+    planned?;
     let check = |phase| {
         validate(phase)?;
         verify_lock(&cfg.out, lock)

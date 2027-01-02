@@ -24,7 +24,14 @@ Release trusted projects for one or more targets.
   --cache-required         Fail on cache transport or integrity errors
   --worker HOST:/project   Dispatch tasks (repeatable, or local)
   --sync-source            Send task sources to an isolated worker directory
-  --schedule MODE          round-robin (default) or smart toolchain selection
+  --sync-incremental       Reuse source files by digest on trusted workers
+  --worker-pool FILE       Load a named worker pool and balance dynamically
+  --schedule MODE          round-robin (default), smart or dynamic
+  --progress[=plain|json]  Live task events on stderr
+  --progress-file FILE     New JSON Lines event log outside the project
+  --cache-max-age DAYS     Prune old snapshots after successful builds
+  --cache-max-size MIB     Limit retained cache size in MiB
+  --cache-max-entries N    Limit retained snapshots or source blobs
   --worker-retries N       Extra remote attempts (0-5, default 1)
   --worker-fallback        Build locally after remote attempts fail
   --incremental            Reuse verified outputs and cache fresh builds
@@ -106,7 +113,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         if let Some(parent) = plan.output().parent() {
             fs::create_dir_all(parent).map_err(|e| format!("NB5001 {e}"))?;
         }
-        return ui::native::run(native, options, flags.json, false);
+        return crate::build::monitor_ui(plan.build_plan(), || {
+            ui::native::run(native, options, flags.json, false)
+        });
     } else {
         let ui_root = options.ui_root.map(|p| plan.root().join(p));
         let member = |root: &std::path::Path| netba_tools::ProjectOptions {

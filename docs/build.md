@@ -210,7 +210,7 @@ SSH uses batch mode and strict host key checking. Prepare credentials and known_
 - By default workers use a provisioned checkout. Its project lock serializes jobs in that checkout. With `--sync-source`, the remote path is a staging parent. For each remote cache miss the coordinator sends files over SSH. The worker reconstructs the plan in a private directory, verifies the fingerprint before and after compilation, returns the product and cleans up. Existing checkouts stay untouched. Forced termination may leave `.netba-build-*` directories behind.
 - The fingerprint scan selects the current member, common workspace manifests, configuration, lockfiles and explicit `inputs`. Declare shared sources, additional assets and other members needed by Cargo in `inputs`. Configuration paths must be relative to the project. Prepare `Cargo.lock`, `go.sum` and other lockfiles first. Creating or changing them during compilation causes a fingerprint mismatch.
 - Send sources only to trusted hosts. The scan can include untracked files and does not use `.gitignore` to decide what to send. It skips Git metadata, caches, managed outputs and `node_modules`. Regular inputs containing links, special files or restricted paths such as `.env`, `.npmrc` and private key names block transfer. Path checks cannot identify secrets in file contents. Configure the worker environment and credentials separately.
-- `--test` and preparation steps run on the coordinator. With source sync, `--install` also runs the locked JS/TS install in the worker's temporary directory. Preinstall dependencies for existing checkouts. Node services require matching host targets and production dependencies. The request including sources and dependencies is limited to 2 GiB with up to 100,000 files per tree. Each target sends its complete inputs. Retries reuse the staged request.
+- `--test` and preparation steps run on the coordinator. With source sync, `--install` also runs the locked JS/TS install in the worker's temporary directory. Preinstall dependencies for existing checkouts. Node services require matching host targets and production dependencies. The request including sources and dependencies is limited to 2 GiB with up to 100,000 files per tree. With plain `--sync-source`, each target sends its complete inputs. Retries reuse the staged request.
 
 #### Scheduling and recovery
 
@@ -220,6 +220,7 @@ SSH uses batch mode and strict host key checking. Prepare credentials and known_
 | `--doctor --worker ...` | Report each worker's `host`, `cpus`, tool versions, target status and errors. Overall success requires at least one capable worker for each task |
 | `--schedule round-robin` | Default. Assign all tasks in plan order including downstream tasks. Skip tool probing |
 | `--schedule smart` | Probe the pool once on the first cache miss. Skip unavailable or incompatible workers. Prefer untried workers, fewer failures, successful checks and native targets. Break ties by running tasks per CPU, previous assignments and declaration order |
+| `--schedule dynamic` | Balance by slots, weights, recent durations and load. Automatic with a worker pool |
 | `--worker-retries N` | Allow 0 to 5 extra attempts, default 1. Probe transport failures and remote tasks have separate budgets. Rotate workers and use exponential backoff when revisiting a worker. Set 0 to disable retries |
 | `--worker-fallback` | Build once on the coordinator when no worker qualifies or attempts run out. Requires local tools |
 
@@ -227,7 +228,53 @@ Probes run in the worker base directory. They cannot guarantee the SDK, linker, 
 
 `dependsOn` retains level ordering. Once all targets of a prerequisite succeed, the coordinator forwards verified snapshots of directly declared dependencies with the downstream job. The worker verifies file sets and digests and exposes them under `NETBA_DEPS_DIR/<member>/<target>`. This works with local hits, remote hits and fresh builds on other nodes. Workers need no direct connectivity to each other. A corrupt dependency fails that attempt. Failed tasks do not commit new products.
 
-`build --check --json` previews `distribution` and round-robin `tasks[].worker` offline. Smart assignments happen at execution. In build results `artifacts[].source` is `local`, `worker`, `cache` or `remote`. The last two set `cached: true`. `worker` records the successful remote destination. `attempts` includes local fallback and is zero for cache hits.
+`build --check --json` previews `distribution` and round-robin `tasks[].worker` offline. Smart and dynamic assignments happen at execution. In build results `artifacts[].source` is `local`, `worker`, `cache` or `remote`. The last two set `cached: true`. `worker` records the successful remote destination. `attempts` includes local fallback and is zero for cache hits.
+
+### Worker pools and dynamic scheduling
+
+Prepare writable directories and matching Netba versions on trusted workers. Keep the pool file outside the project so worker addresses stay out of the source upload. This example builds a native project on a pool of two Linux workers and reuses the same target and namespace for release.
+
+```sh
+pool="$HOME/netba-workers.json"
+netba build pool "$pool" add linux1 ci@build1:/srv/netba/jobs 2 3
+netba build pool "$pool" add linux2 ci@build2:/srv/netba/jobs 2
+netba build pool "$pool" list --json
+netba build --worker-pool "$pool" --target linux-amd64 --doctor --json
+
+netba build --worker-pool "$pool" --target linux-amd64 --jobs 4 \
+  --sync-incremental --cache-namespace api-v1 --progress \
+  --progress-file "$HOME/netba-$$.jsonl" --json \
+  --cache-max-age 14 --cache-max-size 4096 --cache-max-entries 500
+netba release --reuse-build --target linux-amd64 --cache-namespace api-v1
+```
+
+`add NAME ADDRESS [SLOTS [WEIGHT]]` creates the JSON file on first use. Use `local` or an SSH destination. Names and addresses must each be unique. Slots range from 1 to 64 and weights from 1 to 100. Both default to 1. Pool management works outside a project.
+
+```sh
+netba build pool "$pool" disable linux2
+netba build pool "$pool" set linux2 4 2
+netba build pool "$pool" enable linux2
+netba build pool "$pool" remove linux2
+```
+
+- `--worker-pool FILE` selects dynamic scheduling and conflicts with `--worker` and other scheduling modes. Each invocation reads the pool once and skips disabled workers. Edits replace the file atomically and take effect on the next invocation. Use `--check` for an offline plan and `--doctor` to inspect capabilities.
+- The scheduler considers capability, retry history and target compatibility, then weighs in-flight work, capacity, weight and recent completion times. Higher weights attract more work under equal conditions. Linux workers report one-minute load average times 1000 as `loadMilli` during probing and after successful jobs. Scheduling normalizes this by CPU count and works without this metric on other platforms.
+- When all compatible workers are full, tasks wait for a free slot. `--jobs` limits overall concurrency and `slots` limits concurrency per worker within one invocation. Independent coordinators have separate quotas. With inline `--worker ... --schedule dynamic`, the detected CPU count supplies the slot limit.
+
+### Incremental source sync
+
+`--sync-incremental` includes the isolated build behavior of `--sync-source` and **retains source contents on trusted worker disks**. The worker checks existing files by SHA-256. The coordinator sends only missing or corrupt contents, once per digest. Each attempt queries its selected worker and recreates a private tree from a complete manifest, reflecting deletions, renames and executable bits. Dependency snapshots still travel in full. Manifests are limited to 32 MiB and expanded sources to 2 GiB.
+
+The store lives under `.netba-cache/sources-v1/<namespace>/` in the worker directory. The namespace defaults to `default`. Use separate accounts and directories for access control. Use `--sync-source` alone for temporary storage. To measure source transfers independently of artifact hits, pass `--rebuild`.
+
+### Live build progress and cache retention
+
+Both `build` and `release` support `--progress` or `--progress=json` on stderr while `--json` writes the final result to stdout. For CI use `--progress-file FILE` to stream JSON Lines outside the project without compiler diagnostics. Supply a new path for each run, including when repeating the example.
+
+- Records include `event`, `elapsedMs`, `completed` and `total`. Follow `attempt`, `retry`, `fallback`, `completed` and `taskFailed` per task. A `heartbeat` lists `active` tasks every five seconds. `finished` or `failed` marks the build phase outcome.
+- On incremental `sync`, `files` counts source paths. `sentFiles` and `sentBytes` count deduplicated source bodies in the prepared request, excluding manifests, dependencies and SSH overhead. `pruned` reports local entries and bytes removed.
+- Combine positive `--cache-max-age DAYS`, `--cache-max-size MIB` and `--cache-max-entries N` limits as needed. These enable incremental builds and conflict with `--no-cache`. Local pruning is off by default. With limits, successful build tasks trigger least-recently-used snapshot eviction while protecting all current targets and dependencies.
+- Incremental source stores prune per namespace during source preparation. Defaults are seven days and 2 GiB. Specifying any limit replaces both defaults with the explicit limits. Entry counts refer to file digests on workers and snapshots locally. Active inputs and pending transfers can temporarily exceed limits. Shared artifact stores, toolchain caches and release directories have independent lifecycles.
 
 ### CI/CD shards and assembly
 

@@ -1,5 +1,7 @@
 //! Operator-controlled destinations. Project files cannot direct network I/O.
 mod fleet;
+mod pool;
+pub use pool::Pool;
 pub(crate) mod ssh;
 mod store;
 use crate::{CacheMode, Result, Task, component, files};
@@ -15,6 +17,7 @@ pub enum Schedule {
     #[default]
     RoundRobin,
     Smart,
+    Dynamic,
 }
 
 #[derive(Default, Serialize)]
@@ -25,6 +28,11 @@ pub struct Distribution {
     pub read_only: bool,
     pub required: bool,
     pub workers: Vec<String>,
+    pub pool: Option<Pool>,
+    pub sync_incremental: bool,
+    pub limits: crate::Limits,
+    pub progress: crate::ProgressFormat,
+    pub progress_file: Option<std::path::PathBuf>,
     pub fallback: bool,
     pub sync_source: bool,
     pub schedule: Schedule,
@@ -34,7 +42,24 @@ pub struct Distribution {
 
 impl Distribution {
     pub(crate) fn enabled(&self) -> bool {
-        self.remote_cache.is_some() || !self.workers.is_empty()
+        self.remote_cache.is_some() || !self.workers.is_empty() || self.limits.active()
+    }
+
+    pub(crate) fn resolve(&mut self) -> Result<()> {
+        self.limits.validate()?;
+        if let Some(pool) = &mut self.pool {
+            if !self.workers.is_empty() {
+                return Err("Choose --worker-pool or --worker".into());
+            }
+            pool.workers.retain(|w| w.enabled);
+            if pool.workers.is_empty() {
+                return Err("Worker pool has no enabled workers".into());
+            }
+            self.workers = pool.workers.iter().map(|w| w.address.clone()).collect();
+            self.schedule = Schedule::Dynamic;
+        }
+        self.sync_source |= self.sync_incremental;
+        Ok(())
     }
 
     pub(crate) fn configure(
@@ -54,13 +79,15 @@ impl Distribution {
             return Err("Cache policy requires --remote-cache".into());
         }
         if self.enabled() && mode == CacheMode::Off {
-            return Err("--no-cache conflicts with remote caching and workers".into());
+            return Err(
+                "--no-cache conflicts with cache limits, remote caching and workers".into(),
+            );
         }
         if self.fallback && self.workers.is_empty() {
             return Err("--worker-fallback requires --worker".into());
         }
         if self.workers.is_empty()
-            && (self.sync_source || self.schedule == Schedule::Smart || self.retries.is_some())
+            && (self.sync_source || self.schedule != Schedule::RoundRobin || self.retries.is_some())
         {
             return Err("Worker options require --worker".into());
         }

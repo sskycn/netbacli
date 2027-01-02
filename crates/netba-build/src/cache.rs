@@ -2,6 +2,7 @@
 //! cached files. Use the project lock and same-filesystem directory moves.
 mod dependency;
 mod fingerprint;
+pub(crate) mod retention;
 use dependency::Dependency;
 pub(crate) mod wire;
 use crate::{Files, Kind, Plan, Result, Task, install_new, providers::Payload};
@@ -36,7 +37,7 @@ pub struct Hit {
     pub(crate) attempts: usize,
     pub(crate) source: &'static str,
     digest: String,
-    key: String,
+    pub(crate) key: String,
 }
 
 impl Hit {
@@ -129,7 +130,15 @@ impl Product {
         fleet.dispatch(
             task,
             local,
-            || crate::worker::request(plan, task, &before, upstream),
+            || {
+                crate::worker::request(
+                    plan,
+                    task,
+                    &before,
+                    upstream,
+                    fleet.sources.get(task.name.as_str()),
+                )
+            },
             |worker, attempts, data| {
                 let mut product = cache.receive(task, &before, data, "worker")?;
                 let hit = product.hit.as_mut().unwrap();
@@ -142,7 +151,7 @@ impl Product {
 }
 
 pub(crate) struct Cache {
-    base: PathBuf,
+    pub(crate) base: PathBuf,
     mode: CacheMode,
     store: Option<crate::remote::Store>,
     required: bool,
@@ -329,7 +338,7 @@ impl Cache {
 }
 
 impl Pending {
-    fn key(&self) -> &str {
+    pub(crate) fn key(&self) -> &str {
         self.dest.file_name().unwrap().to_str().unwrap()
     }
     pub(crate) fn commit(self) -> Result<()> {

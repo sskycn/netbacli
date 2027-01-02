@@ -40,6 +40,7 @@ impl Farm {
 for arg in "$@"; do prev=${last:-}; last=$arg; done
 export NODE_NAME=$prev
 case "$last" in
+    *"build --worker-missing") mode=--worker-missing;;
     *"build --worker-probe") mode=--worker-probe;;
     *"build --worker-stdio") mode=--worker-stdio;;
     *) exit 42;;
@@ -405,4 +406,231 @@ cat "$NETBA_DEPS_DIR/tool/linux-amd64/tool" "$NETBA_DEPS_DIR/tool/linux-arm64/to
         fs::read_to_string(f.project.join("build/api/web/release/index.html")).unwrap(),
         "binary-amd64 binary-arm64 "
     );
+}
+
+fn events(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn incremental_source_sync_deduplicates_repairs_and_handles_renames_and_deletes() {
+    let f = Farm::new();
+    let files = f.project.join("ui");
+    fs::write(files.join("same"), "ui").unwrap();
+    let run = |id: &str| {
+        let path = f.tmp.path().join(id);
+        let report = f.run(
+            &[
+                "build",
+                "--only",
+                "ui",
+                "--worker",
+                "first:/slot",
+                "--sync-incremental",
+                "--rebuild",
+                "--progress-file",
+                path.to_str().unwrap(),
+                "--cache-max-entries",
+                "1",
+            ],
+            true,
+        );
+        assert_eq!(report["artifacts"][0]["source"], "worker");
+        let log = events(&path);
+        assert_eq!(log[0]["event"], "started");
+        assert_eq!(log.last().unwrap()["event"], "finished");
+        assert_eq!(log.last().unwrap()["completed"], 1);
+        assert!(
+            log.windows(2)
+                .all(|w| w[0]["elapsedMs"].as_u64() <= w[1]["elapsedMs"].as_u64())
+        );
+        assert!(log.windows(2).any(|pair| {
+            pair[0]["event"] == "sync"
+                && pair[1]["event"] == "building"
+                && pair[1]["worker"] == "first:/slot"
+        }));
+        log.into_iter().find(|e| e["event"] == "sync").unwrap()
+    };
+    let first = run("cold");
+    assert_eq!(
+        first["sentFiles"].as_u64().unwrap() + 1,
+        first["files"].as_u64().unwrap()
+    );
+    assert_eq!(run("warm")["sentBytes"], 0);
+    fs::rename(files.join("same"), files.join("renamed")).unwrap();
+    assert_eq!(run("renamed")["sentFiles"], 0);
+    fs::remove_file(files.join("renamed")).unwrap();
+    fs::write(files.join("source"), "new").unwrap();
+    assert_eq!(run("change")["sentBytes"], 3);
+    let base = f.tmp.path().join("first/.netba-cache/sources-v1/default");
+    let blobs = fs::read_dir(base)
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .filter(|p| p.file_name().unwrap().len() == 64)
+        .collect::<Vec<_>>();
+    assert!(blobs.iter().all(|p| fs::read(p).unwrap() != b"ui"));
+    let blob = blobs
+        .iter()
+        .find(|p| fs::read(p).unwrap() == b"new")
+        .unwrap();
+    fs::write(blob, b"bad").unwrap();
+    assert_eq!(run("repair")["sentBytes"], 3);
+    assert_eq!(fs::read(blob).unwrap(), b"new");
+    assert_eq!(
+        fs::read(f.project.join("build/ui/web/release/index.html")).unwrap(),
+        b"newtheme"
+    );
+    f.run(
+        &[
+            "release",
+            "--only",
+            "ui",
+            "--worker",
+            "first:/slot",
+            "--sync-incremental",
+            "--rebuild",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn pool_operations_are_atomic_and_dynamic_dispatch_obeys_enabled_nodes_and_weights() {
+    let f = Farm::new();
+    let path = f.tmp.path().join("pool.json");
+    let pool = path.to_str().unwrap();
+    let manage = |args: &[&str], ok| f.run(&[&["build", "pool", pool][..], args].concat(), ok);
+    manage(&["add", "one", "first:/slot"], true);
+    manage(&["add", "two", "second:/slot", "2", "100"], true);
+    let before = fs::read(&path).unwrap();
+    for invalid in [
+        &["add", "two", "other:/slot"][..],
+        &["add", "x", "first:/slot"],
+        &["set", "one", "0", "1"],
+        &["add", "x", "-option:/slot"],
+        &["set", "two", "1", "101"],
+    ] {
+        manage(invalid, false);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    let args = [
+        "build",
+        "--worker-pool",
+        pool,
+        "--only",
+        "ui",
+        "--sync-incremental",
+        "--rebuild",
+    ];
+    assert_eq!(
+        f.run(&[&args[..], &["--check"]].concat(), true)["distribution"]["schedule"],
+        "dynamic"
+    );
+    assert_eq!(f.log(), "");
+    let report = f.run(&args, true);
+    assert_eq!(report["artifacts"][0]["worker"], "second:/slot");
+    manage(&["disable", "two"], true);
+    assert_eq!(f.run(&args, true)["artifacts"][0]["worker"], "first:/slot");
+    let probe = f.run(
+        &["build", "--worker-pool", pool, "--doctor", "--only", "ui"],
+        true,
+    );
+    assert_eq!(probe["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(probe["workers"][0]["name"], "one");
+    manage(&["disable", "one"], true);
+    f.run(&args, false);
+    manage(&["enable", "one"], true);
+    manage(&["remove", "two"], true);
+    manage(&["set", "one", "3", "4"], true);
+    assert_eq!(manage(&["list"], true)["workers"][0]["slots"], 3);
+    f.run(&[&args[..], &["--worker", "local"]].concat(), false);
+}
+
+#[test]
+fn parallel_tasks_wait_for_a_free_slot_and_emit_live_events() {
+    let f = Farm::new();
+    let root = f.tmp.path();
+    let pool = root.join("pool");
+    let log = root.join("events");
+    let mut projects = vec![];
+    for n in 0..4 {
+        let id = format!("web{n}");
+        let dir = f.project.join(&id);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"build":"exit 1"}}"#,
+        )
+        .unwrap();
+        projects.push(serde_json::json!({"name":id,"path":id}));
+    }
+    fs::write(
+        f.project.join("netba.json"),
+        serde_json::json!({"projects":projects}).to_string(),
+    )
+    .unwrap();
+    fs::write(&pool,r#"{"workers":[{"name":"one","address":"first:/slot"},{"name":"two","address":"second:/slot"}]}"#).unwrap();
+    program(
+        root,
+        "npm",
+        r#"
+if test "$1" = --version; then echo 11; exit 0; fi
+# The event must already be visible before the compiler exits.
+grep -q '"event":"building"' "$FARM/events"
+mkdir "$FARM/busy-$NODE_NAME" || exit 81
+trap 'rmdir "$FARM/busy-$NODE_NAME"' EXIT
+sleep 0.15
+mkdir dist
+echo "$NODE_NAME" > dist/index.html"#,
+    );
+    let report = f.run(
+        &[
+            "build",
+            "--jobs",
+            "4",
+            "--worker-pool",
+            pool.to_str().unwrap(),
+            "--worker-retries",
+            "0",
+            "--sync-incremental",
+            "--progress-file",
+            log.to_str().unwrap(),
+        ],
+        true,
+    );
+    let jobs = report["artifacts"].as_array().unwrap();
+    assert_eq!(jobs.len(), 4);
+    assert!(jobs.iter().any(|j| j["worker"] == "first:/slot"));
+    assert!(jobs.iter().any(|j| j["worker"] == "second:/slot"));
+    let log = events(&log);
+    assert_eq!(log.iter().filter(|e| e["event"] == "completed").count(), 4);
+    assert_eq!(log.last().unwrap()["completed"], 4);
+}
+
+#[test]
+fn failure_and_retry_events_do_not_change_stdout_or_clobber_logs() {
+    let f = Farm::new();
+    let file = f.tmp.path().join("failed.jsonl");
+    let flags = [
+        "build",
+        "--only",
+        "ui",
+        "--worker",
+        "bad:/slot",
+        "--progress=json",
+        "--progress-file",
+        file.to_str().unwrap(),
+    ];
+    f.run(&flags, false);
+    let log = events(&file);
+    assert!(log.iter().any(|e| e["event"] == "retry"));
+    assert!(log.iter().any(|e| e["event"] == "taskFailed"));
+    assert_eq!(log.last().unwrap()["event"], "failed");
+    assert_eq!(log.last().unwrap()["completed"], 0);
+    f.run(&flags, false);
+    assert_eq!(events(&file), log);
 }

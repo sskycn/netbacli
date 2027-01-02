@@ -371,6 +371,7 @@ pub(crate) fn create(
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     let mut cfg = Config::read(&root, options.config.as_deref(), release)?;
+    options.distribution.resolve()?;
     let settings = cfg.build.take().unwrap_or_default();
     let cache =
         options

@@ -210,7 +210,7 @@ SSH 使用非交互模式和严格主机密钥检查。提前配置密钥及 kno
 - 默认使用远端已有检出，多个任务共用检出时按项目锁串行执行。加 `--sync-source` 后，远端路径用作临时目录的父目录。每个未命中缓存的远程任务通过 SSH 传入文件，在独立目录重新生成计划、核对构建前后指纹、返回产物并清理临时目录。不会覆盖已有检出。强制中断后可能需要清理遗留的 `.netba-build-*` 目录。
 - 同步使用构建输入的扫描规则，包括当前成员、工作区公共清单、配置、锁文件和显式 `inputs`。请将共享源码、额外资源以及 Cargo 工作区所需的其他成员加入 `inputs`。配置文件参数须为项目内相对路径。准备好 `Cargo.lock`、`go.sum` 等锁文件，编译期间生成或修改锁文件会导致节点指纹不匹配。
 - 只向可信节点同步。扫描可能包含未跟踪文件，`.gitignore` 不控制传输范围。排除 Git 元数据、构建缓存、受管输出和 `node_modules`。普通输入遇到链接、特殊文件、`.env`、`.npmrc`、私钥等受限路径会拒绝传输。路径检查无法识别文件内容中的秘密。调度机不转发自身环境，需独立配置节点环境和凭据。
-- `--test` 和构建准备步骤仍在调度机执行。同步 JS/TS 时，`--install` 还会在节点的临时目录执行锁定安装。已有检出模式需要自行准备节点依赖。Node 服务要求匹配主机目标和生产依赖。单个任务请求含源码和全部依赖最多 2 GiB，每组文件最多 10 万个。每个目标发送一次完整输入，同一任务重试复用暂存请求。
+- `--test` 和构建准备步骤仍在调度机执行。同步 JS/TS 时，`--install` 还会在节点的临时目录执行锁定安装。已有检出模式需要自行准备节点依赖。Node 服务要求匹配主机目标和生产依赖。单个任务请求含源码和全部依赖最多 2 GiB，每组文件最多 10 万个。仅用 `--sync-source` 时，每个目标发送一次完整输入，同一任务重试复用暂存请求。
 
 #### 节点选择与失败处理
 
@@ -220,6 +220,7 @@ SSH 使用非交互模式和严格主机密钥检查。提前配置密钥及 kno
 | `--doctor --worker ...` | 返回各节点的 `host`、`cpus`、工具版本、目标状态和错误。所有任务各自至少有一个可用节点时整体成功 |
 | `--schedule round-robin` | 默认按计划顺序轮询所有任务，包括下游。跳过能力探测 |
 | `--schedule smart` | 首次缓存未命中时按节点探测一次，跳过不可用节点和不支持的目标。优先选择未尝试、失败少、检查通过、原生匹配的节点，再比较在途任务与 CPU 数的比值、已分配次数和声明顺序 |
+| `--schedule dynamic` | 按节点并发上限、权重、近期耗时和实时负载调度。使用节点池时默认开启 |
 | `--worker-retries N` | 允许 0 至 5 次额外尝试，默认 1。探测通信失败与远程任务失败分别计数。优先换节点，再次使用同一节点时指数退避。0 关闭自动重试 |
 | `--worker-fallback` | 没有可用节点或远程尝试耗尽时在本机执行一次，需具备本地工具链 |
 
@@ -227,7 +228,53 @@ SSH 使用非交互模式和严格主机密钥检查。提前配置密钥及 kno
 
 `dependsOn` 继续按层编排。同一上游的全部目标成功后，调度机从已验证快照中取出下游直接声明的依赖，随任务发送到目标节点。节点重新验证文件集和摘要，按 `NETBA_DEPS_DIR/<成员>/<目标>` 提供给脚本。上游来自本地缓存、远程缓存或其他节点时行为一致。节点之间无需 SSH 互访。依赖损坏时中止该次尝试，失败的任务不会提交新产物。
 
-`build --check --json` 离线展示 `distribution` 和轮询计划中的 `tasks[].worker`。智能模式在执行时选择节点。构建结果的 `artifacts[].source` 为 `local`、`worker`、`cache` 或 `remote`，后两项标记 `cached: true`。`worker` 字段记录最终成功的远端，`attempts` 包括本地回退，缓存命中为 0。
+`build --check --json` 离线展示 `distribution` 和轮询计划中的 `tasks[].worker`。智能和动态模式在执行时选择节点。构建结果的 `artifacts[].source` 为 `local`、`worker`、`cache` 或 `remote`，后两项标记 `cached: true`。`worker` 字段记录最终成功的远端，`attempts` 包括本地回退，缓存命中为 0。
+
+### 节点池与动态调度
+
+为可信节点准备可写目录和相同版本的 Netba。把节点池文件放在项目外，避免将节点地址传入源码目录。下面用两个 Linux 节点构建原生项目，并按相同目标和命名空间复用产物。
+
+```sh
+pool="$HOME/netba-workers.json"
+netba build pool "$pool" add linux1 ci@build1:/srv/netba/jobs 2 3
+netba build pool "$pool" add linux2 ci@build2:/srv/netba/jobs 2
+netba build pool "$pool" list --json
+netba build --worker-pool "$pool" --target linux-amd64 --doctor --json
+
+netba build --worker-pool "$pool" --target linux-amd64 --jobs 4 \
+  --sync-incremental --cache-namespace api-v1 --progress \
+  --progress-file "$HOME/netba-$$.jsonl" --json \
+  --cache-max-age 14 --cache-max-size 4096 --cache-max-entries 500
+netba release --reuse-build --target linux-amd64 --cache-namespace api-v1
+```
+
+`add NAME ADDRESS [SLOTS [WEIGHT]]` 首次使用时创建 JSON 文件。地址可以是 `local` 或 SSH 目的地。名称和地址各自唯一。并发上限为 1–64，权重为 1–100，均默认 1。管理命令无需进入项目目录。
+
+```sh
+netba build pool "$pool" disable linux2
+netba build pool "$pool" set linux2 4 2
+netba build pool "$pool" enable linux2
+netba build pool "$pool" remove linux2
+```
+
+- `--worker-pool FILE` 自动使用动态调度，不能与 `--worker` 或其他调度模式混用。命令启动时读取一次，跳过禁用节点。修改以原子方式写入，下次调用生效。`--check` 只读计划，`--doctor` 可查看节点能力。
+- 调度器先按能力、重试记录和目标匹配筛选，再结合在途数、可用容量、权重和近期平均耗时分配任务。同等条件下权重高的节点承担更多工作。Linux 节点在探测及成功构建时返回一分钟平均负载乘以 1000 的 `loadMilli`，调度时按 CPU 数折算。其他平台缺少该指标时仍可调度。
+- 全部合适节点满载时等待空位。`--jobs` 限制本次总体并发，`slots` 限制本次调度到单个节点的并发。独立运行的调度机之间不共享配额。临时使用 `--worker ... --schedule dynamic` 时按探测的 CPU 数分配槽位。
+
+### 增量源码同步
+
+`--sync-incremental` 包含 `--sync-source` 的隔离构建行为，并在**可信节点的磁盘上保留源码内容**。节点按 SHA-256 校验已有文件，调度机只发送缺失或损坏的文件内容，每个摘要只发送一次。每次尝试都会向所选节点查询，按完整清单重建临时目录，因此删除、改名和执行权限变化都能生效。依赖快照仍完整传输。每份清单最多 32 MiB，展开后源码最多 2 GiB。
+
+缓存位于节点工作目录的 `.netba-cache/sources-v1/<命名空间>/`，默认命名空间为 `default`。命名空间不提供访问控制。请隔离不同信任域的账号和目录。只允许临时存放源码时使用 `--sync-source`。用 `--rebuild` 跳过产物命中，即可单独观察增量传输。
+
+### 构建进度与缓存清理
+
+`build` 和 `release` 均可用 `--progress` 或 `--progress=json` 在标准错误输出构建事件，`--json` 的最终结果仍写入标准输出。CI 可单独指定 `--progress-file FILE`，在项目外新建逐行写入的 JSON Lines 文件，避免混入工具链诊断。文件不能已存在，重复执行示例时请换用新路径。
+
+- 每条记录含 `event`、`elapsedMs`、`completed` 和 `total`。`attempt`、`retry`、`fallback`、`completed` 和 `taskFailed` 跟踪任务，每 5 秒的 `heartbeat` 列出 `active` 任务。`finished` 或 `failed` 表示构建阶段结果。
+- 增量 `sync` 的 `files` 是源码文件数，`sentFiles` 和 `sentBytes` 是本次请求中去重后的文件数和正文大小，不含清单、依赖和 SSH 开销。`pruned` 报告本地清理的条目数和字节数。
+- `--cache-max-age DAYS`、`--cache-max-size MIB`、`--cache-max-entries N` 接受正整数，可组合，会启用增量构建，不能与 `--no-cache` 同用。本地默认不清理。启用后在构建任务成功时清理旧快照，优先淘汰最久未使用的条目，保护本次构建的所有目标和依赖。
+- 增量源码缓存每次准备源码时按命名空间清理，默认保留 7 天、上限 2 GiB。指定任一限制后仅使用显式限制。条目数在节点上按文件摘要计算，在本地按快照计算。当前任务和正在传输的请求受保护，实际占用可暂时超过限制。清理不涉及共享制品仓库、工具链缓存或发布目录。
 
 ### CI/CD 分片与汇总
 

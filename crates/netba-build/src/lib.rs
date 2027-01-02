@@ -8,23 +8,25 @@ mod graph;
 mod install;
 mod output;
 mod plan;
+mod progress;
 mod providers;
+pub use progress::{Format as ProgressFormat, Progress};
 mod remote;
 mod scheduler;
 mod target;
 mod worker;
 
-pub use cache::{CacheMode, Hit};
+pub use cache::{CacheMode, Hit, retention::Limits};
 pub use config::{Archive, Kind, Profile, component};
 pub use doctor::Report as DoctorReport;
 pub use files::{Files, checked};
 pub use install::install_new;
 pub use output::{Artifact, BuildReport};
 pub use plan::{Plan, Task, plan, release_plan};
-pub use remote::{Distribution, Schedule, WorkerReport, serve_probe};
+pub use remote::{Distribution, Pool, Schedule, WorkerReport, serve_probe};
 use std::path::PathBuf;
 pub use target::{TARGETS, Target, host};
-pub use worker::serve_worker;
+pub use worker::{serve_missing, serve_worker};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

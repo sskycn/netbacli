@@ -29,7 +29,14 @@ Build trusted Rust, Go, JS, TS and NetbaUI projects.
   --cache-required         Fail on cache transport or integrity errors
   --worker HOST:/project   Dispatch tasks (repeatable, or local)
   --sync-source            Send task sources to an isolated worker directory
-  --schedule MODE          round-robin (default) or smart toolchain selection
+  --sync-incremental       Reuse source files by digest on trusted workers
+  --worker-pool FILE       Load a named worker pool and balance dynamically
+  --schedule MODE          round-robin (default), smart or dynamic
+  --progress[=plain|json]  Live task events on stderr
+  --progress-file FILE     New JSON Lines event log outside the project
+  --cache-max-age DAYS     Prune old snapshots after successful builds
+  --cache-max-size MIB     Limit retained cache size in MiB
+  --cache-max-entries N    Limit retained snapshots or source blobs
   --worker-retries N       Extra remote attempts (0-5, default 1)
   --worker-fallback        Build locally after remote attempts fail
   --shard I/N              Build one CI partition (1-based) with dependencies
@@ -40,6 +47,11 @@ Build trusted Rust, Go, JS, TS and NetbaUI projects.
   --doctor                 Inspect selected tools and targets without building
   --check                  Preview the plan without running builds or writing
   --json                   Write a structured result to stdout
+
+netba build pool FILE list
+netba build pool FILE add NAME ADDRESS [SLOTS [WEIGHT]]
+netba build pool FILE set NAME SLOTS WEIGHT
+netba build pool FILE enable|disable|remove NAME
 
 Standalone NetbaUI supports --manifest and --analyze. See netba ui --help.
 Use netba release for versioned archives and checksums.";
@@ -85,6 +97,13 @@ pub(crate) fn parse(
                 | "--worker"
                 | "--worker-fallback"
                 | "--sync-source"
+                | "--sync-incremental"
+                | "--progress"
+                | "--progress-file"
+                | "--worker-pool"
+                | "--cache-max-age"
+                | "--cache-max-size"
+                | "--cache-max-entries"
                 | "--schedule"
                 | "--worker-retries"
                 | "--incremental"
@@ -133,9 +152,40 @@ pub(crate) fn parse(
             "--remote-cache" => request.distribution.remote_cache = Some(value()?),
             "--cache-namespace" => request.distribution.namespace = Some(value()?),
             "--worker" => request.distribution.workers.push(value()?),
+            "--worker-pool" => {
+                request.distribution.pool = Some(
+                    netba_build::Pool::read(std::path::Path::new(&value()?))
+                        .map_err(|e| format!("Worker pool: {e}"))?,
+                )
+            }
+            "--progress" => {
+                request.distribution.progress = match inline.unwrap_or("plain") {
+                    "plain" => netba_build::ProgressFormat::Plain,
+                    "json" => netba_build::ProgressFormat::Json,
+                    _ => return Err("Expected --progress=plain or --progress=json".into()),
+                }
+            }
+            "--progress-file" => request.distribution.progress_file = Some(value()?.into()),
+            "--cache-max-age" => {
+                request.distribution.limits.days =
+                    Some(value()?.parse().map_err(|_| "Expected cache age in days")?)
+            }
+            "--cache-max-size" => {
+                request.distribution.limits.bytes = Some(
+                    value()?
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|mib| mib.checked_mul(1024 * 1024))
+                        .ok_or("Expected cache size in MiB")?,
+                )
+            }
+            "--cache-max-entries" => {
+                request.distribution.limits.entries =
+                    Some(value()?.parse().map_err(|_| "Expected cache entry count")?)
+            }
             "--schedule" => {
                 request.distribution.schedule = serde_json::from_value(value()?.into())
-                    .map_err(|_| "Expected --schedule smart or round-robin")?
+                    .map_err(|_| "Expected --schedule smart, dynamic or round-robin")?
             }
             "--worker-retries" => {
                 request.distribution.retries = Some(
@@ -196,6 +246,7 @@ pub(crate) fn parse(
             "--release" => request.profile = Some(Profile::Release),
             "--cache-read-only" => request.distribution.read_only = true,
             "--cache-required" => request.distribution.required = true,
+            "--sync-incremental" => request.distribution.sync_incremental = true,
             "--sync-source" => request.distribution.sync_source = true,
             "--worker-fallback" => request.distribution.fallback = true,
             "--incremental" => request.cache = Some(CacheMode::Incremental),
@@ -211,6 +262,12 @@ pub(crate) fn parse(
             "--list-targets" => mode = Mode::List,
             _ => unreachable!(),
         }
+    }
+    if request.distribution.pool.is_some()
+        && seen.contains("--schedule")
+        && request.distribution.schedule != netba_build::Schedule::Dynamic
+    {
+        return Err("Worker pools require --schedule dynamic".into());
     }
     let parsed = cli::parse(
         rest,
@@ -305,6 +362,35 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if args.first().is_some_and(|s| s == "build") && args.get(1).is_some_and(|s| s == "pool") {
+        let [file, action, values @ ..] = &args[2..] else {
+            return Err("NB5002 Expected build pool FILE ACTION".into());
+        };
+        let pool = netba_build::Pool::manage(std::path::Path::new(file), action, values)
+            .map_err(|e| format!("NB5002 {e}"))?;
+        if flags.json {
+            outln!(
+                "{}",
+                serde_json::to_string(&pool).map_err(|e| e.to_string())?
+            );
+        } else {
+            for w in pool.workers {
+                outln!(
+                    "{}  {}  slots={} weight={} {}",
+                    w.name,
+                    w.address,
+                    w.slots,
+                    w.weight,
+                    if w.enabled { "enabled" } else { "disabled" }
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args == ["build", "--worker-missing"] {
+        netba_build::serve_missing().map_err(|e| format!("NB5001 {e}"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if args == ["build", "--worker-probe"] {
         netba_build::serve_probe(netbaui_compiler::UI_VERSION)
             .map_err(|e| format!("NB5001 {e}"))?;
@@ -370,13 +456,15 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
                     .unwrap_or("dist"),
             );
         } else if mode == Mode::Run {
-            if test {
-                test_ui(options.clone())?;
-            }
-            if native.analyze {
-                return ui::native::run(native, options, flags.json, false);
-            }
-            return ui::run_tool(options, Command::Build, flags.json);
+            return monitor_ui(&plan, || {
+                if test {
+                    test_ui(options.clone())?;
+                }
+                if native.analyze {
+                    return ui::native::run(native, options, flags.json, false);
+                }
+                ui::run_tool(options, Command::Build, flags.json)
+            });
         }
     }
     let member = |root: &std::path::Path| {
@@ -557,4 +645,39 @@ fn doctor(report: netba_build::DoctorReport, json: bool) -> Result<ExitCode, Str
         errln!("NB5001 Toolchain checks failed");
         Ok(ExitCode::FAILURE)
     }
+}
+
+pub(crate) fn monitor_ui(
+    plan: &netba_build::Plan,
+    work: impl FnOnce() -> Result<ExitCode, String>,
+) -> Result<ExitCode, String> {
+    if plan.distribution.progress == netba_build::ProgressFormat::Off
+        && plan.distribution.progress_file.is_none()
+    {
+        return work();
+    }
+    plan.with_progress(|progress| {
+        let task = &plan.tasks()[0];
+        progress.event(
+            "building",
+            Some(task),
+            || serde_json::json!({"worker":"local"}),
+        );
+        let result = work();
+        if matches!(result,Ok(code) if code==ExitCode::SUCCESS) {
+            progress.event(
+                "completed",
+                Some(task),
+                || serde_json::json!({"source":"local"}),
+            );
+            Ok(ExitCode::SUCCESS)
+        } else {
+            progress.event("taskFailed", Some(task), || serde_json::json!({}));
+            Err(result
+                .err()
+                .unwrap_or_else(|| "NB5001 UI build failed".into())
+                .into())
+        }
+    })
+    .map_err(|e| e.to_string())
 }

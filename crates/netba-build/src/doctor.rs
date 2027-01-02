@@ -15,6 +15,8 @@ use std::{
 pub struct Report {
     pub host: String,
     pub cpus: usize,
+    #[serde(rename = "loadMilli", default)]
+    pub load_milli: Option<u32>,
     pub success: bool,
     pub projects: Vec<Project>,
 }
@@ -391,6 +393,7 @@ impl Report {
             .all(|p| p.errors.is_empty() && p.targets.iter().all(|t| t.status != "error"));
         Self {
             host: target::host(),
+            load_milli: load_milli(),
             cpus: std::thread::available_parallelism().map_or(1, usize::from),
             success,
             projects,
@@ -410,4 +413,15 @@ impl Plan {
             },
         )?))
     }
+}
+
+// Linux one-minute run queue average in thousandths. Other platforms use
+// in-flight work and measured service time without spawning a sampler.
+pub(crate) fn load_milli() -> Option<u32> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let data = fs::read_to_string("/proc/loadavg").ok()?;
+    let load = data.split_whitespace().next()?.parse::<f64>().ok()?;
+    Some((load * 1000.) as u32)
 }

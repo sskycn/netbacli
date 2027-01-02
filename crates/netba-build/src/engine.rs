@@ -5,6 +5,7 @@ use crate::{
     cache::{self, Cache, Upstream},
     scheduler,
 };
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,6 +13,11 @@ use std::{
 };
 
 impl Plan {
+    pub fn with_progress<T>(&self, work: impl FnOnce(&crate::Progress) -> Result<T>) -> Result<T> {
+        let progress = crate::Progress::new(self)?;
+        progress.track(|| work(&progress))
+    }
+
     pub fn run_tasks<T: Send>(
         &self,
         stage: &Path,
@@ -19,9 +25,22 @@ impl Plan {
         ui: impl Fn(&Path, &Path) -> Result<()> + Sync,
         consume: impl Fn(&Task, Files, Option<&crate::Hit>) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
+        self.with_progress(|p| self.run_graph(p, stage, prepare_ui, ui, consume))
+    }
+
+    pub fn run_graph<T: Send>(
+        &self,
+        progress: &crate::progress::Progress,
+        stage: &Path,
+        prepare_ui: impl Fn(&Path) -> Result<()> + Sync,
+        ui: impl Fn(&Path, &Path) -> Result<()> + Sync,
+        consume: impl Fn(&Task, Files, Option<&crate::Hit>) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
         let cache = Cache::open(self)?;
         let deps = stage.join("deps");
-        let fleet = crate::remote::Fleet::new(self);
+        let fleet = crate::remote::Fleet::new(self, progress);
+        let limits = self.distribution.limits;
+        let mut pinned = BTreeSet::new();
         let required: BTreeSet<_> = self.tasks().iter().flat_map(|t| &t.depends_on).collect();
         let transfer = self.distribution.workers.iter().any(|w| w != "local");
         let local_deps = !transfer
@@ -38,6 +57,7 @@ impl Plan {
             let groups: Vec<_> = level.chunk_by(|a, b| a.root == b.root).collect();
             let prepare = |i: usize| -> Result<String> {
                 let t = &groups[i][0];
+                progress.event("preparing", None, || json!({"name":t.name}));
                 let dir = (!t.depends_on.is_empty()).then_some(deps.as_path());
                 if t.kind == Kind::Netbaui {
                     prepare_ui(&t.root).map_err(|e| format!("{}: {e}", t.name))?;
@@ -71,6 +91,7 @@ impl Plan {
             let offset = outputs.len();
             let results = scheduler::targets(self.jobs, &groups, |i| {
                 let task = &level[i];
+                progress.event("queued", Some(task), || json!({"level":task.level}));
                 let run = || -> Result<_> {
                     let dir = (!task.depends_on.is_empty()).then_some(deps.as_path());
                     let mut product = cache::Product::build(
@@ -80,6 +101,7 @@ impl Plan {
                         cache.as_ref(),
                         sources.get(&task.name).map_or("", |v| v.as_str()),
                         || {
+                            progress.event("building", Some(task), || json!({"worker":"local"}));
                             let work = stage.join((offset + i).to_string());
                             fs::create_dir(&work)?;
                             let built = if task.kind == Kind::Netbaui {
@@ -106,11 +128,31 @@ impl Plan {
                         product.files.includes(task)?;
                     }
                     let value = consume(task, product.files, product.hit.as_ref())?;
-                    Ok((value, parent, product.pending))
+                    let key = if limits.active() {
+                        product
+                            .hit
+                            .as_ref()
+                            .map(|hit| hit.key.clone())
+                            .or_else(|| product.pending.as_ref().map(|e| e.key().to_owned()))
+                    } else {
+                        None
+                    };
+                    progress.event("completed", Some(task), || {
+                        let hit = product.hit.as_ref();
+                        json!({
+                            "source":hit.map_or("local",|h|h.source),
+                            "worker":hit.and_then(|h|h.worker.as_deref()),
+                            "attempts":hit.map_or(1,|h|h.attempts)
+                        })
+                    });
+                    Ok((value, parent, product.pending, key))
                 };
-                run().map_err(|e| format!("{} [{}]: {e}", task.name, task.target).into())
+                run().map_err(|e| {
+                    progress.event("taskFailed", Some(task), || json!({}));
+                    format!("{} [{}]: {e}", task.name, task.target).into()
+                })
             })?;
-            if cache.is_some() && results.iter().any(|(_, _, p)| p.is_some()) {
+            if cache.is_some() && results.iter().any(|(_, _, p, _)| p.is_some()) {
                 // Do not associate products with inputs that changed during compilation.
                 scheduler::parallel(self.jobs, groups.len(), |i| {
                     let t = &groups[i][0];
@@ -124,7 +166,8 @@ impl Plan {
                     Ok(())
                 })?;
             }
-            for (task, (value, parent, entry)) in level.iter().zip(results) {
+            for (task, (value, parent, entry, key)) in level.iter().zip(results) {
+                pinned.extend(key);
                 if let Some(dependency) = parent {
                     upstream
                         .entry(task.name.clone())
@@ -140,6 +183,14 @@ impl Plan {
         }
         for entry in pending {
             entry.commit()?
+        }
+        if let Some(cache) = cache
+            && limits.active()
+        {
+            match limits.prune(&cache.base, &pinned, false) {
+                Ok(stats) => progress.event("pruned", None, || json!(stats)),
+                Err(err) => eprintln!("Build cache pruning skipped: {err}"),
+            }
         }
         Ok(outputs)
     }

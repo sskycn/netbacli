@@ -31,7 +31,7 @@ For visual editing, install the matching [Netba Studio](https://github.com/sskyc
 
 ## Multi-language builds
 
-Run `netba build` in a Rust, Go, JS, TS or NetbaUI project. Native builds default to release mode for the host. Use `--debug` for development. See [build configuration, targets and workspaces](docs/build.md) and [remote caching, source sync, smart scheduling and CI shards](docs/build.md#remote-caching-and-distributed-builds).
+Run `netba build` in a Rust, Go, JS, TS or NetbaUI project. Native builds default to release mode for the host. Use `--debug` for development. See [build configuration, targets and workspaces](docs/build.md) and [remote caching, incremental source sync, worker pools, live progress and CI shards](docs/build.md#remote-caching-and-distributed-builds).
 
 ```sh
 netba build --list-targets --type go

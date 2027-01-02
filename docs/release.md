@@ -124,6 +124,8 @@ Each invocation collects `include` files and generates fresh archives, `release.
 
 For cross-machine reuse, run `netba release --reuse-build --remote-cache ci@cache:/srv/objects --cache-namespace store-v1` in a fresh checkout with matching targets. Ordinary releases support `--worker`, `--sync-source`, `--schedule smart` and `--worker-retries N` for all dependency levels. Retries apply to the build phase only. See [remote caching and distributed builds](build.md#remote-caching-and-distributed-builds).
 
+For a fresh build with a managed pool use `netba release --worker-pool "$HOME/netba-workers.json" --sync-incremental --progress --cache-max-age 14`. [Pool scheduling and cache limits](build.md#worker-pools-and-dynamic-scheduling) apply to the build phase. This retains source contents on trusted workers. Set the same `--cache-namespace` when reusing a previous build.
+
 ## Workspace releases
 
 Put one `netba.release.json` in the workspace root. This example produces two Go packages, a Rust package, a static site and a host Node service.

@@ -337,3 +337,135 @@ fn required_upload_failure_preserves_previous_outputs_and_optional_upload_warns(
     assert!(String::from_utf8_lossy(&result.stderr).contains("503"));
     thread.join().unwrap();
 }
+
+#[test]
+fn cache_limits_prune_lru_age_and_size_without_removing_unmanaged_files() {
+    use std::time::SystemTime;
+    let tmp = tempfile::tempdir().unwrap();
+    let p = checkout(tmp.path(), "managed");
+    let base = p.join(".netba-cache/v1");
+    let snapshots = || {
+        fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.join("index.json").is_file())
+            .collect::<Vec<_>>()
+    };
+    let build = |value: &[u8], flags: &[&str]| {
+        fs::write(p.join("index.js"), value).unwrap();
+        run(
+            &mut cli(&p),
+            &[&["build", "--incremental"][..], flags].concat(),
+            true,
+        )
+    };
+    build(b"first", &[]);
+    let first = snapshots().pop().unwrap();
+    build(b"second", &[]);
+    let second = snapshots().into_iter().find(|s| s != &first).unwrap();
+    let unmanaged = base.join("f".repeat(64));
+    fs::create_dir_all(&unmanaged).unwrap();
+    fs::write(unmanaged.join("data"), "keep").unwrap();
+    let old = |snapshot: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(snapshot.join("index.json"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3 * 86400))
+            .unwrap();
+    };
+    old(&second);
+    assert_eq!(
+        build(b"first", &["--cache-max-entries", "2"])["artifacts"][0]["cached"],
+        true
+    );
+    build(b"third", &["--cache-max-entries", "2"]);
+    assert!(!second.exists());
+    assert!(first.exists());
+    old(&first);
+    build(b"third", &["--cache-max-age", "1"]);
+    assert!(!first.exists());
+    build(&vec![b'x'; 1024 * 1024 + 16], &["--cache-max-size", "1"]);
+    assert_eq!(snapshots().len(), 1);
+    build(b"small", &["--cache-max-size", "1"]);
+    assert_eq!(snapshots().len(), 1);
+    assert_eq!(fs::read(unmanaged.join("data")).unwrap(), b"keep");
+    run(&mut cli(&p), &["release", "--reuse-build"], true);
+    for flags in [
+        &["--no-cache", "--cache-max-age", "1"][..],
+        &["--cache-max-size", "0"],
+        &["--cache-max-entries", "0"],
+        &["--cache-max-age", "0"],
+        &["--sync-incremental"],
+        &["--schedule", "dynamic"],
+    ] {
+        run(
+            &mut cli(&p),
+            &[&["build", "--check"][..], flags].concat(),
+            false,
+        );
+    }
+}
+
+#[test]
+fn offline_preview_and_multi_member_cache_preserve_current_release_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["a", "b"] {
+        checkout(root, name);
+    }
+    fs::write(root.join("netba.json"),r#"{"name":"pair","projects":[{"name":"a","path":"a","node":{"kind":"server"}},{"name":"b","path":"b","node":{"kind":"server"},"dependsOn":["a"]}]}"#).unwrap();
+    run(
+        &mut cli(root),
+        &[
+            "build",
+            "--check",
+            "--cache-max-entries",
+            "1",
+            "--progress-file",
+            "unwritten",
+        ],
+        true,
+    );
+    assert!(!root.join("unwritten").exists());
+    assert!(!root.join(".netba-cache").exists());
+    run(
+        &mut cli(root),
+        &["build", "--only", "b", "--cache-max-entries", "1"],
+        true,
+    );
+    assert_eq!(
+        fs::read_dir(root.join(".netba-cache/v1")).unwrap().count(),
+        2
+    );
+    run(
+        &mut cli(root),
+        &["release", "--only", "b", "--reuse-build"],
+        true,
+    );
+}
+
+#[test]
+fn monitor_reports_output_commit_errors_after_compilation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = checkout(tmp.path(), "logs");
+    let result = run(&mut cli(&root), &["build"], true);
+    let dir = root
+        .join("build")
+        .join(result["artifacts"][0]["path"].as_str().unwrap());
+    fs::write(dir.join("notes.txt"), "unmanaged").unwrap();
+    let log = tmp.path().join("events.jsonl");
+    run(
+        &mut cli(&root),
+        &["build", "--progress-file", log.to_str().unwrap()],
+        false,
+    );
+    let records = fs::read_to_string(log).unwrap();
+    let events: Vec<Value> = records
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["event"], "failed");
+    assert!(!events.iter().any(|e| e["event"] == "finished"));
+    assert!(dir.join("notes.txt").is_file());
+}

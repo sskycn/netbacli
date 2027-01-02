@@ -18,6 +18,8 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `netba build --remote-cache ci@cache:/srv/objects --cache-required` | [Share verified products between machines](build.md#remote-caching-and-distributed-builds). |
 | `netba build --worker ci@builder:/srv/project --worker local` | Rotate tasks across provisioned checkouts. |
 | `netba build --worker ci@builder:/srv/jobs --sync-source --schedule smart --worker-retries 2` | [Sync sources and dependencies](build.md#ssh-workers). Inspect workers with `--doctor --worker ci@builder:/srv/jobs`. |
+| `netba build pool workers.json list --json` | Inspect a [worker pool](build.md#worker-pools-and-dynamic-scheduling). |
+| `netba build --worker-pool workers.json --sync-incremental --progress --cache-max-age 14` | Balance tasks dynamically, retain source blobs on trusted workers and prune old cache entries. |
 | `netba build --target linux-amd64,linux-arm64 --shard 1/2` | Partition CI builds and share snapshots for release. |
 | `netba release --reuse-build` | Require verified hits. Use `release --incremental` to compile missing products. |
 | `netba ui build [--manifest]` | Compile production pages and assets. Use `--analyze` for optimization details. |

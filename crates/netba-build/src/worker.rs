@@ -1,12 +1,15 @@
 //! Single-job SSH protocol. Each request describes a plan, never a shell command.
-//! Synchronized sources and dependencies live only in private temporary trees.
+//! Each job gets a private tree. Only incremental sync persists source blobs.
+pub(crate) mod delta;
 use crate::{
     CacheMode, Files, Kind, Options, Plan, Profile, Result, Task,
     cache::{self, Upstream, wire},
     files,
     remote::ssh,
 };
+pub use delta::serve_missing;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 use std::{
     env,
     fs::{self, File},
@@ -30,6 +33,8 @@ struct Job {
     version: String,
     key: String,
     sync: bool,
+    delta: Option<crate::Limits>,
+    dynamic: bool,
     install: bool,
     parents: Upstream,
 }
@@ -98,7 +103,14 @@ fn source_files(plan: &Plan, task: &Task) -> Result<std::collections::BTreeMap<S
     Ok(files)
 }
 
-pub(crate) fn request(plan: &Plan, task: &Task, key: &str, upstream: &Upstream) -> Result<File> {
+pub(crate) type SharedSources = OnceLock<std::result::Result<Arc<delta::Sources>, String>>;
+pub(crate) fn request(
+    plan: &Plan,
+    task: &Task,
+    key: &str,
+    upstream: &Upstream,
+    shared: Option<&SharedSources>,
+) -> Result<Request> {
     let job = Job {
         workspace: plan.kind() == Kind::Workspace,
         release: plan.release,
@@ -112,6 +124,11 @@ pub(crate) fn request(plan: &Plan, task: &Task, key: &str, upstream: &Upstream) 
         version: plan.version.clone(),
         key: key.into(),
         sync: plan.distribution.sync_source,
+        delta: plan
+            .distribution
+            .sync_incremental
+            .then_some(plan.distribution.limits),
+        dynamic: plan.distribution.schedule == crate::Schedule::Dynamic,
         install: plan.distribution.sync_source
             && plan.install
             && matches!(task.kind, Kind::Js | Kind::Ts),
@@ -121,19 +138,43 @@ pub(crate) fn request(plan: &Plan, task: &Task, key: &str, upstream: &Upstream) 
             .map(|n| (n.clone(), upstream[n].clone()))
             .collect(),
     };
+    let (sources, full) = if let Some(shared) = shared {
+        let sources = shared
+            .get_or_init(|| {
+                source_files(plan, task)
+                    .and_then(|files| delta::Sources::new(files, job.namespace.as_deref()))
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(String::as_str)?;
+        (Some(Arc::clone(sources)), None)
+    } else {
+        let files = job.sync.then(|| source_files(plan, task)).transpose()?;
+        (
+            None,
+            Some(encode(&job, |out| {
+                if let Some(files) = files {
+                    let offset = out.stream_position()?;
+                    wire::write_files(
+                        out,
+                        files.iter().map(|(n, p)| (n.as_str(), p.clone())),
+                        offset,
+                    )?;
+                }
+                Ok(())
+            })?),
+        )
+    };
+    Ok(Request { job, full, sources })
+}
+
+fn encode(job: &Job, source: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>) -> Result<File> {
     let mut input = tempfile::tempfile()?;
     {
         let mut out = BufWriter::new(&mut input);
-        wire::field(&mut out, &serde_json::to_vec(&job)?, HEADER)?;
-        if job.sync {
-            let files = source_files(plan, task)?;
-            let offset = out.stream_position()?;
-            wire::write_files(
-                &mut out,
-                files.iter().map(|(n, p)| (n.as_str(), p.clone())),
-                offset,
-            )?;
-        }
+        wire::field(&mut out, &serde_json::to_vec(job)?, HEADER)?;
+        source(&mut out)?;
         for parents in job.parents.values() {
             for parent in parents {
                 let offset = out.stream_position()?;
@@ -145,6 +186,54 @@ pub(crate) fn request(plan: &Plan, task: &Task, key: &str, upstream: &Upstream) 
     Ok(input)
 }
 
+pub(crate) struct Request {
+    job: Job,
+    full: Option<File>,
+    sources: Option<Arc<delta::Sources>>,
+}
+
+impl Request {
+    pub fn execute(
+        &mut self,
+        node: &str,
+        progress: &crate::progress::Progress,
+        task: &Task,
+    ) -> Result<(File, Option<u32>)> {
+        let input;
+        let data = if let Some(sources) = &mut self.sources {
+            input = encode(&self.job, |out| {
+                let (files, sent, bytes) = sources.write(node, out)?;
+                progress.event("sync", Some(task), || {
+                    serde_json::json!({
+                        "worker": node, "files": files, "sentFiles": sent, "sentBytes": bytes
+                    })
+                });
+                Ok(())
+            })?;
+            &input
+        } else {
+            self.full.as_ref().unwrap()
+        };
+        progress.event(
+            "building",
+            Some(task),
+            || serde_json::json!({"worker": node}),
+        );
+        let mut data = invoke(node, "--worker-stdio", data, 1800)?;
+        let sample = if self.job.dynamic {
+            let len = data.seek(io::SeekFrom::End(-4))?;
+            let mut buf = [0; 4];
+            data.read_exact(&mut buf)?;
+            data.set_len(len)?;
+            let value = u32::from_be_bytes(buf);
+            (value != u32::MAX).then_some(value)
+        } else {
+            None
+        };
+        Ok((data, sample))
+    }
+}
+
 pub fn serve_worker(ui: impl FnOnce(&Path, &Path, Profile) -> Result<()>) -> Result<()> {
     let mut input = io::stdin().lock().take(wire::MAX_BYTES + 1);
     let job: Job = serde_json::from_slice(&wire::bytes(&mut input, HEADER)?)?;
@@ -154,7 +243,18 @@ pub fn serve_worker(ui: impl FnOnce(&Path, &Path, Profile) -> Result<()>) -> Res
         .tempdir_in(Path::new(".").canonicalize()?)?;
     let project = if job.sync {
         let dir = stage.path().join("source").join(&job.member);
-        wire::read_files(&mut input, &dir, false)?;
+        if let Some(policy) = job.delta {
+            policy.validate()?;
+            delta::materialize(
+                &mut input,
+                &dir,
+                stage.path(),
+                job.namespace.as_deref().unwrap_or("default"),
+                policy,
+            )?;
+        } else {
+            wire::read_files(&mut input, &dir, false)?;
+        }
         dir
     } else {
         PathBuf::from(".")
@@ -240,7 +340,17 @@ pub fn serve_worker(ui: impl FnOnce(&Path, &Path, Profile) -> Result<()>) -> Res
     let (entry, _) = cache.stage(&files, &job.key)?;
     check()?;
     locks.verify()?;
-    entry.encode(io::stdout().lock())
+    let mut out = io::stdout().lock();
+    entry.encode(&mut out)?;
+    if job.dynamic {
+        out.write_all(
+            &crate::doctor::load_milli()
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        )?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]

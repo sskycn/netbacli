@@ -132,14 +132,7 @@ pub(crate) fn read_files(input: &mut impl Read, dir: &Path, dependencies: bool) 
     }
     for _ in 0..n {
         let name = String::from_utf8(bytes(input, MAX_NAME)?)?;
-        if name.contains(['\\', '\0'])
-            || name
-                .split('/')
-                .any(|s| matches!(s, "" | "." | "..") || s.ends_with(['.', ' ']))
-        {
-            return Err("Invalid remote artifact path".into());
-        }
-        files::validate(Path::new(&name), dependencies)?;
+        validate_name(&name, dependencies)?;
         let mode = number(input)?;
         if mode > 0o777 {
             return Err("Invalid cache file mode".into());
@@ -160,5 +153,20 @@ pub(crate) fn read_files(input: &mut impl Read, dir: &Path, dependencies: bool) 
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_name(name: &str, dependencies: bool) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err("Invalid remote path length".into());
+    }
+    if name.contains(['\\', '\0'])
+        || name
+            .split('/')
+            .any(|s| matches!(s, "" | "." | "..") || s.ends_with(['.', ' ']))
+    {
+        return Err("Invalid remote artifact path".into());
+    }
+    files::validate(Path::new(name), dependencies)?;
     Ok(())
 }

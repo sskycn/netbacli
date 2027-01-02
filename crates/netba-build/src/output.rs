@@ -234,35 +234,41 @@ impl Plan {
         if self.release || self.kind() == Kind::Netbaui {
             return Err("Expected a managed build plan".into());
         }
-        let start = Instant::now();
-        let locks = self.lock()?;
-        let parent = self.output.parent().ok_or("Missing build output parent")?;
-        fs::create_dir_all(parent)?;
-        let stage = tempfile::Builder::new()
-            .prefix(".netba-build-")
-            .tempdir_in(parent)?;
-        let out = stage.path().join("out");
-        fs::create_dir(&out)?;
-        let groups = self.run_tasks(stage.path(), prepare_ui, ui, |task, files, cached| {
-            task.collect(files, &out, self.profile, cached, &self.output)
-        })?;
-        let report = BuildReport {
-            schema_version: 1,
-            generator: "netba-build",
-            success: true,
-            profile: self.profile,
-            output: self.output.clone(),
-            duration_ms: start.elapsed().as_millis(),
-            artifacts: groups.into_iter().flatten().collect(),
-        };
-        let mut file = io::BufWriter::new(File::create_new(out.join(MANIFEST))?);
-        serde_json::to_writer_pretty(&mut file, &report)?;
-        file.flush()?;
-        drop(file);
-        locks.verify()?;
-        let paths = self.destinations(&out)?;
-        self.commit(stage, &out, paths)?;
-        Ok(report)
+        self.with_progress(|progress| {
+            let start = Instant::now();
+            let locks = self.lock()?;
+            let parent = self.output.parent().ok_or("Missing build output parent")?;
+            fs::create_dir_all(parent)?;
+            let stage = tempfile::Builder::new()
+                .prefix(".netba-build-")
+                .tempdir_in(parent)?;
+            let out = stage.path().join("out");
+            fs::create_dir(&out)?;
+            let groups = self.run_graph(
+                progress,
+                stage.path(),
+                prepare_ui,
+                ui,
+                |task, files, cached| task.collect(files, &out, self.profile, cached, &self.output),
+            )?;
+            let report = BuildReport {
+                schema_version: 1,
+                generator: "netba-build",
+                success: true,
+                profile: self.profile,
+                output: self.output.clone(),
+                duration_ms: start.elapsed().as_millis(),
+                artifacts: groups.into_iter().flatten().collect(),
+            };
+            let mut file = io::BufWriter::new(File::create_new(out.join(MANIFEST))?);
+            serde_json::to_writer_pretty(&mut file, &report)?;
+            file.flush()?;
+            drop(file);
+            locks.verify()?;
+            let paths = self.destinations(&out)?;
+            self.commit(stage, &out, paths)?;
+            Ok(report)
+        })
     }
 
     fn commit(

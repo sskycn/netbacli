@@ -124,6 +124,8 @@ netba release --reuse-build --only api --release-version 2.1.0
 
 跨机器发布时，在新检出目录运行 `netba release --reuse-build --remote-cache ci@cache:/srv/objects --cache-namespace store-v1`，并使用与构建时一致的目标。普通发布的各依赖层支持 `--worker`、`--sync-source`、`--schedule smart` 和 `--worker-retries N`。重试仅用于构建阶段。详见[远程缓存与分布式构建](build.zh-CN.md#远程缓存与分布式构建)。
 
+例如 `netba release --worker-pool "$HOME/netba-workers.json" --sync-incremental --progress --cache-max-age 14` 会在构建阶段使用[动态节点池和缓存清理](build.zh-CN.md#节点池与动态调度)，在可信节点保留源码。复用已有产物时请保持 `--cache-namespace` 一致。
+
 ## 多项目联合发布
 
 在仓库根目录写一份 `netba.release.json`。以下示例生成两个 Go 包、一个 Rust 包、一个静态站点包和一个本机 Node 服务包。

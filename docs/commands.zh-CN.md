@@ -22,6 +22,8 @@
 | 远程缓存 | `netba build --remote-cache ci@cache:/srv/objects --cache-required` | [共享存储和跨机器复用](build.zh-CN.md#远程缓存与分布式构建) |
 | 分布式构建 | `netba build --worker ci@builder:/srv/project --worker local` | 按计划轮询，默认使用已有检出 |
 | 智能调度 | `netba build --worker ci@builder:/srv/jobs --sync-source --schedule smart --worker-retries 2` | [自动同步与跨节点依赖](build.zh-CN.md#ssh-构建节点)。用 `--doctor --worker ci@builder:/srv/jobs` 检查节点 |
+| 节点池 | `netba build pool workers.json list --json` | 查看[节点池配置](build.zh-CN.md#节点池与动态调度) |
+| 动态构建 | `netba build --worker-pool workers.json --sync-incremental --progress --cache-max-age 14` | 动态分配任务，在可信节点保留源码，显示实时进度并清理旧缓存 |
 | CI 分片 | `netba build --target linux-amd64,linux-arm64 --shard 1/2` | 各片共享缓存，全部完成后汇总发布 |
 | 复用发布 | `netba release --reuse-build` | 缺失或损坏时退出。用 `release --incremental` 自动补构建 |
 | [多语言本地发布](release.zh-CN.md) | `netba release [目录]` | 使用 `--target`、`--project-target`、`--jobs` 和 `--only` 选择平台、并发和成员，`--check` 查看计划 |

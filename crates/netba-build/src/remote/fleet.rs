@@ -10,9 +10,9 @@ use serde::Serialize;
 use std::{
     io::{self, Read},
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Condvar, Mutex, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PROBE_LIMIT: u64 = 1024 * 1024;
@@ -45,6 +45,9 @@ pub struct WorkerReport {
 #[derive(Serialize)]
 struct Node {
     worker: String,
+    name: Option<String>,
+    slots: Option<usize>,
+    weight: usize,
     #[serde(flatten)]
     report: Option<Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,14 +103,24 @@ impl Plan {
                 pause(attempt);
                 result = inspect();
             }
+            let member = self.distribution.pool.as_ref().map(|p| &p.workers[i]);
+            let name = member.map(|w| w.name.clone());
+            let slots = member.map(|w| w.slots);
+            let weight = member.map_or(1, |w| w.weight);
             Ok(match result {
                 Ok(report) => Node {
                     worker,
+                    name,
+                    slots,
+                    weight,
                     report: Some(report),
                     error: None,
                 },
                 Err(err) => Node {
                     worker,
+                    name,
+                    slots,
+                    weight,
                     report: None,
                     error: Some(err.to_string()),
                 },
@@ -130,83 +143,149 @@ struct Load {
     running: usize,
     started: usize,
     failures: usize,
+    service_ms: u64,
+    load_milli: Option<u32>,
+}
+
+impl Load {
+    // Predict queue cost in integer units. Bound timing feedback to avoid
+    // starving a node after one unusually slow compile.
+    fn cost(self, slots: usize, weight: usize, cpus: usize, initial: Option<u32>) -> u64 {
+        let pressure = self.load_milli.or(initial).unwrap_or(0) as u64 / cpus as u64;
+        let time = if self.service_ms == 0 {
+            1000
+        } else {
+            self.service_ms.clamp(250, 4000)
+        };
+        (self.running + 1) as u64 * (1000 + pressure.min(8000)) * time / (slots * weight) as u64
+    }
 }
 
 pub(crate) struct Fleet<'a> {
     pub plan: &'a Plan,
+    pub sources: std::collections::BTreeMap<&'a str, worker::SharedSources>,
+    pub progress: &'a crate::progress::Progress,
+    available: Condvar,
     report: OnceLock<std::result::Result<WorkerReport, String>>,
     load: Mutex<Vec<Load>>,
 }
 
 impl<'a> Fleet<'a> {
-    pub fn new(plan: &'a Plan) -> Self {
+    pub fn new(plan: &'a Plan, progress: &'a crate::progress::Progress) -> Self {
         Self {
             plan,
+            sources: if plan.distribution.sync_incremental {
+                plan.projects()
+                    .iter()
+                    .map(|p| (p[0].name.as_str(), OnceLock::new()))
+                    .collect()
+            } else {
+                Default::default()
+            },
+            progress,
+            available: Condvar::new(),
             report: OnceLock::new(),
             load: Mutex::new(vec![Load::default(); plan.distribution.workers.len()]),
         }
     }
 
-    fn select(&self, task: &Task, attempt: usize, used: &[usize]) -> Result<usize> {
+    fn select(&self, task: &Task, used: &[usize]) -> Result<usize> {
         let policy = &self.plan.distribution;
-        let report = if policy.schedule == Schedule::Smart {
-            Some(
-                self.report
-                    .get_or_init(|| self.plan.worker_report().map_err(|e| e.to_string()))
-                    .as_ref()
-                    .map_err(String::as_str)?,
-            )
-        } else {
-            None
-        };
-        let mut load = self.load.lock().unwrap();
-        let index = if let Some(report) = report {
-            report
+        if policy.schedule == Schedule::RoundRobin {
+            let worker = task.worker.as_deref().unwrap_or("local");
+            let start = policy
                 .workers
                 .iter()
-                .enumerate()
-                .filter_map(|(i, node)| {
-                    let quality = node.quality(task)?;
-                    let l = load[i];
-                    let cpus = node.report.as_ref()?.cpus.clamp(1, 1024);
+                .position(|w| w == worker)
+                .ok_or("Unknown worker")?;
+            let index = (start + used.len()) % policy.workers.len();
+            self.load.lock().unwrap()[index].running += 1;
+            return Ok(index);
+        }
+        let report = self
+            .report
+            .get_or_init(|| {
+                self.progress.event(
+                    "probing",
+                    None,
+                    || serde_json::json!({"nodes":policy.workers.len()}),
+                );
+                self.plan.worker_report().map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(String::as_str)?;
+        let candidates: Vec<_> = report
+            .workers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| Some((i, node, node.quality(task)?)))
+            .collect();
+        if candidates.is_empty() {
+            return Err("No capable worker. Inspect build --doctor --worker ...".into());
+        }
+        let dynamic = policy.schedule == Schedule::Dynamic;
+        let mut loads = self.load.lock().unwrap();
+        loop {
+            let best = candidates
+                .iter()
+                .filter_map(|&(i, node, quality)| {
+                    let load = loads[i];
+                    let info = node.report.as_ref()?;
+                    let cpus = info.cpus.clamp(1, 1024);
+                    let cost = if dynamic {
+                        let slots = node.slots.unwrap_or(cpus);
+                        if load.running >= slots {
+                            return None;
+                        }
+                        load.cost(slots, node.weight, cpus, info.load_milli)
+                    } else {
+                        (load.running * 1024 / cpus) as u64
+                    };
                     Some((
-                        (
-                            used.iter().filter(|&&n| n == i).count(),
-                            l.failures,
-                            quality,
-                            l.running * 1024 / cpus,
-                            l.started,
-                            i,
-                        ),
+                        used.iter().filter(|&&n| n == i).count(),
+                        load.failures,
+                        quality,
+                        cost,
+                        load.started,
                         i,
                     ))
                 })
-                .min()
-                .map(|(_, i)| i)
-                .ok_or("No capable worker. Inspect build --doctor --worker ...")?
+                .min();
+            if let Some((_, _, _, _, _, index)) = best {
+                loads[index].running += 1;
+                loads[index].started += 1;
+                return Ok(index);
+            }
+            loads = self.available.wait(loads).unwrap();
+        }
+    }
+
+    fn finish(&self, index: usize, failed: bool, start: Instant, sample: Option<u32>) {
+        let mut loads = self.load.lock().unwrap();
+        let load = &mut loads[index];
+        load.running -= 1;
+        if failed {
+            load.failures += 1
         } else {
-            let worker = task.worker.as_deref().unwrap_or("local");
-            let first = policy.workers.iter().position(|w| w == worker).unwrap();
-            (first + attempt) % load.len()
-        };
-        load[index].running += 1;
-        load[index].started += 1;
-        Ok(index)
+            let ms = start.elapsed().as_millis().clamp(1, 1800000) as u64;
+            load.service_ms = if load.service_ms == 0 {
+                ms
+            } else {
+                (3 * load.service_ms + ms) / 4
+            };
+            load.failures = load.failures.saturating_sub(1);
+            load.load_milli = sample;
+        }
+        self.available.notify_all();
     }
 
-    fn finish(&self, index: usize, failed: bool) {
-        let mut load = self.load.lock().unwrap();
-        load[index].running -= 1;
-        load[index].failures += usize::from(failed);
-    }
-
-    // Prepare one immutable request on the first remote attempt. Retries
-    // rewind it. Never repeat a local build or a local staging failure.
+    // Prepare once. Retries rewind full requests or negotiate a new delta.
+    // Never repeat a local build or a local staging failure.
     pub fn dispatch<T>(
         &self,
         task: &Task,
         local: impl FnOnce(usize) -> Result<T>,
-        prepare: impl FnOnce() -> Result<std::fs::File>,
+        prepare: impl FnOnce() -> Result<worker::Request>,
         receive: impl Fn(&str, usize, std::fs::File) -> Result<T>,
     ) -> Result<T> {
         let policy = &self.plan.distribution;
@@ -218,21 +297,36 @@ impl<'a> Fleet<'a> {
         let mut prepare = Some(prepare);
         let mut request = None;
         let failure = loop {
-            let index = match self.select(task, used.len(), &used) {
+            let index = match self.select(task, &used) {
                 Ok(index) => index,
                 Err(err) => break err,
             };
             let node = &policy.workers[index];
+            let start = Instant::now();
+            self.progress.event(
+                "attempt",
+                Some(task),
+                || serde_json::json!({"worker":node,"attempt":used.len()+1}),
+            );
             if node == "local" {
                 let result = local(used.len() + 1);
-                self.finish(index, result.is_err());
+                self.finish(
+                    index,
+                    result.is_err(),
+                    start,
+                    if policy.schedule == Schedule::Dynamic {
+                        crate::doctor::load_milli()
+                    } else {
+                        None
+                    },
+                );
                 return result;
             }
             if let Some(make) = prepare.take() {
                 match make() {
                     Ok(data) => request = Some(data),
                     Err(err) => {
-                        self.finish(index, false);
+                        self.finish(index, false, start, None);
                         break err;
                     }
                 }
@@ -241,9 +335,23 @@ impl<'a> Fleet<'a> {
                 pause(used.len() - 1)
             }
             used.push(index);
-            let result = worker::invoke(node, "--worker-stdio", request.as_ref().unwrap(), 1800)
-                .and_then(|data| receive(node, used.len(), data));
-            self.finish(index, result.is_err());
+            let mut sample = None;
+            let result = request
+                .as_mut()
+                .unwrap()
+                .execute(node, self.progress, task)
+                .and_then(|(data, load)| {
+                    sample = load;
+                    receive(node, used.len(), data)
+                });
+            self.finish(index, result.is_err(), start, sample);
+            if result.is_err() && used.len() <= retries {
+                self.progress.event(
+                    "retry",
+                    Some(task),
+                    || serde_json::json!({"worker":node,"attempt":used.len()}),
+                );
+            }
             match result {
                 Ok(value) => return Ok(value),
                 Err(e) if used.len() <= retries => eprintln!(
@@ -263,6 +371,42 @@ impl<'a> Fleet<'a> {
             "Worker failed, building {} [{}] locally: {failure}",
             task.name, task.target
         );
+        self.progress.event(
+            "fallback",
+            Some(task),
+            || serde_json::json!({"worker":"local","attempt":used.len()+1}),
+        );
         local(used.len() + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Load;
+    #[test]
+    fn price_tracks_active_tasks_capacity_weight_timing_and_recent_pressure() {
+        let idle = Load::default();
+        let normal = idle.cost(2, 1, 4, None);
+        assert!(Load { running: 1, ..idle }.cost(2, 1, 4, None) > normal);
+        assert!(idle.cost(4, 1, 4, None) < normal);
+        assert!(idle.cost(2, 2, 4, None) < normal);
+        assert!(
+            Load {
+                service_ms: 2000,
+                ..idle
+            }
+            .cost(2, 1, 4, None)
+                > normal
+        );
+        let busy = idle.cost(2, 1, 4, Some(8000));
+        assert!(busy > normal);
+        assert_eq!(
+            Load {
+                load_milli: Some(0),
+                ..idle
+            }
+            .cost(2, 1, 4, Some(8000)),
+            normal
+        );
     }
 }

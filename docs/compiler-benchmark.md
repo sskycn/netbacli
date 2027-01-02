@@ -76,3 +76,15 @@ Apple M4, macOS arm64, Rust 1.100.0, Node 24.22.3. The previous CLI was 9c7f876 
 | Recompiled pages on final unchanged build | 0 | 0 |
 
 The standalone version command reached 5,488,640 bytes maximum RSS. The production harness measured 28,475,392 bytes RSS on the examples build. The Rust benchmark for 1,000 pages measured 107.79 ms full, 4.87 ms for one page, 4.20 ms unchanged and 265.04 ms after a shared layout change. Broad invalidation can cost more than a fresh build. The cached-dependency release build of the compiler library took 9.73 s. A cold toolchain build was not timed.
+
+## Retained build phases
+
+With a matching kit, run the following command from the repository root.
+
+```sh
+cargo run --locked --release -p netba-compiler --features benchmark --example benchmark -- 30 > target/phases.jsonl
+```
+
+The optional benchmark feature instruments the calling thread only. The numeric argument selects one warmup round followed by that many measured rounds. Each round rotates six cases on 1,000 pages. Fresh builds start with layout B. Full and layout builds first publish A, then request a full or incremental build of B. Resave writes B over B, page edits one page under B and unchanged sends an empty change set. Each case opens its own project with a new output directory. The timed interval covers Project::build, including lock acquisition and graph retention. Setup and byte comparisons with clean manifests and complete site trees are outside the interval.
+
+Each JSON line reports counts and wall times in nanoseconds. Writes and bytes count planned file contents including the ownership journal, excluding removals. The lock stage covers acquisition, entries covers enumeration and sorting, and pages includes asset aggregation. Publication consists of plan (including prior content checks), stage, replace (including displaced file verification), metadata (ownership journal and final checks), cleanup and publicationTail (including snapshot refresh). Skipped phases are absent. Worker times are included in the elapsed time of their parent stage. Compare per-case medians and nearest-rank P95 of total, without summing percentiles.

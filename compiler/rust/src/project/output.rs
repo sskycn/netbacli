@@ -627,6 +627,7 @@ pub(super) fn publish(
                 .chain(&next.gzip)
                 .all(|p| variants.contains(p)))
     {
+        checkpoint!("plan");
         check(Phase::Installed)?;
         return Ok(Publication {
             verified: snapshots,
@@ -662,6 +663,16 @@ pub(super) fn publish(
     // Delay discarding backups until the installed bytes and all inputs
     // have passed the final check, including on the two-rename fast path.
     let check = |phase| check(phase).map_err(|e| io::Error::other(*e));
+    checkpoint!("plan");
+    #[cfg(feature = "benchmark")]
+    crate::benchmark::record(|s| {
+        s.writes = 1;
+        s.bytes = data.len();
+        for bytes in changes.iter().filter_map(|change| change.data) {
+            s.writes += 1;
+            s.bytes += bytes.len();
+        }
+    });
     if !fresh || !publish_new(&cfg.out, files, &state, &data, &check).map_err(install_error)? {
         // Keep the public manifest behind its files, including when a
         // filesystem falls back to ordered two-rename replacements.
@@ -680,6 +691,7 @@ pub(super) fn publish(
         });
         apply(parent, &changes, install, &check).map_err(install_error)?;
     }
+    checkpoint!("cleanup");
     if last.is_none() {
         return Ok(Publication::default());
     }

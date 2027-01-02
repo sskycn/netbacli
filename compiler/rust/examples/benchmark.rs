@@ -138,7 +138,15 @@ fn measure(shared: bool) {
     }
 }
 
+#[cfg(feature = "benchmark")]
+#[path = "benchmark/profile.rs"]
+mod profile;
+
 fn main() {
+    #[cfg(feature = "benchmark")]
+    if let Some(runs) = std::env::args().nth(1) {
+        return profile::run(runs.parse().expect("positive sample count"));
+    }
     println!("Median of {RUNS} builds, excluding process startup");
     measure(false);
     measure(true);

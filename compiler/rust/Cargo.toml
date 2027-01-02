@@ -13,6 +13,7 @@ name = "benchmark"
 required-features = ["project"]
 
 [features]
+benchmark = ["project"]
 project = [
     "dep:netbaui-encoding", "dep:netba-lock", "dep:base64",
     "dep:swc_html_codegen", "dep:swc_html_minifier",

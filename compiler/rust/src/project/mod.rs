@@ -1,4 +1,10 @@
 //! Optional file-based compiler. Plan all pages in memory before publishing any output.
+macro_rules! checkpoint {
+    ($name:literal) => {
+        #[cfg(feature = "benchmark")]
+        crate::benchmark::mark($name);
+    };
+}
 mod analysis;
 mod assets;
 mod audit;
@@ -641,7 +647,9 @@ impl Project {
         let persistent = !(check && deep) && !retain && !self.audit && cfg.single.is_none();
         let probe = persistent && analysis.is_none();
         let mut shared = probe && !check && self.output_lock.is_none();
+        checkpoint!("prepare");
         let mut lock = self.lock_output(check || shared)?;
+        checkpoint!("lock");
         if lock.as_ref().is_some_and(|lock| lock.waited) || (deep && self.output_lock.is_none()) {
             self.check_locked_config()?;
         }
@@ -649,7 +657,11 @@ impl Project {
         let mut verified_hit = false;
         let (entries, disk) = loop {
             if !shared || lock.is_some() {
+                checkpoint!("config");
                 let entries = self.entries()?;
+                checkpoint!("entries");
+                #[cfg(feature = "benchmark")]
+                crate::benchmark::record(|s| s.entries = entries.len());
                 let journal = probe.then(|| output::journal(cfg)).flatten();
                 // If the journal is byte-identical, go straight to compilation.
                 // Only reuse the parsed metadata, never a prior cache hit.
@@ -789,6 +801,7 @@ impl Project {
             }
             a.stage(&mut clock, "pages");
         }
+        checkpoint!("pages");
         // Combine surviving pages too. Removing a page may shrink a shared sheet.
         for (path, (selection, classes)) in sheets {
             // An explicit group belongs to the shared sheet even on a static-only site.
@@ -840,6 +853,7 @@ impl Project {
                 a.note("modules", "retain", "shared minification disabled");
             }
         }
+        checkpoint!("styles");
         if !scripts.is_empty() {
             next.bundle = chunks::split(
                 &mut files,
@@ -870,6 +884,7 @@ impl Project {
             }
             a.stage(&mut clock, "link");
         }
+        checkpoint!("link");
         if !deep && self.full && cfg.single.is_none() && cfg.settings.precompress {
             next.compressed.published = output::Encoded::open(cfg);
         }
@@ -902,6 +917,7 @@ impl Project {
             }
             a.stage(&mut clock, "packing");
         }
+        checkpoint!("packing");
         let ssr = ssr::index(
             cfg,
             &pages,
@@ -932,6 +948,7 @@ impl Project {
         if let Some(a) = &mut analysis {
             a.stage(&mut clock, "renderAndVerify");
         }
+        checkpoint!("renderAndVerify");
         let [brotli, gzip] = if cfg.settings.precompress {
             compression::precompress(&mut files, &self.graph.compressed, &mut next.compressed)?
         } else {
@@ -941,6 +958,7 @@ impl Project {
             a.cache.restored_encodings = next.compressed.restored;
             a.stage(&mut clock, "encode");
         }
+        checkpoint!("encode");
         let manifest = Manifest {
             version: UI_VERSION,
             pages,
@@ -1018,6 +1036,7 @@ impl Project {
                 .as_ref()
                 .filter(|_| persistent && warnings.is_empty())
                 .and_then(|inputs| restart::save(cfg, inputs, bundle, &files, &manifest));
+            checkpoint!("manifest");
             next.published = output::publish(
                 cfg,
                 &files,
@@ -1027,6 +1046,7 @@ impl Project {
                 guard,
                 validate,
             )?;
+            checkpoint!("publicationTail");
         }
         if retain {
             if !self.full {

@@ -141,12 +141,14 @@ pub(super) fn publish_new(
         renameat_with(CWD, a, CWD, b, RenameFlags::NOREPLACE).map_err(io::Error::from)
     };
     check(Phase::Staged)?;
+    checkpoint!("stage");
     if let Err(e) = install(&tree, out) {
         return match e.kind() {
             io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput => Ok(false),
             _ => Err(e),
         };
     }
+    checkpoint!("replace");
     let installed = install(&record, state);
     let owns_state = installed.is_ok();
     if let Err(e) = installed.and_then(|_| check(Phase::Installed)) {
@@ -180,6 +182,7 @@ pub(super) fn publish_new(
         }
         return Err(e);
     }
+    checkpoint!("metadata");
     Ok(true)
 }
 
@@ -227,9 +230,14 @@ fn replace_batch(
         staged.push(file.into_temp_path());
     }
     check(Phase::Staged)?;
+    checkpoint!("stage");
     let mut applied = 0;
     let result = (|| {
         for (i, change) in changes.iter().enumerate() {
+            #[cfg(feature = "benchmark")]
+            if i == changes.len() - 1 {
+                checkpoint!("replace");
+            }
             rename(&staged[i], &change.dest, true)?;
             applied += 1;
         }
@@ -250,6 +258,7 @@ fn replace_batch(
         }
         return if applied == 0 { Ok(false) } else { Err(e) };
     }
+    checkpoint!("metadata");
     Ok(true)
 }
 
@@ -290,6 +299,7 @@ pub(super) fn apply(
     let mut created = std::collections::BTreeSet::new();
     let mut prepared = HashSet::new();
     check(Phase::Staged)?;
+    checkpoint!("stage");
     let result = (|| {
         // Exchange independent managed replacements only. Publish the
         // manifest and ownership journal after every worker has finished.
@@ -334,6 +344,10 @@ pub(super) fn apply(
             })?;
         }
         for (i, c) in changes.iter().enumerate() {
+            #[cfg(feature = "benchmark")]
+            if i == changes.len() - 1 {
+                checkpoint!("replace");
+            }
             if steps[i] == Step::Exchanged {
                 continue;
             }
@@ -398,6 +412,7 @@ pub(super) fn apply(
         }
         return Err(error);
     }
+    checkpoint!("metadata");
     // The backup names are already known. Avoid walking the staging tree
     // again on every edit. TempDir still cleans up if anything remains.
     batch(&mut steps, |i, step| {

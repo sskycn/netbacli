@@ -8,6 +8,9 @@
 //! # Ok::<(), netbaui_compiler::Diagnostic>(())
 //! ```
 
+#[cfg(feature = "benchmark")]
+#[doc(hidden)]
+pub mod benchmark;
 #[cfg(feature = "project")]
 pub mod dev_support;
 #[cfg(feature = "project")]

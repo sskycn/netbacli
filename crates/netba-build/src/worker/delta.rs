@@ -143,14 +143,14 @@ impl Sources {
 fn store(namespace: &str) -> Result<(PathBuf, netba_lock::Lock)> {
     component(namespace)?;
     let mut base = PathBuf::from(".");
+    let builder = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     for segment in [".netba-cache", "sources-v1", namespace] {
         base.push(segment);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
         match builder.create(&base) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
             _ => {}

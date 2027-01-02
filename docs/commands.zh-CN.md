@@ -1,5 +1,7 @@
 # Netba CLI 命令手册
 
+[English](commands.md) · [安装](../README.zh-CN.md)
+
 | 任务 | 命令 | 要点 |
 | --- | --- | --- |
 | 创建项目 | `netba ui init [目录] --template shell` | 模板有 minimal、shell、admin、workshop，默认 minimal |
@@ -19,6 +21,8 @@
 | 切回静态版本 | `netba ui rollback user@host:/srv/site RELEASE_ID` | 重新验证指定版本并切换远端 current 链接 |
 | 框架维护、Rust 嵌入 | `netba ui dist --manifest`、`netba ui embed` | 分别在 NetbaUI 源码根目录、设置了 OUT_DIR 的 Cargo 构建脚本中运行 |
 
+`analyze` 只检查、不发布，并报告每页的传输体积估算（包括可达的延迟加载资源）；`build --analyze` 会发布并附带优化决策。`test` 的无障碍或过时标记检查出现 NB7 警告时返回失败。
+
 `content`、`content --write` 和 `publish` 使用相同的路由检查，覆盖手写页面、生成页面、目录首页、无扩展名别名及动态参数。文章和草稿不能用 `index`、`404` 或 `error` 作 slug。企业站保留 `news`，内容站保留 `topics` 和 `search`。自动分页从 `page-2` 开始，`page-1` 和 `page-02` 仍可用。已登记在原集合中的同名文章可继续使用，直到分页实际需要该地址。
 
 `content --write` 和 `publish` 在持锁时复核工作区版本、文章清单、路由源码和生成内容，即使没有计划变更也会检查。写入输出前和安装后都会复核输入，校验通过后才释放输出备份。失败时恢复本次修改，遇到外部修改时保留现场并报告冲突。若输入已变化，请先用 `netba content --json` 重新审阅。生成页面和引用路径遵循项目的 `src`、`pages` 和 `layouts` 配置。标签去除首尾空格后按首次出现顺序去重，保留大小写差异。
@@ -31,11 +35,15 @@ Windows、Linux 和 macOS 的 `release` 和 `package` 都会拒绝覆盖已有�
 
 `serve` 每站点最多保留 32 MiB 内存缓存和 128 MiB 临时文件缓存。启动时预载不超过 8 MiB 的响应，按需加载时不超过 16 MiB 的响应保存在内存中，更大的响应使用私有临时文件。CLOCK 淘汰策略优先保留近期重复访问的响应。缓存淘汰后，正在读取的请求仍可读完原快照。GET、HEAD 和条件请求会检查已打开文件的身份和时间戳。元数据变化或无法可靠判断时重新计算摘要。
 
+`serve` 和 `preview` 需要带 manifest 的已发布站点，例如 `netba build --manifest` 的结果。默认输出目录为 `dist`，监听 `127.0.0.1:4177`；可通过 `--out-dir`、`--host`、`--port` 和 `--base` 指定站点和监听地址。`--check` 不监听，也不获取 SSR 数据；只有配合它才能使用 `--json`。`--ssr` 路由文件必须位于公开目录之外；SSR 需要 `.nbhtml` 模板、显式构建 base 和已配置的 origin 环境变量。
+
 静态部署使用本机 SSH 和 tar，远端为 Linux 专用目录，首次安装时应为空。使用非交互式 SSH 登录，提前核实主机密钥。该操作仅发布清单中的公开静态文件。应用 API、SSR 服务和编辑器不随之部署。部署和回滚通过校验后，将公开目录权限设为 `0755`，公开文件（含压缩版本）设为 `0644`。部署根目录及其父目录的访问权限由运维人员管理。
 
 `deploy` 和 `rollback` 支持 `--connect-timeout 秒数`（SSH 连接，默认 15 秒）和 `--timeout 秒数`（总时限，默认 300 秒），均为正整数。校验、暂存、打包和 SSH 共用总时限。若在 SSH 阶段超时，远端可能已经完成切换，重试前请先检查 `current` 链接。
 
 ### 审阅和自动化
+
+OpenAPI 接受 UTF-8 的 OpenAPI 3.0/3.1 或 Swagger 2.0 JSON/YAML 文件及 HTTP(S) URL。`--list` 无需项目即可发现资源；默认预览计划，`--check` 报告待处理变更，`--write --expect HASH` 应用已审阅计划。`--batch FILE` 指定批次清单，默认使用配置文件旁的 `netbaui.openapi.json`；`--list`、`--check`、`--write` 互斥。
 
 在 shell 项目中，使用自己的 `api.yaml` 或项目内的 `netbaui.openapi.json`。预览后检查返回的 `planHash` 及文件列表，再按同一组参数写入。若计划已变化，重新预览。
 
@@ -46,9 +54,9 @@ netba ui openapi api.yaml --menu --check --json
 netba ui upgrade --check --json
 ```
 
-`--json`、`--help`（`-h`）和 `--version`（`-v`）均可放在命令前后。`--json` 只能指定一次。`--` 后的参数按原样传递。管道读端关闭时保留命令退出码，其他标准输出错误写入 stderr 并返回 1。
+`--json`、`--help`（`-h`）和 `--version`（`-v`）均可放在命令前后，但必须位于 `--` 之前。`--json` 的支持范围取决于命令，交互式编辑器和运行中的发布服务器不接受它；该选项只能指定一次。`--` 后的参数按原样传递。管道读端关闭时保留命令退出码，其他标准输出错误写入 stderr 并返回 1。
 
-短任务在指定 `--json` 时向 stdout 输出一个 JSON 文档，开发服务器和监听任务则每行输出一个事件。退出码 0 表示成功，1 表示失败，2 表示 OpenAPI 或升级检查发现待处理变更。工具不自动确认写入或清理草稿。配置文件默认为 `netbaui.config.json`。可用 `--config FILE` 指定其他项目配置，`--ui-root DIR` 指定匹配的运行库。
+支持 `--json` 的短任务向 stdout 输出一个 JSON 文档，开发服务器和监听任务则每行输出一个事件。退出码 0 表示成功，1 表示失败，2 表示 OpenAPI 或升级检查发现待处理变更。工具不自动确认写入或清理草稿。配置文件默认为 `netbaui.config.json`。可用 `--config FILE` 指定其他项目配置，`--ui-root DIR` 指定匹配的运行库。
 
 ### 从旧脚本迁移
 
@@ -60,7 +68,7 @@ netba ui upgrade --check --json
 
 ## 统一入口和参数
 
-在项目根目录执行 `netba new` 或 `netba init`。已有项目可以直接执行 `netba build`。上表中的 UI 命令都可省略 `ui`。其他等价入口如下。
+在项目根目录执行 `netba new` 或 `netba init`。已有项目可以直接执行 `netba build`。上表中的 UI 命令都可省略 `ui`。`studio` 共享 `init`、`dev`、`watch`、`build`、`check`、`test`、`clean`、`doctor`、`openapi`、`upgrade`、`content` 和 `publish`，但不支持 UI 专属命令及 `new`、`run`、`package`、`generate` 等别名。其他等价入口如下。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -72,7 +80,7 @@ netba ui upgrade --check --json
 | `netba studio` | 等同于 `studio dev`，宿主查找顺序为绝对路径 NETBA_STUDIO_BIN、同目录程序、studio 产品登记 |
 | `netba help`、`netba help build`、`netba version` | 也支持 `--help`、`--version` 和 JSON |
 
-显式选项覆盖所选配置文件，缺省项使用 SDK 默认值。项目路径相对于配置文件解析。运行库默认使用可执行文件旁的 ui/。`--quiet` 抑制普通输出，保留请求的 JSON 和诊断。`--verbose` 将命令及工作目录写入 stderr。两者互斥。错误保留 NB 诊断码与原有字段。监听事件含 event，可能包含 url、report、message 或 error。可视化会话、Cargo 构建指令和长驻的发布站点使用各自的文本协议。
+显式选项覆盖所选配置文件，缺省项使用 SDK 默认值。项目选项包括 `--src`、`--pages`、`--out-dir`、`--base`、`--host`、`--port`；构建模式包括 `--asset-mode auto|full`、`--html-mode readable|compact|minimal`、`--css-mode full|shared|page`、`--js-mode modules|shared`。布尔选项 `manifest`、`minify`、`strict`、`manual`、`optimize`、`max-compress` 和 `precompress` 支持 `--NAME` 或 `--no-NAME`。各命令支持的选项不同：例如 `serve` 只接受站点和监听选项，单文件 `compile` 接受 `-o`/`--output`。详见 `netba ui --help` 和 `netba serve --help`。项目路径相对于配置文件解析。运行库默认使用可执行文件旁的 ui/。`--quiet` 抑制普通输出，保留请求的 JSON 和诊断。`--verbose` 将命令及工作目录写入 stderr。两者互斥。错误保留 NB 诊断码与原有字段。监听事件含 event，可能包含 url、report、message 或 error。可视化会话、Cargo 构建指令和长驻的发布站点使用各自的文本协议。
 
 ## 本地产品登记
 

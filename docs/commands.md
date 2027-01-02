@@ -4,7 +4,7 @@
 
 ## Project operations
 
-Use `netba COMMAND` or `netba ui COMMAND`. Existing `netba studio` project commands use the same operations. Only explicit editor sessions need a separate installation.
+Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, `watch`, `build`, `check`, `test`, `clean`, `doctor`, `openapi`, `upgrade`, `content` and `publish`; its `dev` opens the editor unless `--no-studio` is supplied. The UI-only commands and aliases such as `new`, `run`, `package` and `generate` are not Studio commands. Editor and project-manager sessions need a separate Studio host.
 
 | Command | Purpose |
 | --- | --- |
@@ -15,7 +15,7 @@ Use `netba COMMAND` or `netba ui COMMAND`. Existing `netba studio` project comma
 | `check [--deep]` | Validate without publishing. Deep checks compare a previous production build. |
 | `test` | Check the rendered pages for accessibility and deprecated markup. |
 | `clean [--check]` | Preview with `--check`. Otherwise remove unchanged managed outputs. Preserve other files and the ownership ledger. Modified managed files block cleanup. |
-| `compile FILE -o FILE`, `analyze` | Compile one page or inspect the site without publishing. |
+| `compile FILE [-o FILE]`, `analyze` | Compile one page or inspect the site without publishing. |
 | `generate [openapi]`, `openapi` | Discover, preview or synchronize OpenAPI and Swagger pages. See `netba openapi --help`. |
 | `content [--write]` | Review or apply site content updates. |
 | `upgrade [--rollback ID]` | Review changes to generated files. Use `--write --expect HASH` with a reviewed plan. |
@@ -27,6 +27,8 @@ Use `netba COMMAND` or `netba ui COMMAND`. Existing `netba studio` project comma
 | `doctor` | Check the installed runtime and any explicit or local configuration. |
 | `studio`, `studio dev`, `studio projects DIR` | Open the editor or a project directory. Host priority is the absolute NETBA_STUDIO_BIN override, a sibling netba-studio-host, then the studio registration. |
 | `help [COMMAND]`, `version` | Also available as `--help` and `--version`. Use `netba ui --version` for the embedded UI version. |
+
+`analyze` checks without publishing and reports per-page transfer estimates, including reachable lazy assets; `build --analyze` publishes and adds optimization decisions. `test` fails when its accessibility or obsolete-markup audit finds NB7 warnings.
 
 ## Content publication
 
@@ -44,13 +46,19 @@ On Windows, Linux and macOS, `release` and `package` refuse to replace an existi
 
 `serve` retains up to 32 MiB in memory and 128 MiB in temporary files per site. It preloads individual bodies up to 8 MiB. On demand, responses up to 16 MiB use memory and larger responses use private files. CLOCK eviction gives recently reused responses a second chance. Active readers keep their own snapshots through eviction. GET, HEAD and conditional requests check the opened file's identity and timestamps. Changed or uncertain metadata triggers full verification.
 
+`serve` and `preview` require a published site with a manifest, such as the result of `netba build --manifest`. The default output directory is `dist`, with listener `127.0.0.1:4177`; `--out-dir`, `--host`, `--port` and `--base` select the site and listener. `--check` verifies without listening or fetching SSR data, and is required for `--json`. Keep the `--ssr` route file outside the public directory; SSR requires `.nbhtml` templates, an explicit build base and the configured origin variable.
+
 `deploy` and `rollback` accept `--connect-timeout SECONDS` (SSH connection, default 15) and `--timeout SECONDS` (total, default 300). Use positive whole seconds. Verification, staging, tar and SSH share the total budget. If SSH times out, check the remote `current` link before retrying. The switch may already have completed.
 
-Use a dedicated, initially empty Linux directory and verify the SSH host key in advance. After verification, installation and rollback set public directories to `0755` and public files, including compressed variants, to `0644`. The operator controls traversal permissions on the deployment root and its parents.
+Use non-interactive SSH, a dedicated, initially empty Linux directory, and verify the SSH host key in advance. Deployment includes only manifest-listed public static files; application APIs, SSR servers and the editor are separate. After verification, installation and rollback set public directories to `0755` and public files, including compressed variants, to `0644`. The operator controls traversal permissions on the deployment root and its parents.
 
 ## Configuration and automation
 
 Explicit options override the selected configuration, followed by SDK defaults. Use `--config FILE` in place of netbaui.config.json. Project paths are relative to that file. Use `--ui-root DIR` only with a matching version, export table and runtime files.
+
+Project overrides include `--src`, `--pages`, `--out-dir`, `--base`, `--host` and `--port`; build modes include `--asset-mode auto|full`, `--html-mode readable|compact|minimal`, `--css-mode full|shared|page` and `--js-mode modules|shared`. The Boolean options `manifest`, `minify`, `strict`, `manual`, `optimize`, `max-compress` and `precompress` accept `--NAME` or `--no-NAME`. Supported options depend on the command; for example `serve` accepts only site and listener overrides, and single-file `compile` accepts `-o`/`--output`. Consult `netba ui --help` and `netba serve --help`.
+
+OpenAPI accepts UTF-8 OpenAPI 3.0/3.1 or Swagger 2.0 JSON/YAML files and HTTP(S) URLs. `--list` discovers resources without a project; a normal invocation previews a plan, `--check` reports pending changes, and `--write --expect HASH` applies a reviewed plan. `--batch FILE` selects a batch manifest; the default is `netbaui.openapi.json` beside the configuration. `--list`, `--check` and `--write` are mutually exclusive.
 
 ```sh
 netba openapi api.yaml --menu --json
@@ -59,9 +67,9 @@ netba openapi api.yaml --menu --check --json
 netba upgrade --check --json
 ```
 
-Place `--json`, `--help` (`-h`) and `--version` (`-v`) before or after the command. Supply `--json` only once. Arguments after `--` stay literal. Closing a pipe preserves the command status. Other stdout errors are reported on stderr and return 1.
+Place `--json`, `--help` (`-h`) and `--version` (`-v`) before or after the command, before any `--` terminator. Support for `--json` depends on the command; for example, interactive editor sessions and a running release server do not accept it. Supply `--json` only once. Arguments after `--` stay literal. Closing a pipe preserves the command status. Other stdout errors are reported on stderr and return 1.
 
-Inspect the plan and replace REVIEWED_HASH with its planHash before writing. Review again if the inputs change. Status 0 indicates success, 1 failure and 2 pending OpenAPI or upgrade changes. Diagnostics retain their NB codes, one-based positions and UTF-16 columns. `--json` preserves command-specific payloads. Development and watch sessions emit one JSON object per event, with an event name and applicable url, report, message or error fields. Editor sessions, Cargo directives and long-running release servers use their own text protocols. `--quiet` suppresses normal text, preserving errors and requested JSON. `--verbose` adds command and working directory details to stderr. The two switches conflict.
+Inspect the plan and replace REVIEWED_HASH with its planHash before writing. Review again if the inputs change. Status 0 indicates success, 1 failure and 2 pending OpenAPI or upgrade changes. Source diagnostics retain their NB codes, one-based positions and UTF-16 columns. `--json` preserves command-specific payloads. Development and watch sessions emit one JSON object per event, with an event name and applicable url, report, message or error fields. Editor sessions, Cargo directives and long-running release servers use their own text protocols. `--quiet` suppresses normal text, preserving errors and requested JSON. `--verbose` adds command and working directory details to stderr. The two switches conflict.
 
 ## Local product management
 

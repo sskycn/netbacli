@@ -2,6 +2,8 @@
 
 [中文文件清单](migration.zh-CN.md) · [Commands](commands.md)
 
+The revisions, counts and timings below describe the historical migration baseline, not a claim that the current checkout has passed those same tests. Re-run the checks against the versions being released.
+
 ## Source audit
 
 The starting revisions are NetbaUI 9e668bb, NetbaStudio 9bd9085 and NetbaCLI 9c7f876. The former CLI linked Studio and the UI SDK. Studio pinned the same compiler. Cargo builds embedded selected UI assets and scaffold sources from that checkout. The migration removes both upstream Rust dependencies from the CLI.
@@ -35,5 +37,7 @@ Run `node scripts/test-ui.mjs /path/to/netbaui` with NETBA_BIN set to the absolu
 Replace netbaui-rs or pnpm exec netbaui with netba ui, and netbastudio with netba studio. For scripts that cannot change immediately, use a hard link or copy of the installed executable under the old name beside its matching runtime. Refresh it after upgrading. Use netba studio projects DIR for the previous project manager. Plain netba dev opens only the application. The old NETBASTUDIO_BIN setting is ignored. NETBA_STUDIO_BIN selects a separately installed host.
 
 Keep netbaui.config.json, sources, ownership ledgers, .netbaui history, drafts and browser storage. Stop sessions before changing versions. To revert, use the previous complete kit and matching UI, or restore the three baseline revisions in separate checkouts. Switching kits cannot undo application edits. Preview a generator rollback with netba upgrade --rollback ID and review its hash before writing.
+
+The historical comparison also reported 701 golden cases and 117 compiler, preview, packaging and embedding tests, plus four matching templates and 43 command pairs. macOS installation and Linux static deployment, switching, rollback, ownership and integrity were checked; the native build and packaging matrix covered Windows, Linux and macOS. See the [benchmark notes](compiler-benchmark.md) for the local measurement conditions.
 
 Additional Linux smoke testing used the locally installed Rust 1.99.0 cross target. An x86_64 Linux host ran both binaries with an empty PATH in a temporary installation. It exercised the runtime, shell template, full and incremental builds, deep check, test, upgrade check, packaging, publishing, managed cleanup, product registration, editor and application preview. The release CI toolchain remains 1.100.0.

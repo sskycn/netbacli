@@ -13,11 +13,11 @@ Workspace 按依赖边界划分为六个包。项目配置、构建、资源优�
 | netba-manager | 描述文件校验、本地注册、构造产品调用 | lock |
 | netba-lock | 跨进程共享锁、独占锁、锁文件身份检查 | 无 |
 
-发布依次获取工作区写锁、必要的草稿索引锁和输出目录锁。产品注册使用独立锁。单次构建可以在共享锁下校验缓存。若未命中，会先释放共享锁，再获取独占锁并重新核对配置、页面和产物清单。`build_verified` 持有输出锁直到验证结束。长驻项目每次调用 `build` 结束后都会释放预留的输出锁，包括构建失败时。
+发布依次获取工作区写锁、必要的草稿索引锁和输出目录锁。产品注册使用独立锁。单次构建可以在共享锁下校验缓存。若未命中，会先释放共享锁，再获取独占锁并重新核对配置、页面和产物清单。`build_verified` 持有输出锁直到验证结束；`build_guarded` 将预留锁保留到项目被释放，以便调用方完成源码事务。长驻项目每次调用 `build` 结束后都会释放预留的输出锁，包括构建失败时。
 
 ## 共享库
 
-netba-compiler 保留 Rust 导入名 netbaui_compiler，默认只启用 HTML 编译。project 功能提供项目 SDK。可参考 [SDK 测试](../compiler/rust/tests/sdk.rs)和[共享工具测试](../crates/netba-tools/tests/tools.rs)。嵌入时显式设置 ProjectOptions 的 cwd 和 ui_root，用 execute 执行 Command。ToolReport 分离 data、output、diagnostics 与 Status。宿主决定输出流和进程退出码。
+netba-compiler 保留 Rust 导入名 netbaui_compiler，默认只启用 HTML 编译。project 功能提供项目 SDK。可参考 [SDK 测试](../compiler/rust/tests/sdk.rs)和[共享工具测试](../crates/netba-tools/tests/tools.rs)。嵌入时显式设置 ProjectOptions 的 cwd 和 ui_root，用 execute 执行 Command。`ToolReport` 分离 `data`、`output`、`diagnostics` 和 `status`（`Success`、`Failure` 或 `Pending`）。`execute` 返回 `Result<ToolReport, String>`：构造错误直接交给宿主，已完成操作可在报告中返回失败或待处理状态。纯文本宿主可使用 `execute_for_output` 跳过结构化构建数据。宿主决定输出流和进程退出码。
 
 Development 持有项目、可选预览服务和请求通道。宿主在构建循环中接收 Ready、Preview、Built、Warning、Request 事件，通过 sender() 发送 Message::Stop 结束任务。同步命令执行至当前操作完成，事务沿用原有冲突检测与回滚机制。共享库不接管终端或信号。
 

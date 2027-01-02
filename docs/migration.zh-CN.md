@@ -2,6 +2,8 @@
 
 [English](migration.md) · [命令手册](commands.zh-CN.md)
 
+以下版本、数量和耗时是历史迁移记录，不代表当前检出版本已通过相同测试。发布时应针对实际版本重新执行检查。
+
 ## 1. 源码审核与基线
 
 审核基线为 NetbaUI `9e668bb`、NetbaStudio `9bd9085`、NetbaCLI `9c7f876`。原 CLI 分别通过 Git 链接编译器与 Studio。Studio 又锁定同一编译器。把库的所有权倒转前必须先断开这两条依赖。保留旧安装包和源码提交，先在独立工作目录做对照。
@@ -20,7 +22,7 @@
 | CLI 的 src/ui、cli、openapi | netba-cli | 参数、信号、诊断呈现、SSR、部署和兼容入口 |
 | 其他产品 | netba-manager 描述文件与适配器 | 只调用已注册的独立程序 |
 
-## 2–8. 迁移步骤和回退
+## 迁移步骤和回退
 
 1. 在现有独立仓库建立 Cargo Workspace。按依赖边界划分 crate，同一构建图内部保留模块，避免跨 crate 暴露可变缓存。
 2. 迁入编译器和编码库，验证静态资源、脚手架、SDK 测试和 Node 协议。
@@ -29,6 +31,8 @@
 5. Studio 链接同一公开库，通过版本化进程接口接入。对比旧版生成物、错误、退出码、预览和编辑器。
 6. 对照通过后才清理两个来源仓库。CLI 先发布共享库提交，Studio 再锁定该提交。UI 仅在开发时运行 CLI。
 7. 产品管理先支持本地注册和转发。下载、签名策略和各产品服务协议留给独立适配器。
+
+用户迁移时，将 `netbaui-rs` 或 `pnpm exec netbaui` 替换为 `netba ui`，将 `netbastudio` 替换为 `netba studio`。暂时无法修改的脚本可在匹配运行库旁放置旧名称的硬链接或副本，升级安装包后重新创建。`netba studio projects DIR` 打开原多项目管理；`netba dev` 只启动应用预览。旧的 `NETBASTUDIO_BIN` 不再生效，`NETBA_STUDIO_BIN` 指向独立宿主的绝对路径。
 
 回退先停止会话，切回旧工具包和同版本 ui/，必要时基于上表原提交恢复开发环境。保留源码、配置、.netbaui、浏览器存储和已发布目录。换工具不撤销业务数据修改。生成物恢复先用 upgrade --rollback 预览，按审阅哈希确认。
 

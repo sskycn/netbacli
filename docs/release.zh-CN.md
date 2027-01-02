@@ -1,6 +1,6 @@
 # 本地发布
 
-[English](release.md) · [命令手册](commands.zh-CN.md)
+[English](release.md) · [命令手册](commands.zh-CN.md) · [制品分发、安装与回滚](distribution.zh-CN.md)
 
 在可信项目根目录执行 `netba release`。用 `--project DIR` 选择其他项目。可按平台并行构建 Rust 和 Go，联合发布多个项目，打包 JS 和 TS 静态文件或 Node 服务，NetbaUI 生成可供 `netba serve` 读取的站点。命令不会创建 Git 标签、上传文件或切换线上版本。
 
@@ -156,7 +156,7 @@ Rust 本机使用当前工具链的 host-tuple。交叉编译前安装目标标�
 
 默认目录为 `releases/v<版本>/`，可用位置参数指定新目录。外部项目生成 `<名称>-<版本>-<目标>.tar.gz`，Windows 原生目标默认 ZIP，静态目标标记为 web。`--archive auto|tar.gz|zip|none` 覆盖配置。`--no-archive` 等同于 `--archive none`，直接输出文件。
 
-- `release.json` 记录名称、版本、类型、提交和各产物的路径、目标、字节数及 SHA-256。`--json` 在 stdout 输出同一份报告，工具日志写入 stderr。
+- `release.json` 记录名称、版本、类型、提交和各产物的路径、格式、目标、字节数及 SHA-256。`--json` 在 stdout 输出同一份报告，工具日志写入 stderr。
 - `checksums.sha256` 可以在发布目录执行 `sha256sum -c checksums.sha256` 校验。设置 `checksum: false` 仅省略该文件。
 - `include` 接受项目内文件或目录的相对路径，不展开通配符。拒绝符号链接和冲突路径，过滤 .env、.env.*、.git、node_modules、常见私钥和凭据文件名。发布前请检查实际内容，文件名过滤无法识别所有敏感信息。
 - 同一项目的外部发布通过 `.netba-release.lock` 串行执行。请保留该文件并将它和 releases/ 加入版本控制忽略列表。所有产物写入临时目录后一次性安装，拒绝覆盖已有目标。失败时清理暂存内容，外部工具的缓存及构建目录保留。

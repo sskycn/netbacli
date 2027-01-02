@@ -24,6 +24,10 @@ Release trusted projects for one or more targets.
   --no-archive             Emit loose files instead of an archive
   --json                   Write one structured result to stdout
 
+netba release push DIR --github OWNER/REPO | --registry PATH_OR_URL
+netba release pull NAME VERSION DIR --github OWNER/REPO | --registry PATH_OR_URL
+See netba release push --help for installation, deployment and rollback.
+
 Default directory: releases/v<VERSION>. Existing destinations are never replaced.
 NetbaUI produces a verified site directly. See netba ui --help for UI options.
 Builds can run project code. Use --check to inspect the plan first.";

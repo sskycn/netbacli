@@ -31,7 +31,7 @@ For visual editing, install the matching [Netba Studio](https://github.com/sskyc
 
 ## Local releases
 
-Run these commands in a trusted Rust, Go, JavaScript, TypeScript or NetbaUI project. Install the corresponding toolchain for external projects. See [multi-project releases, cross builds and Node services](docs/release.md).
+Run these commands in a trusted Rust, Go, JavaScript, TypeScript or NetbaUI project. Install the corresponding toolchain for external projects. See [multi-project releases, cross builds and Node services](docs/release.md) · [Distribution, installation and rollback](docs/distribution.md).
 
 ```sh
 netba release --check
@@ -61,4 +61,4 @@ With `--pack`, the build verifies the staged archive and its SHA-256 file before
 
 On macOS, repeated package checks keep one tested executable per kit directory in `.kit-locks/*.checked/`. Each run extracts the archive and verifies its full contents. Reuse requires the same archive digest, matching executable bytes and permissions, and a private single-link file. The runtime and test project are fresh on every run. The first check of a new archive still pays the system launch cost.
 
-See the [command reference](docs/commands.md) for product registration, compatibility and automation. The first version registers existing local programs and delegates management actions. It does not download or remove product software.
+See the [command reference](docs/commands.md) for product registration, compatibility and automation. Register existing programs or install verified release archives. Uninstall removes only the registration.

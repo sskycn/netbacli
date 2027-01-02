@@ -14,7 +14,6 @@ pub enum Kind {
     Ts,
     #[serde(alias = "ui")]
     Netbaui,
-    #[serde(skip_deserializing)]
     Workspace,
 }
 
@@ -93,7 +92,8 @@ impl Config {
     }
 
     pub fn validate(&self, kind: Kind) -> Result<()> {
-        if (self.rust.is_some() && kind != Kind::Rust)
+        if kind == Kind::Workspace
+            || (self.rust.is_some() && kind != Kind::Rust)
             || (self.go.is_some() && kind != Kind::Go)
             || (self.node.is_some() && !matches!(kind, Kind::Js | Kind::Ts))
         {
@@ -124,7 +124,7 @@ pub(crate) fn detect(root: &Path) -> Result<Kind> {
 }
 
 /// Values used as filenames, version substitutions and tool selectors.
-pub(crate) fn component(value: &str) -> Result<()> {
+pub fn component(value: &str) -> Result<()> {
     if value.is_empty()
         || value.starts_with(['.', '-'])
         || value.ends_with('.')

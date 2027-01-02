@@ -1,5 +1,8 @@
 //! Plan selected projects and targets, then commit their outputs as one release.
 mod artifact;
+pub mod bundle;
+pub use config::component;
+pub use target::host;
 mod config;
 mod install;
 mod plan;
@@ -36,20 +39,20 @@ pub struct Options {
     pub jobs: Option<usize>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Release<'a> {
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Release {
     schema_version: u32,
     #[serde(rename = "type")]
-    kind: Kind,
-    name: &'a str,
-    version: &'a str,
-    commit: Option<&'a str>,
+    pub kind: Kind,
+    pub name: String,
+    pub version: String,
+    pub commit: Option<String>,
     pub artifacts: Vec<Artifact>,
 }
 
 impl Plan {
-    pub fn execute(&self) -> Result<Release<'_>> {
+    pub fn execute(&self) -> Result<Release> {
         self.execute_with_ui(|_, _| Err("Use the UI adapter".into()))
     }
 
@@ -58,7 +61,7 @@ impl Plan {
     pub fn execute_with_ui(
         &self,
         ui: impl Fn(&Path, &Path) -> Result<()> + Sync,
-    ) -> Result<Release<'_>> {
+    ) -> Result<Release> {
         if self.kind() == Kind::Netbaui {
             return Err("Use the UI adapter".into());
         }
@@ -117,9 +120,9 @@ impl Plan {
         let report = Release {
             schema_version: 1,
             kind: self.kind(),
-            name: self.name(),
-            version: &self.version,
-            commit: self.commit.as_deref(),
+            name: self.name().to_owned(),
+            version: self.version.clone(),
+            commit: self.commit.clone(),
             artifacts,
         };
         let mut manifest = std::io::BufWriter::new(fs::File::create_new(out.join("release.json"))?);

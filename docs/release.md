@@ -1,6 +1,6 @@
 # Local releases
 
-[简体中文](release.zh-CN.md) · [Command reference](commands.md)
+[简体中文](release.zh-CN.md) · [Command reference](commands.md) · [Distribution, installation and rollback](distribution.md)
 
 Run `netba release` in a trusted project or select one with `--project DIR`. Cross-compile Rust and Go in parallel, publish workspaces, or package static sites and Node services. No Git tags, uploads or remote activations are performed.
 
@@ -156,7 +156,7 @@ Version priority is `--release-version`, configured `version`, root package vers
 
 The default directory is `releases/v<VERSION>/`. A positional directory overrides it. External projects produce `<name>-<version>-<target>.tar.gz`, with ZIP as the default for Windows binaries. Static assets use target web. Override the format with `--archive auto|tar.gz|zip|none`. Use `--no-archive` for loose files.
 
-- `release.json` contains name, version, type, commit and each artifact's file, target, size and SHA-256. `--json` prints the same report to stdout. External tool logs go to stderr.
+- `release.json` contains name, version, type, commit and each artifact's file, format, target, size and SHA-256. `--json` prints the same report to stdout. External tool logs go to stderr.
 - Run `sha256sum -c checksums.sha256` from the release directory. Setting `checksum` to false omits only this file.
 - `include` accepts relative project files and directories without globs. Links and conflicting paths are rejected. Common private key and credential names, .env, .env.*, .git and node_modules are filtered. Review files before distribution because filename filters cannot identify all sensitive data.
 - External releases serialize on `.netba-release.lock`. Keep this file and ignore it and releases/ in version control. Staged outputs are installed together without replacing existing destinations. Failed releases clean up staging and retain external tool caches and build directories.

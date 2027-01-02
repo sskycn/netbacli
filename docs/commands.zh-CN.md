@@ -16,6 +16,9 @@
 | 升级或恢复生成代码 | `netba ui upgrade [--rollback ID]` | 写入需要 `--write --expect HASH` |
 | 构建并校验应用 | `netba ui publish --json` | 可写入受管内容并深度校验 |
 | [多语言本地发布](release.zh-CN.md) | `netba release [目录]` | 使用 `--target`、`--jobs` 和 `--only` 选择平台、并发和成员，`--check` 查看计划 |
+| [制品分发、安装与回滚](distribution.zh-CN.md) | `netba release push DIR`、`netba release pull NAME VERSION DIR` | 指定 `--github OWNER/REPO` 或 `--registry PATH_OR_URL` |
+| 管理本机版本 | `netba install --release DIR`、`netba update --release DIR` | `netba rollback NAME VERSION` 重新校验并切换登记 |
+| 部署应用 | `netba deploy HOST:/ROOT --release DIR` | `netba rollback HOST:/ROOT ID` 恢复远端版本 |
 | 创建独立发布目录 | `netba ui release releases/v1` | 父目录需存在，目标目录必须是新的 |
 | 验证或启动站点 | `netba ui serve`、`netba ui preview` | 两者等价，`--check` 只校验 |
 | 计划静态部署 | `netba ui deploy user@host:/srv/site --check --json` | 只计算清单，无 SSH 连接。去掉 `--check` 才会执行远端切换 |
@@ -95,4 +98,4 @@ netba ui upgrade --check --json
 
 注册、更新和卸载共用 `products/.lock` 文件进行跨进程互斥。查询单个产品和列出产品时，会对已有锁文件加共享读锁。进程退出时操作系统释放锁。即使已卸载最后一个产品，也请保留此文件。
 
-`start`、`stop`、`restart`、`status` 和 `logs` 只执行已声明动作。例如 `netba logs db -- --tail 30` 按参数数组直接调用程序，输出和退出状态由产品提供。若指定 `--json`，产品也必须支持它。CLI 将该选项放在已登记动作之后、透传参数之前。例如 `netba logs db --json -- --tail 30 -- access` 会向上述程序传入 `logs --json --tail 30 -- access`。此版本不下载软件、不管理系统服务配置、不删除产品文件。Studio 可以用名称 studio 和空 actions 登记。
+`start`、`stop`、`restart`、`status` 和 `logs` 只执行已声明动作。例如 `netba logs db -- --tail 30` 按参数数组直接调用程序，输出和退出状态由产品提供。若指定 `--json`，产品也必须支持它。CLI 将该选项放在已登记动作之后、透传参数之前。例如 `netba logs db --json -- --tail 30 -- access` 会向上述程序传入 `logs --json --tail 30 -- access`。描述文件登记不会下载软件。制品安装请使用 `--release` 或指定仓库。系统服务配置由运维人员管理。Studio 可以用名称 studio 和空 actions 登记。

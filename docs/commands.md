@@ -21,6 +21,9 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `upgrade [--rollback ID]` | Review changes to generated files. Use `--write --expect HASH` with a reviewed plan. |
 | `publish` | Apply managed content, build and verify the application. |
 | `netba release [DIR]` | [Release Rust, Go, JS, TS or NetbaUI](release.md). Use `--target`, `--jobs` and `--only`. Inspect the plan with `--check`. |
+| `netba release push DIR`, `netba release pull NAME VERSION DIR` | [Distribution, installation and rollback](distribution.md) via `--github OWNER/REPO` or `--registry PATH_OR_URL`. |
+| `netba install --release DIR`, `netba update --release DIR` | Switch the local registration. Restore with `netba rollback NAME VERSION`. |
+| `netba deploy HOST:/ROOT --release DIR` | Deploy a verified application. Restore with `netba rollback HOST:/ROOT ID`. |
 | `package DIR`, `ui release DIR` | Create a verified release in a new directory under an existing parent. Optional `--ssr FILE`. |
 | `serve`, `preview` | Read the published site. Use `--check` to verify or `--ssr FILE` for a private route configuration. |
 | `deploy HOST:/ROOT --check`, `rollback HOST:/ROOT ID` | Plan a static deployment or activate an earlier release. Removing `--check` from deploy uses SSH and tar to switch a dedicated Linux release store. |
@@ -94,4 +97,4 @@ Install creates a registration and update replaces an existing one. Uninstall re
 
 Registration, updates and removal take an exclusive lock on `products/.lock`. Product lookups and listing share a read lock when the file exists. The OS releases the lock when the process exits. Leave the file in place, including after the last uninstall.
 
-Only declared start, stop, restart, status and logs actions can run. The CLI passes `--json` after the registered action and before forwarded arguments. For example, `netba logs db --json -- --tail 30 -- access` runs the configured program with `logs --json --tail 30 -- access`. Arguments after the first `--` go directly to the program without a shell. The program controls output and exit status and must implement `--json` if requested. Download, package signing and system service installation remain future product-specific work.
+Only declared start, stop, restart, status and logs actions can run. The CLI passes `--json` after the registered action and before forwarded arguments. For example, `netba logs db --json -- --tail 30 -- access` runs the configured program with `logs --json --tail 30 -- access`. Arguments after the first `--` go directly to the program without a shell. The program controls output and exit status and must implement `--json` if requested. Descriptor registration never downloads software. Use release archives for managed installations. Package signing and system service setup remain external.

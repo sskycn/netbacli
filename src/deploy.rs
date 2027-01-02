@@ -1,0 +1,228 @@
+//! Shared SSH transport and verified remote activation for UI and applications.
+use crate::cli::Timeouts;
+use serde_json::json;
+use std::{
+    fs::{self, File},
+    io::{self, Read, Seek},
+    path::Path,
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+impl Timeouts {
+    pub(crate) fn deadline(&self) -> Instant {
+        Instant::now() + Duration::from_secs(self.total.map_or(300, |s| s.get() as u64))
+    }
+}
+
+pub(crate) fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Deployment timed out"))
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        thread::sleep(remaining(deadline)?.min(Duration::from_millis(20)));
+    }
+}
+
+// A blocked stdin transfer or a full stderr pipe must not prevent timeout.
+// Child output goes to anonymous files, and only a bounded diagnostic is read.
+fn run_until(command: &mut Command, deadline: Instant) -> io::Result<Output> {
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
+    command
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
+    remaining(deadline)?;
+    let mut child = command.spawn()?;
+    let status = wait_until(&mut child, deadline).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    let read = |mut file: File| -> io::Result<Vec<u8>> {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(65536).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    Ok(Output {
+        status,
+        stdout: read(stdout)?,
+        stderr: read(stderr)?,
+    })
+}
+
+pub(crate) fn destination(target: &str) -> Result<(&str, &str), String> {
+    let invalid = "NB5002 Expected deployment target [user@]host:/absolute/path";
+    let (host, root) = target.split_once(':').ok_or(invalid)?;
+    let safe = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    if host.starts_with('-')
+        || host.matches('@').count() > 1
+        || !host.split('@').all(safe)
+        || !root
+            .strip_prefix('/')
+            .is_some_and(|s| s.split('/').all(safe))
+    {
+        return Err(invalid.into());
+    }
+    Ok((host, root))
+}
+
+pub(crate) enum Payload {
+    Static(File),
+    Application(File),
+    Rollback,
+}
+
+pub(crate) fn activate(
+    (host, root): (&str, &str),
+    id: &str,
+    payload: Payload,
+    timeouts: Timeouts,
+    deadline: Instant,
+) -> Result<String, String> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err("NB5002 Expected a lowercase SHA-256 release ID".into());
+    }
+    // Only validated path segments and a digest enter the remote command.
+    // File names and data travel over stdin.
+    let (mode, archive) = match payload {
+        Payload::Static(file) => ("install", Some(file)),
+        Payload::Application(file) => ("application", Some(file)),
+        Payload::Rollback => ("rollback", None),
+    };
+    let script = include_str!("deploy.sh").replace('\'', "'\\''");
+    let cmd = format!("sh -c '{script}' netbaui {root} {id} {mode}");
+    let connect = timeouts.connect.map_or(15, |s| s.get());
+    let output = run_until(
+        Command::new("ssh")
+            .args([
+                "-T",
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                &format!("-oConnectTimeout={connect}"),
+                "--",
+                host,
+                &cmd,
+            ])
+            .stdin(archive.map_or_else(Stdio::null, Stdio::from)),
+        deadline,
+    )
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            "NB8003 Deployment timed out during SSH. Check the remote release before retrying."
+                .to_owned()
+        } else {
+            format!("NB8003 Cannot run ssh: {e}")
+        }
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "NB8003 Remote activation failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+pub fn rollback(target: &str, id: &str, json: bool, timeouts: Timeouts) -> Result<(), String> {
+    let deadline = timeouts.deadline();
+    let previous = activate(
+        destination(target)?,
+        id,
+        Payload::Rollback,
+        timeouts,
+        deadline,
+    )?;
+    if json {
+        outln!(
+            "{}",
+            json!({"release":id,"previous":previous,"activated":true})
+        );
+    } else {
+        outln!("Activated {id} on {target} (previous {previous})");
+    }
+    Ok(())
+}
+
+/// Application trees use their own store and retain a verified list of
+/// executable files. The remote host never interprets an input archive.
+pub(crate) fn deploy_bundle(
+    target: &str,
+    index: &netba_release::bundle::Index,
+    item: &netba_release::Artifact,
+    file: File,
+    check: bool,
+    timeouts: Timeouts,
+) -> netba_release::Result<serde_json::Value> {
+    use netba_release::bundle::digest;
+    let deadline = timeouts.deadline();
+    let remote = destination(target)?;
+    let stage = tempfile::tempdir()?;
+    let root = stage.path();
+    let app = root.join("app");
+    let mut inventory = item.verified(file)?.extract(&app)?;
+    if app.join("netbaui-manifest.json").exists() {
+        return Err("Use netba ui deploy for NetbaUI public assets".into());
+    }
+    let identity = serde_json::to_vec(
+        &json!({"name":index.release.name,"version":index.release.version,"artifact":item}),
+    )?;
+    inventory
+        .sums
+        .push_str(&format!("{}  identity\n", digest(&identity)));
+    let id = inventory.id();
+    remaining(deadline)?;
+    let previous = if check {
+        None
+    } else {
+        fs::write(root.join("identity"), identity)?;
+        fs::write(root.join("execs"), inventory.executables)?;
+        fs::write(root.join("sums"), inventory.sums)?;
+        let archive = pack(root, &["sums", "execs", "identity", "app"], deadline)?;
+        Some(activate(
+            remote,
+            &id,
+            Payload::Application(archive),
+            timeouts,
+            deadline,
+        )?)
+    };
+    Ok(
+        json!({"action":"deploy","release":id,"version":index.release.version,"artifact":item.file,"previous":previous,"activated":!check}),
+    )
+}
+
+pub(crate) fn pack(root: &Path, entries: &[&str], deadline: Instant) -> io::Result<File> {
+    let output = run_until(
+        Command::new("tar")
+            .current_dir(root)
+            .env("COPYFILE_DISABLE", "1")
+            .args(["-cf", "transfer.tar"])
+            .args(entries)
+            .stdin(Stdio::null()),
+        deadline,
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "tar failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    File::open(root.join("transfer.tar"))
+}

@@ -10,13 +10,15 @@ use std::{
 
 pub const ACTIONS: &[&str] = &["start", "stop", "restart", "status", "logs"];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Product {
     pub schema: u32,
     pub name: String,
     pub version: String,
     pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub actions: BTreeMap<String, Vec<String>>,
 }
@@ -25,7 +27,7 @@ fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
 }
 
-fn validate(name: &str) -> io::Result<()> {
+pub fn validate(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name.len() > 64
         || !name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -41,18 +43,25 @@ fn validate(name: &str) -> io::Result<()> {
 impl Product {
     pub fn read(path: &Path) -> io::Result<Self> {
         let item: Self = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
+        item.validate()?;
+        Ok(item)
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        let item = self;
         validate(&item.name)?;
         if item.schema != 1
             || item.version.trim().is_empty()
             || item.version.chars().any(char::is_control)
             || !item.executable.is_absolute()
+            || item.cwd.as_ref().is_some_and(|p| !p.is_absolute())
             || item.actions.keys().any(|k| !ACTIONS.contains(&k.as_str()))
         {
             return Err(invalid(
                 "Expected product schema 1, version, absolute executable and supported actions",
             ));
         }
-        Ok(item)
+        Ok(())
     }
 
     pub fn command(&self, action: &str) -> io::Result<Command> {
@@ -61,6 +70,9 @@ impl Product {
             .get(action)
             .ok_or_else(|| invalid(format!("{} does not implement {action}", self.name)))?;
         let mut command = Command::new(&self.executable);
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
         command.args(args);
         Ok(command)
     }
@@ -149,6 +161,23 @@ impl Registry {
                 ));
             }
         };
+        self.persist(product, update)
+    }
+
+    /// Commit a prepared installation only if another writer has not changed
+    /// the registration during download, extraction or verification.
+    pub fn activate(&self, product: Product, previous: Option<&Product>) -> io::Result<Product> {
+        product.validate()?;
+        let _guard = self.lock_writes()?;
+        if let Some(expected) = previous
+            && &self.read_product(&product.name)? != expected
+        {
+            return Err(invalid("Registration changed during activation"));
+        }
+        self.persist(product, previous.is_some())
+    }
+
+    fn persist(&self, product: Product, update: bool) -> io::Result<Product> {
         if !product.executable.is_file() {
             return Err(invalid("Product executable is missing"));
         }
@@ -173,5 +202,28 @@ impl Registry {
         let product = self.read_product(name)?;
         fs::remove_file(path)?;
         Ok(product)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_activation_cannot_replace_a_newer_registration() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry(home.path().join("products"));
+        let product = |v: &str| Product {
+            schema: 1,
+            name: "app".into(),
+            version: v.into(),
+            executable: std::env::current_exe().unwrap(),
+            cwd: None,
+            actions: BTreeMap::new(),
+        };
+        let old = registry.activate(product("1"), None).unwrap();
+        registry.activate(product("2"), Some(&old)).unwrap();
+        assert!(registry.activate(product("3"), Some(&old)).is_err());
+        assert_eq!(registry.get("app").unwrap().version, "2");
     }
 }

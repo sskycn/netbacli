@@ -13,8 +13,11 @@ use std::{
 use walkdir::WalkDir;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Artifact {
+    #[serde(default)]
+    pub format: Archive,
     pub file: String,
     pub size: u64,
     pub sha256: String,
@@ -78,7 +81,11 @@ pub(crate) fn checked(root: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 #[derive(Default)]
-struct Files(BTreeMap<String, PathBuf>);
+struct Files {
+    entries: BTreeMap<String, PathBuf>,
+    // Cross builds on Windows cannot infer executable bits from metadata.
+    binaries: std::collections::BTreeSet<PathBuf>,
+}
 
 impl Files {
     fn add(&mut self, source: &Path, dest: &Path) -> Result<()> {
@@ -99,7 +106,10 @@ impl Files {
             .collect::<Vec<_>>()
             .join("/");
         if matches!(file.as_str(), "release.json" | "checksums.sha256")
-            || self.0.insert(file.clone(), source.to_owned()).is_some()
+            || self
+                .entries
+                .insert(file.clone(), source.to_owned())
+                .is_some()
         {
             return Err(format!("Duplicate or reserved artifact: {file}").into());
         }
@@ -158,13 +168,14 @@ impl Files {
                 if &header == b"!<arch>\n" {
                     return Err("Expected an executable. Check go.main".into());
                 }
+                files.binaries.insert(binary.clone());
                 files.add(
                     binary,
                     Path::new(binary.file_name().ok_or("Invalid binary")?),
                 )?;
             }
         }
-        if files.0.is_empty() {
+        if files.entries.is_empty() {
             return Err("Build produced no public files".into());
         }
         for path in &plan.include {
@@ -181,8 +192,16 @@ impl Files {
     fn tar(&self, file: impl Write) -> Result<()> {
         let writer = GzEncoder::new(BufWriter::new(file), Compression::fast());
         let mut tar = tar::Builder::new(writer);
-        for (name, path) in &self.0 {
-            tar.append_file(name, &mut File::open(path)?)?;
+        for (name, path) in &self.entries {
+            let mut input = File::open(path)?;
+            if self.binaries.contains(path) {
+                let mut header = tar::Header::new_gnu();
+                header.set_metadata(&input.metadata()?);
+                header.set_mode(0o755);
+                tar.append_data(&mut header, name, input)?;
+            } else {
+                tar.append_file(name, &mut input)?;
+            }
         }
         tar.into_inner()?.finish()?.flush()?;
         Ok(())
@@ -190,7 +209,7 @@ impl Files {
 
     fn zip(&self, file: impl Write) -> Result<()> {
         let mut zip = ZipWriter::new_stream(BufWriter::new(file));
-        for (name, path) in &self.0 {
+        for (name, path) in &self.entries {
             let mut input = File::open(path)?;
             let options = SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
@@ -199,6 +218,11 @@ impl Files {
             let options = {
                 use std::os::unix::fs::PermissionsExt;
                 options.unix_permissions(input.metadata()?.permissions().mode())
+            };
+            let options = if self.binaries.contains(path) {
+                options.unix_permissions(0o755)
+            } else {
+                options
             };
             zip.start_file(name, options)?;
             io::copy(&mut input, &mut zip)?;
@@ -243,6 +267,7 @@ impl Output {
             write!(hex, "{byte:02x}").unwrap();
         }
         Artifact {
+            format: Archive::None,
             file,
             size: self.size,
             sha256: hex,
@@ -264,7 +289,7 @@ pub(crate) fn package(
     fs::create_dir_all(out)?;
     if plan.archive == Archive::None {
         let mut artifacts = vec![];
-        for (name, path) in files.0 {
+        for (name, path) in files.entries {
             let dest = out.join(&name);
             fs::create_dir_all(dest.parent().unwrap())?;
             let mut output = Output::create(&dest)?;
@@ -286,7 +311,9 @@ pub(crate) fn package(
     } else {
         files.tar(&mut file)?;
     }
-    Ok(vec![file.finish(name, &plan.target)])
+    let mut item = file.finish(name, &plan.target);
+    item.format = plan.archive;
+    Ok(vec![item])
 }
 
 #[cfg(test)]

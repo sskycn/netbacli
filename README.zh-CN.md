@@ -29,7 +29,7 @@ netba package release-v1
 
 ## 多语言发布
 
-在可信的 Rust、Go、JavaScript、TypeScript 或 NetbaUI 项目中执行以下命令。外部项目需安装对应工具链。详见[联合发布、交叉编译和 Node 服务打包](docs/release.zh-CN.md)。
+在可信的 Rust、Go、JavaScript、TypeScript 或 NetbaUI 项目中执行以下命令。外部项目需安装对应工具链。详见[联合发布、交叉编译和 Node 服务打包](docs/release.zh-CN.md) · [制品分发、安装与回滚](docs/distribution.zh-CN.md)。
 
 ```sh
 netba release --check
@@ -59,4 +59,4 @@ node --test tests/*.test.mjs
 
 在 macOS 上，校验脚本会在 `.kit-locks/*.checked/` 中为每个安装目录保留一份已通过测试的可执行文件。每次仍会重新解压并完整校验，只有压缩包摘要、程序内容、权限和属主都一致，且缓存是私有目录中的单链接普通文件时，才会复用程序。运行库和测试项目每次都重新准备。新压缩包的首次校验仍受系统启动耗时影响。
 
-产品管理第一版登记已安装的本地软件，支持查询、版本登记更新和转发服务命令。[命令手册](docs/commands.zh-CN.md)给出了描述文件格式和限制。
+产品管理支持登记本地软件、安装已验证的归档、切换版本和转发服务命令。[命令手册](docs/commands.zh-CN.md)给出了描述文件格式和限制。

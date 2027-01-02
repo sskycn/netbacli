@@ -118,6 +118,17 @@ fn rust_collects_cargo_artifacts_and_preserves_existing_versions() {
     verify(&out, &report);
     let archive = release(p, &["packed", "--archive=tar.gz"], true);
     verify(&p.join("packed"), &archive);
+    let product = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_netba"))
+            .env("NETBA_HOME", p.join("home"))
+            .current_dir(p)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let installed = product(&["install", "--release", "packed"]);
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(product(&["start", "hello"]).stdout, b"hello\n");
     assert!(
         archive["artifacts"][0]["file"]
             .as_str()
@@ -372,6 +383,24 @@ fn go_cross_compiles_real_binaries_in_target_order() {
     let linux = fs::read(out.join("linux-amd64/demo")).unwrap();
     assert_eq!(&linux[..4], b"\x7fELF");
     assert_eq!(&linux[18..20], &[62, 0]);
+
+    // Linux executability must survive packaging even on a Windows runner.
+    for format in ["zip", "tar.gz"] {
+        let report = release(
+            p,
+            &[format, "--target", "linux-amd64", "--archive", format],
+            true,
+        );
+        let archive: netba_release::Artifact =
+            serde_json::from_value(report["artifacts"][0].clone()).unwrap();
+        let file = fs::File::open(p.join(format).join(&archive.file)).unwrap();
+        let inventory = archive
+            .verified(file)
+            .unwrap()
+            .extract(&p.join(format!("app-{format}")))
+            .unwrap();
+        assert_eq!(inventory.executables, "demo\n");
+    }
 }
 
 fn write_package(root: &Path, data: Value, code: &str) {

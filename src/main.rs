@@ -19,6 +19,8 @@ macro_rules! errln {
     }};
 }
 mod cli;
+mod deploy;
+mod distribution;
 mod manager;
 mod openapi;
 mod output;
@@ -40,11 +42,16 @@ Usage: netba [ui | studio] <command> [options]
   generate | openapi     Generate or sync pages from OpenAPI
   content | upgrade      Review content or generator changes
   release [DIR]          Release Rust, Go, JS, TS or NetbaUI projects
+  release push|pull       Transfer archives through GitHub or a registry
+  deploy HOST:/ROOT --release DIR   Activate verified application files over SSH
+  rollback HOST:/ROOT ID | rollback NAME VERSION   Restore a remote or local release
   package DIR | publish  Package a NetbaUI site or publish project outputs
   doctor | version       Check local assets and configuration, or show versions
 
 Local product registrations
   install FILE | update FILE   Register an existing product from a local JSON file
+  install|update --release DIR   Install a verified local archive
+  install|update NAME --release-version VERSION --registry PATH_OR_URL | --github OWNER/REPO
   list | info NAME | uninstall NAME   Inspect or remove a registration
   start | stop | restart | status | logs NAME [-- ARGS...]   Delegate to a product
 
@@ -97,6 +104,9 @@ fn run(args: &[String], mut flags: cli::Globals) -> Result<ExitCode, String> {
     if command == Some("help") && args.len() == 2 && !args[1].starts_with('-') {
         flags.help = true;
         return run(&args[1..], flags);
+    }
+    if distribution::matches(args) {
+        return distribution::run(args, flags);
     }
     let manager = command.is_some_and(manager::registered_command);
     if manager

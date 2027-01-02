@@ -1,7 +1,7 @@
 #!/bin/sh
 # Linux only. Exercise the remote release operation in a disposable store.
 set -eu
-script="$(pwd)/src/ui/serve/deploy.sh"
+script="$(pwd)/src/deploy.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -57,3 +57,30 @@ if sh "$script" "$site" "$second" rollback 2>error; then exit 1; fi
 grep -q 'Release contents differ' error
 test "$(cat site/current/index.html)" = first
 printf '%s\n' 'Linux install, switch, rollback, ownership and integrity checks passed'
+
+# Generic application releases carry metadata and an executable inventory.
+root=$(pwd -P)/service
+mkdir service app
+application() {
+    printf '%s' "$1" > app/worker
+    printf '%s' "$1" > identity
+    printf '%s\n' worker > execs
+    printf '%s' config > "app/config file"
+    sha256sum app/worker "app/config file" execs identity > sums
+    tar -cf "$1.tar" sums app execs identity
+    sha256sum sums | cut -d ' ' -f 1
+}
+first=$(application v1)
+second=$(application v2)
+sh "$script" "$root" "$first" application < v1.tar
+test "$(stat -c %a service/current/worker)" = 755
+test "$(stat -c %a "service/current/config file")" = 644
+test "$(sh "$script" "$root" "$second" application < v2.tar)" = "$first"
+test "$(cat service/current/worker)" = v2
+test "$(sh "$script" "$root" "$first" rollback)" = "$second"
+test "$(cat service/current/worker)" = v1
+printf changed > "service/.netba-releases/$second/execs"
+if sh "$script" "$root" "$second" rollback 2>error; then exit 1; fi
+grep -q 'Release contents differ' error
+test "$(cat service/current/worker)" = v1
+printf '%s\n' 'Linux application deploy, permissions and rollback checks passed'

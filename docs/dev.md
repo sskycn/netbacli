@@ -57,7 +57,7 @@ Open `http://127.0.0.1:8080/`. When the frontend calls `fetch("/api/users?q=one"
 
 ### Members, ports and scheduling
 
-- Member names, paths, languages and tool configuration follow `build`. Configure members inline in the root file. The workspace does not merge member `netba.json` files. NetbaUI still reads its own `netbaui.config.json`. Selected members start independently in parallel. Build-time `dependsOn` does not order startup. There are no readiness checks.
+- Member names, paths, languages and tool configuration follow `build`. Configure members inline in the root file. The workspace does not merge member `netba.json` files. NetbaUI still reads its own `netbaui.config.json`. Declare startup dependencies with `dev.dependsOn`. Independent members start in parallel.
 - Set `dev.role` to `frontend`, `backend` or `worker`. Rust, Go and `node.kind: "server"` default to backend. Other projects default to frontend. Frontend and backend ports start at 5173 and 9000 respectively, counted in declaration order within the role. Explicit ports override individual assignments. Workers have no port by default. Filtering preserves port assignments. Use either `--frontend` or `--backend`, optionally combined with `--only` and `--exclude`.
 - Members use loopback IP addresses or `localhost`, defaulting to `127.0.0.1`. In a workspace `--host` and `--port` override root `dev.host` and `dev.port` for the gateway only. Netba checks for port conflicts before starting. Only expose the gateway to trusted networks. It has no authentication.
 - `--jobs` or root `dev.jobs` limits concurrent native compilations to 1–64, defaulting to at most four. Running services release their compiler slots. Each member watches and restarts independently. `--debounce` overrides member and root settings for external applications. `--no-watch` applies to all selected members. Ctrl+C stops the gateway and child processes together. With `--json`, the `gateway` event reports the entry URL and member events include `project`. Services may still be starting when the gateway opens.
@@ -68,6 +68,58 @@ Open `http://127.0.0.1:8080/`. When the frontend calls `fetch("/api/users?q=one"
 - Targets must name workspace members with ports. The longest matching path segment prefix wins. `/api` does not match `/apix`. Omit trailing slashes except for `/`. Enable `stripPrefix` to remove the matched prefix and keep the query string. Unmatched routes return 404, excluded members return 503 and restarting or unavailable services can return 502.
 - The gateway streams HTTP/1.1 and SSE, preserves Host and sets `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`. WebSocket upgrades forward subprotocols and bidirectional traffic by default. Set `websocket: false` per route to disable upgrades. The gateway allows 256 connections and waits up to 60 seconds for upstream response headers.
 - Mount the frontend at `/` and let the HMR client use the browser's current host and port. For bare `vite`, `vite dev` or `vite serve` scripts, Netba passes the member host, port and `--strictPort`. Custom scripts need to use the assigned address themselves. Point any hardcoded HMR client address at the gateway. For NetbaUI use `netba dev --reload` and route preview assets and `/_netbaui/` to the same member.
+
+## Dependencies, readiness and retries
+
+When the frontend needs the API at startup, put `api` in the frontend's `dev.dependsOn`. This example expects the API on `127.0.0.1:9000` with `GET /ready` returning 2xx only when it can serve requests. After launching the frontend, the workspace also waits for its port to accept connections.
+
+```json
+{
+  "dev": {
+    "wait": true,
+    "readyTimeoutMs": 30000,
+    "restart": {
+      "maxRetries": 3, "delayMs": 250,
+      "maxDelayMs": 5000, "resetAfterMs": 30000
+    }
+  },
+  "projects": [
+    { "name": "web", "path": "web", "dev": { "dependsOn": ["api"] } },
+    {
+      "name": "api", "path": "api",
+      "dev": {
+        "role": "backend", "port": 9000,
+        "health": {
+          "type": "http", "path": "/ready",
+          "timeoutMs": 1000, "intervalMs": 1000, "failures": 3
+        }
+      }
+    }
+  ]
+}
+```
+
+```sh
+netba dev --only web --check --json
+netba dev --wait --ready-timeout 20000 --json
+netba dev --no-restart
+```
+
+### Startup order
+
+- `dev.dependsOn` takes an array of member names. `--only`, `--frontend` and `--backend` include direct and transitive dependencies. Excluding required members, unknown names, duplicate dependencies and cycles fail before launch. The outer member field `dependsOn` controls build order only.
+- Each member starts once all its direct dependencies are ready. Independent branches run concurrently. Waiting does not consume `--jobs` slots. `--check --json` lists projects in declaration order with their zero-based `level`. Neither `--check` nor `--doctor` sends health probes.
+- External services required by another member get a TCP check by default if they have a port. Set `dev.health` explicitly on any external service. Without a probe, process startup counts as ready. In a workspace, NetbaUI signals readiness after its first successful preview build. It uses its own watcher and does not accept member health or restart settings.
+- `--wait` or workspace root `dev.wait: true` adds TCP checks to every external service with a port unless it has an explicit probe. Workers without ports are ready at process startup. The foreground session emits `workspaceReady` once when all members are ready together. For one application use `netba dev --wait --port 9000` and wait for `ready`.
+- With `--json`, `waiting` reports pending dependencies, `running` and `restarted` report spawned processes and `ready` signals availability. The gateway returns 503 for new requests to a member that is waiting, retrying or not yet ready. A dependency failure leaves running consumers alone. They recheck dependencies before their next launch.
+
+### Probes and retries
+
+- `dev.health.type` accepts `tcp` (default) and `http`. Probes connect directly to the member's loopback address and port, bypassing the gateway. HTTP sends GET to `path` (default `/`), accepts only 2xx and never follows redirects. Paths must start with a single `/`. For standalone checks specify a port.
+- `--ready-timeout MS` overrides member and root `dev.readyTimeoutMs` (1–3600000, default 30000). The deadline starts with each new process and covers probes only. Dependency waits and compilation are separate. Each probe is limited by both `timeoutMs` (1–60000, default 1000) and the remaining startup time. During startup the interval between attempts is capped at 100 ms.
+- Once ready, checks run every `intervalMs` (50–60000, default 1000). After `failures` consecutive failures (1–100, default 3), Netba stops the process tree. Success clears the failure count. A readiness timeout, sustained unhealthy status or nonzero exit triggers a retry. A clean exit also triggers a retry for a required dependency, a probed service or a member running under workspace `--wait`.
+- External workspace services use `dev.restart` by default. Member policy objects replace the root policy. Omitted fields take the defaults shown above. Single projects opt in with `dev.restart`, `dev.health` or `--wait`. `maxRetries` counts additional launches (0–100). Delays double from `delayMs` up to `maxDelayMs` (1–60000 ms). The budget resets after `resetAfterMs` of ready uptime (1000–3600000) or a successful source update.
+- `unhealthy`, `retrying` and `failed` report probe failure, retry number and delay, and exhaustion. Exhaustion stops the session with a nonzero exit code. `--no-restart` sets retries to zero and keeps file watching. `--no-watch` leaves failure recovery enabled. Rust and Go reuse the staged executable on retries. Missing tools and spawn errors fail immediately. In watch mode compiler errors wait for another edit.
 
 ## Detection and startup
 
@@ -106,9 +158,9 @@ Use `netba.json` with `netba.release.json` as a fallback. CLI flags override `de
 
 - `dev.bin` and `dev.script` correspond to `--bin` and `--script`. `--host` and `--port` override `dev.host` and `dev.port`. External applications receive `NETBA_DEV=1` and `NETBA_PROJECT`. Explicit host and port values set `HOST`, `NETBA_HOST`, `PORT` and `NETBA_PORT` respectively. The application controls binding. Some frameworks require reading these variables in their own configuration.
 - `dev.watchMode` accepts `restart`, `delegate` or `off`. Netba restarts Rust, Go and plain JS/TS scripts by default. Recognized development commands such as Vite, Next, Nuxt, nodemon and `tsx watch` manage their own updates. Set `"watchMode": "delegate"` explicitly for custom HMR wrappers. NetbaUI uses its embedded watcher.
-- `--no-watch` disables Netba watching. Scripts retain their own behavior. In single-project mode the command ends when the external application exits. NetbaUI builds once and continues serving that preview. This conflicts with `--reload`.
+- `--no-watch` disables Netba watching. Scripts retain their own behavior. Standalone applications without a retry policy exit with the child. NetbaUI builds once and continues serving that preview. This conflicts with `--reload`.
 - In `restart` mode native filesystem events coalesce for 150 ms by default. `--debounce MS` or `dev.debounce` accepts 1 to 60000 milliseconds. Defaults cover language sources and relevant manifests. `dev.watch` adds project-relative globs and `dev.ignore` excludes matches. Generated and dependency directories including `target`, `node_modules`, `build`, `dist`, `.git` and `.netba-cache` are skipped. Delegated scripts and UI previews use their own rules.
-- Rust and Go reuse local toolchain caches. The previous service keeps running during compilation and on compile errors. Successful compilation stops the old process before starting the replacement. There can be a short interruption and no readiness check. In restart mode an exited process waits for another edit to avoid crash loops.
+- Rust and Go reuse local toolchain caches. The previous service keeps running during compilation and on compile errors. Successful compilation stops the old process before starting the replacement. Switching can briefly interrupt service. Standalone applications without a retry policy wait for another edit in restart mode.
 - Development uses the local host and skips remote workers, managed build outputs and release archives. Toolchains, scripts and UI previews can still generate their own files.
 
 ## Inspection and events

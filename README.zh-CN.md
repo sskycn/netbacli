@@ -29,7 +29,7 @@ netba package release-v1
 
 ## 本地开发
 
-在可信的 Rust、Go、JS、TS 或 NetbaUI 项目和工作区中运行 `netba dev`。配置 `projects` 后即可联合启动前后端，默认通过 `http://127.0.0.1:8080/` 访问页面、API、WebSocket 和 HMR。用 `netba dev --check --json` 预览启动计划，`netba dev --doctor` 检查工具链。详见[联合开发、路由和自动重启](docs/dev.zh-CN.md)。
+在可信的 Rust、Go、JS、TS 或 NetbaUI 项目和工作区中运行 `netba dev`。配置 `projects` 后即可联合启动前后端，默认通过 `http://127.0.0.1:8080/` 访问页面、API、WebSocket 和 HMR。用 `dev.dependsOn` 声明服务依赖，`netba dev --wait` 等待就绪。支持 HTTP/TCP 健康检查和失败自动重启。用 `netba dev --check --json` 预览启动计划，`netba dev --doctor` 检查工具链。详见[联合开发、路由和自动重启](docs/dev.zh-CN.md)。
 
 ## 多语言构建
 

@@ -238,3 +238,87 @@ fn workspace_assigns_vite_a_stable_port_even_when_an_earlier_member_is_excluded(
         ])
     );
 }
+
+#[test]
+fn development_graph_expands_selection_and_validates_before_launch() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["web", "api", "db", "other"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(
+            root.join(name).join("package.json"),
+            r#"{"scripts":{"dev":"node app.js"}}"#,
+        )
+        .unwrap();
+    }
+    let config = json!({
+        "dev":{"restart":{"maxRetries":5},"readyTimeoutMs":8000},
+        "projects":[
+            {"name":"web","path":"web","dev":{"dependsOn":["api","db"]}},
+            {"name":"api","path":"api","dev":{"role":"backend","dependsOn":["db"],"health":{"type":"http","path":"/ready"},"restart":{"maxRetries":1}}},
+            {"name":"db","path":"db","dev":{"role":"backend","readyTimeoutMs":6000}},
+            {"name":"other","path":"other","dev":{"role":"worker"}}
+        ]
+    });
+    let save = |c: &Value| fs::write(root.join("netba.json"), c.to_string()).unwrap();
+    save(&config);
+    for selector in [&["--frontend"][..], &["--only", "web"]] {
+        let p = run(root, &[&["--check"][..], selector].concat(), true);
+        let projects = p["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 3);
+        assert_eq!(
+            projects
+                .iter()
+                .map(|v| v["level"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [2, 1, 0]
+        );
+        assert_eq!(projects[0]["dependsOn"], json!(["api", "db"]));
+        assert_eq!(projects[1]["health"]["type"], "http");
+        assert_eq!(projects[2]["health"]["type"], "tcp");
+        assert_eq!(projects[1]["readyTimeoutMs"], 8000);
+        assert_eq!(projects[2]["readyTimeoutMs"], 6000);
+        assert_eq!(projects[1]["restart"]["maxRetries"], 1);
+        assert_eq!(projects[2]["restart"]["maxRetries"], 5);
+    }
+    let all = run(root, &["--wait", "--check"], true);
+    assert_eq!(all["wait"], true);
+    assert_eq!(all["projects"][0]["health"]["type"], "tcp");
+    assert_eq!(all["projects"][1]["health"]["type"], "http");
+    assert!(all["projects"][3]["health"].is_null());
+    let p = run(
+        root,
+        &["--check", "--ready-timeout", "999", "--no-restart"],
+        true,
+    );
+    assert_eq!(p["projects"][2]["readyTimeoutMs"], 999);
+    assert_eq!(p["projects"][1]["restart"]["maxRetries"], 0);
+    for flags in [
+        &["--frontend", "--exclude", "db"][..],
+        &["--ready-timeout", "0"],
+        &["--no-restart=false"],
+    ] {
+        run(root, &[&["--check"][..], flags].concat(), false);
+    }
+    for dev in [
+        json!({"dependsOn":["web"]}),
+        json!({"dependsOn":["db"]}),
+        json!({"dependsOn":["unknown"]}),
+        json!({"dependsOn":["api","api"]}),
+        json!({"health":{"type":"http","path":"http://example.com/"}}),
+        json!({"health":{"type":"tcp","path":"/"}}),
+        json!({"health":{"type":"http","path":"//other"}}),
+        json!({"health":{"intervalMs":0}}),
+        json!({"health":{"failures":0}}),
+        json!({"health":{"timeoutMs":0}}),
+        json!({"restart":{"maxRetries":101}}),
+        json!({"restart":{"delayMs":200,"maxDelayMs":100}}),
+        json!({"role":"worker","health":{"type":"tcp"}}),
+    ] {
+        let mut invalid = config.clone();
+        invalid["projects"][2]["dev"] = dev;
+        save(&invalid);
+        run(root, &["--check"], false);
+    }
+}

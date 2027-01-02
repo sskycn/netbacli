@@ -28,6 +28,7 @@ fn takes_value(flag: &str) -> bool {
                 | "--bin"
                 | "--script"
                 | "--debounce"
+                | "--ready-timeout"
                 | "--build-config"
                 | "--profile"
                 | "--release-config"

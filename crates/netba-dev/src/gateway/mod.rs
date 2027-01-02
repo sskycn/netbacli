@@ -32,6 +32,8 @@ pub(crate) struct Route {
     strip_prefix: bool,
     websocket: bool,
     address: Option<SocketAddr>,
+    #[serde(skip)]
+    available: Option<crate::lifecycle::Availability>,
 }
 
 impl Route {
@@ -102,10 +104,16 @@ impl Gateway {
                 strip_prefix,
                 websocket: websocket.unwrap_or(true),
                 address: upstream,
+                available: None,
             });
         }
         routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
         Ok(Self { address, routes })
+    }
+    pub fn track(&mut self, states: &BTreeMap<String, crate::lifecycle::Availability>) {
+        for route in &mut self.routes {
+            route.available = states.get(&route.target).cloned();
+        }
     }
     pub fn bind(&self) -> Result<TcpListener> {
         let listener = TcpListener::bind(self.address)

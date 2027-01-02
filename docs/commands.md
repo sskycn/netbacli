@@ -9,7 +9,7 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | Command | Purpose |
 | --- | --- |
 | `new [DIR]`, `init [DIR]` | Scaffold minimal (default), shell, admin or workshop with `--template`. |
-| `netba dev [--project DIR] [--type TYPE]` | [Develop a project or workspace](dev.md). Filter with `--only`, `--exclude`, `--frontend` or `--backend`. Use `--no-gateway` to skip HTTP, WebSocket and HMR forwarding. Inspect with `--check` or `--doctor`. |
+| `netba dev [--project DIR] [--type TYPE]` | [Develop a project or workspace](dev.md). Filter with `--only`, `--exclude`, `--frontend` or `--backend`. Use `--no-gateway` to skip HTTP, WebSocket and HMR forwarding. Use `--wait` for readiness, `--ready-timeout MS` for the probe deadline and `--no-restart` to disable failure retries. Inspect with `--check` or `--doctor`. |
 | `ui dev`, `run` | Start the application preview. Add `--reload` for live refresh. |
 | `watch` | Rebuild on changes without opening a listener. Stop with Ctrl+C. |
 | `netba build [--target OS-ARCH,...] [--jobs N]` | [Build Rust, Go, JS, TS and NetbaUI](build.md). Use `--check --json` to preview or `--debug` for development. |

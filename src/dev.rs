@@ -17,6 +17,9 @@ Develop a trusted project or workspace in the foreground. Stop with Ctrl+C.
   --only NAMES --exclude NAMES   Comma-separated workspace members
   --frontend | --backend    Select workspace members by role
   --jobs N                  Maximum concurrent native compilers (1-64)
+  --wait                    Wait for all selected services (TCP by default)
+  --ready-timeout MS        Deadline for each service readiness check sequence
+  --no-restart              Disable failure retries, keeping file watching
   --no-gateway              Start workspace members without the HTTP/WS gateway
   --type rust|go|js|ts|netbaui   Resolve ambiguous projects
   --bin NAME               Select a Rust executable
@@ -71,6 +74,9 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
                 | "--exclude"
                 | "--jobs"
                 | "--no-gateway"
+                | "--wait"
+                | "--ready-timeout"
+                | "--no-restart"
         ) {
             rest.push(arg);
             continue;
@@ -97,6 +103,13 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
             "--only" => selection.only = value()?.split(',').map(str::to_owned).collect(),
             "--exclude" => selection.exclude = value()?.split(',').map(str::to_owned).collect(),
             "--jobs" => selection.jobs = Some(value()?.parse().map_err(|_| "Expected job count")?),
+            "--ready-timeout" => {
+                opts.ready_timeout = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "Expected readiness timeout in milliseconds")?,
+                )
+            }
             "--bin" => opts.bin = Some(value()?),
             "--script" => opts.script = Some(value()?),
             "--debounce" => {
@@ -111,6 +124,8 @@ fn parse(args: &[String]) -> Result<(Options, Selection, Mode, cli::Invocation),
             "--doctor" => mode = Mode::Doctor,
             "--frontend" => selection.role = Some(Role::Frontend),
             "--backend" => selection.role = Some(Role::Backend),
+            "--wait" => opts.wait = true,
+            "--no-restart" => opts.no_restart = true,
             "--no-gateway" => selection.no_gateway = true,
             "--no-watch" => opts.no_watch = true,
             _ => unreachable!(),
@@ -326,7 +341,8 @@ fn workspace(
         output(event, json, &session);
     };
     group
-        .run(&session, emit, |plan| {
+        .run(&session, emit, |plan, ready| {
+            let mut published = false;
             let dev = netba_tools::Development::dev(&mut options(plan), reload)?;
             let stop = dev.sender();
             session.on_stop(move || {
@@ -334,7 +350,7 @@ fn workspace(
             });
             dev.run_with_watch(plan.mode != WatchMode::Off, |event, _, _| {
                 let mut data = match event {
-                    Event::Ready => json!({"event":"ready"}),
+                    Event::Ready => json!({"event":"started"}),
                     Event::Preview(url) => json!({"event":"preview","url":url}),
                     Event::Built(Ok(report)) => json!({"event":"built","report":report}),
                     Event::Built(Err(e)) => {
@@ -345,7 +361,13 @@ fn workspace(
                 };
                 data["project"] = json!(plan.launcher.name);
                 data["type"] = json!(plan.launcher.kind);
+                let first_build = !published && data["event"] == "built";
                 emit(data);
+                if first_build {
+                    published = true;
+                    emit(json!({"event":"ready","project":plan.launcher.name,"type":plan.launcher.kind}));
+                    ready();
+                }
                 Ok(())
             })?;
             Ok(())

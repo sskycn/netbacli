@@ -57,7 +57,7 @@ netba dev --exclude web --jobs 2 --json
 
 ### 成员、端口与调度
 
-- 工作区复用 `build` 的成员名、目录、语言及工具配置，按根文件内联定义，不合并成员目录里的 `netba.json`。NetbaUI 仍读取自己的 `netbaui.config.json`。`dev` 独立并行启动所选成员，不按构建的 `dependsOn` 排序。尚不等待服务健康检查。
+- 工作区复用 `build` 的成员名、目录、语言及工具配置，按根文件内联定义，不合并成员目录里的 `netba.json`。NetbaUI 仍读取自己的 `netbaui.config.json`。用 `dev.dependsOn` 声明启动依赖，互不依赖的成员并行启动。
 - `dev.role` 支持 `frontend`、`backend`、`worker`。默认 Rust、Go 和 `node.kind: "server"` 为后端，其他为前端。前后端端口分别从 5173、9000 按同角色的声明顺序编号，显式端口覆盖对应编号。worker 默认无端口。指定角色或名称只筛选启动项，保持其余编号不变。`--frontend` 与 `--backend` 互斥，可结合 `--only` 和 `--exclude`。
 - 成员地址只允许回环 IP 或 `localhost`，默认 `127.0.0.1`。工作区 `--host`、`--port` 覆盖根 `dev.host`、`dev.port`，仅修改网关。启动前检查端口冲突。仅在可信网络中显式开放网关，开发服务没有登录保护。
 - `--jobs` 或根 `dev.jobs` 控制同时执行的原生编译数（1–64，默认不超过 4）。运行中的服务不占编译名额。各成员独立监听，单个成员改动只重启该成员。`--debounce` 覆盖成员及根设置，`--no-watch` 作用于全部所选成员。Ctrl+C 统一关闭网关和子进程。`--json` 的 `gateway` 事件给出访问地址，成员事件带 `project`。监听成功不代表应用已就绪。
@@ -68,6 +68,58 @@ netba dev --exclude web --jobs 2 --json
 - 只允许有端口的工作区成员作为目标。按路径段最长前缀匹配，`/api` 不匹配 `/apix`。除根路径外前缀不带结尾斜杠。`stripPrefix` 默认关闭，打开后只移除前缀，保留查询字符串。未匹配返回 404，目标被筛掉返回 503，服务尚未监听或重启时可能返回 502。
 - 网关流式转发 HTTP/1.1 和 SSE，保留 Host，设置 `X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto`。WebSocket 升级默认开启，单条规则可用 `websocket: false` 禁用。透传子协议及双向数据，连接上限 256，等待上游响应头最多 60 秒。
 - 前端建议挂载在 `/`，框架 HMR 客户端使用浏览器当前入口和端口。对于裸 `vite`、`vite dev` 或 `vite serve` 脚本，工作区自动传递成员地址、端口和 `--strictPort`。自定义脚本需自行使用分配的地址。若框架写死 HMR 地址，请调到网关地址。NetbaUI 工作区用 `netba dev --reload`，确保预览资源及 `/_netbaui/` 路由到同一成员。
+
+## 服务依赖、就绪与失败重启
+
+如果前端启动时需要访问 API，在前端成员的 `dev.dependsOn` 中声明 `api`。下面的配置要求 API 监听 `127.0.0.1:9000`，且 `GET /ready` 只在可以接收请求时返回 2xx。前端启动后还要等其端口可连接，工作区才会报告就绪。
+
+```json
+{
+  "dev": {
+    "wait": true,
+    "readyTimeoutMs": 30000,
+    "restart": {
+      "maxRetries": 3, "delayMs": 250,
+      "maxDelayMs": 5000, "resetAfterMs": 30000
+    }
+  },
+  "projects": [
+    { "name": "web", "path": "web", "dev": { "dependsOn": ["api"] } },
+    {
+      "name": "api", "path": "api",
+      "dev": {
+        "role": "backend", "port": 9000,
+        "health": {
+          "type": "http", "path": "/ready",
+          "timeoutMs": 1000, "intervalMs": 1000, "failures": 3
+        }
+      }
+    }
+  ]
+}
+```
+
+```sh
+netba dev --only web --check --json
+netba dev --wait --ready-timeout 20000 --json
+netba dev --no-restart
+```
+
+### 启动顺序
+
+- `dev.dependsOn` 接受工作区成员名数组。`--only`、`--frontend`、`--backend` 自动带上直接和间接依赖。排除必需成员、引用未知成员、重复依赖或形成环都会在启动前报错。成员外层的 `dependsOn` 只定义构建顺序。
+- 各成员在自己的直接依赖全部就绪后启动。独立分支并行运行，等待期间不占用 `--jobs` 名额。`--check --json` 按声明顺序显示成员及从 0 开始的依赖层级 `level`。`--doctor` 和 `--check` 都不会发送健康检查请求。
+- 默认只对被依赖且有端口的外部服务自动启用 TCP 检查。其他外部服务可以显式设置 `dev.health`。无探针时，以进程启动为准。NetbaUI 在工作区中以首次构建并发布预览成功为准，使用内置监听，不接受成员级探针或重启配置。
+- `--wait` 或工作区根 `dev.wait: true` 为所有有端口的外部服务补上 TCP 检查，保留显式探针。无端口 worker 在进程启动后就绪。全部成员首次同时就绪时输出一次 `workspaceReady`，命令继续在前台运行。单项目也可用 `netba dev --wait --port 9000` 并等待 `ready`。
+- `--json` 下，`waiting` 表示等待依赖，`running` 和 `restarted` 表示进程已启动，`ready` 表示成员就绪。等待、重试和未就绪期间，网关对该成员的新请求返回 503。依赖故障不会强制重启已经运行的下游，下游下次启动时会重新等待。
+
+### 探针和重试
+
+- `dev.health.type` 支持 `tcp`（默认）和 `http`。探针直连成员的回环地址和端口，绕过网关。HTTP 对 `path`（默认 `/`）发送 GET，仅接受 2xx，不跟随重定向。`path` 必须以单个 `/` 开头。单项目配置探针时需指定端口。
+- `--ready-timeout MS` 覆盖成员和根 `dev.readyTimeoutMs`（1–3600000，默认 30000）。每次启动进程后重新计时，只限制探针等待，不含依赖等待和编译。单次检查受 `timeoutMs`（1–60000，默认 1000）和剩余就绪时间共同限制。初次未就绪时检查间隔上限为 100 毫秒。
+- 就绪后每隔 `intervalMs`（50–60000，默认 1000）检查。连续失败达到 `failures`（1–100，默认 3）时停止进程树。检查成功会清零连续失败次数。就绪超时、持续不健康和非零退出触发重试。被依赖、启用探针或工作区开启 `--wait` 的常驻服务正常退出也会重试。
+- 工作区外部服务默认启用 `dev.restart`。成员对象完整覆盖根策略，缺省字段使用上例默认值。单项目在配置 `dev.restart`、`dev.health` 或 `--wait` 时启用。`maxRetries` 为额外尝试次数（0–100）。等待时间从 `delayMs` 起逐次翻倍，到 `maxDelayMs` 封顶（1–60000 毫秒）。就绪后稳定运行 `resetAfterMs`（1000–3600000）或源码更新成功后重置预算。
+- `unhealthy`、`retrying`、`failed` 分别报告探针故障、重试次数与延迟、重试耗尽。耗尽后停止整个会话并以非零状态退出。`--no-restart` 等同于将重试次数设为 0，保留源码监听。`--no-watch` 不会关闭故障恢复。Rust 和 Go 故障重启复用已编译程序。缺少工具、无法启动命令等启动错误直接报错，监听模式下的编译错误等待下一次编辑。
 
 ## 项目识别与启动
 
@@ -106,9 +158,9 @@ JS/TS 按 `node.packageManager`、`package.json` 的 `packageManager`、锁文�
 
 - `dev.bin` 对应 `--bin`，`dev.script` 对应 `--script`。`--host` 和 `--port` 覆盖 `dev.host` 和 `dev.port`。外部进程收到 `NETBA_DEV=1`、`NETBA_PROJECT`，指定地址或端口时另设 `HOST`、`NETBA_HOST`、`PORT`、`NETBA_PORT`。实际监听地址由应用决定，部分框架需要在自己的配置中读取这些值。
 - `dev.watchMode` 可选 `restart`、`delegate`、`off`。Rust、Go、普通 JS/TS 脚本默认由 Netba 监听并重启。识别到 Vite、Next、Nuxt、nodemon、`tsx watch` 等命令时自动委托。自带 HMR 的包装脚本可显式设置 `"watchMode": "delegate"`。NetbaUI 使用内置监听。
-- `--no-watch` 关闭 Netba 的监听，保留脚本自身行为。单项目模式下，外部程序结束时命令一同结束。NetbaUI 只构建一次并持续提供预览，不能同时指定 `--reload`。
+- `--no-watch` 关闭 Netba 的监听，保留脚本自身行为。未启用重试策略的单项目随外部程序退出。NetbaUI 只构建一次并持续提供预览，不能同时指定 `--reload`。
 - `restart` 模式用原生文件事件，默认合并 150 毫秒内的变更。`--debounce MS` 或 `dev.debounce` 接受 1 至 60000 毫秒。默认监听 Rust、Go 或前端源文件及相关清单。`dev.watch` 增加项目相对 glob，`dev.ignore` 排除匹配项。默认跳过 `target`、`node_modules`、`build`、`dist`、`.git`、`.netba-cache` 等输出和依赖目录。框架委托和 UI 预览沿用各自规则。
-- Rust 和 Go 复用工具链本地缓存。编译期间旧服务继续运行。编译失败会等待下次修改，成功后停止旧进程并启动新程序。切换期间可能短暂不可用，启动后没有健康检查。普通脚本和应用在监听模式下退出后等待下一次修改，避免无限重启。
+- Rust 和 Go 复用工具链本地缓存。编译期间旧服务继续运行。编译失败会等待下次修改，成功后停止旧进程并启动新程序。切换期间可能短暂不可用。未启用重试策略的单项目在重启监听模式下退出后等待下一次修改。
 - 开发只使用本机。不会启用远程节点、写入 `build/` 的受管制品或发布归档。工具链、脚本和 UI 仍可能生成各自的文件。
 
 ## 检查和事件

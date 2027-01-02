@@ -2,6 +2,8 @@
 //! embedded UI adapter. Each external service owns its own supervisor.
 mod engine;
 mod gateway;
+mod health;
+mod lifecycle;
 mod workspace;
 pub use workspace::{Development, Role, Selection, Session, Workspace};
 mod process;
@@ -25,12 +27,19 @@ pub struct Options {
     pub script: Option<String>,
     pub no_watch: bool,
     pub debounce: Option<u64>,
+    pub no_restart: bool,
+    pub wait: bool,
+    pub ready_timeout: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Settings {
     role: Option<Role>,
+    depends_on: Vec<String>,
+    health: Option<health::Health>,
+    ready_timeout_ms: Option<u64>,
+    restart: Option<lifecycle::Restart>,
     host: Option<String>,
     port: Option<NonZeroU16>,
     bin: Option<String>,
@@ -58,6 +67,7 @@ pub struct Plan {
     patterns: Vec<String>,
     ignore: Vec<String>,
     filter: Option<watch::Filter>,
+    service: lifecycle::Service,
 }
 
 // Avoid a second file watcher around common framework development servers.
@@ -103,7 +113,10 @@ impl Options {
                 if !selection.is_empty() {
                     return Err("Workspace options require projects".into());
                 }
-                let settings = Settings::read(&mut project)?;
+                let mut settings = Settings::read(&mut project)?;
+                if self.wait && project.kind != Kind::Netbaui {
+                    settings.health.get_or_insert_default();
+                }
                 Ok(Development::Single(Box::new(
                     self.member(*project, settings)?,
                 )))
@@ -114,6 +127,9 @@ impl Options {
         }
     }
     fn member(self, project: Project, settings: Settings) -> Result<Plan> {
+        if !settings.depends_on.is_empty() {
+            return Err("dev.dependsOn requires a workspace".into());
+        }
         let kind = project.kind;
         let host = self.host.or(settings.host);
         if host
@@ -122,6 +138,42 @@ impl Options {
         {
             return Err("Invalid dev host".into());
         }
+        let port = self.port.or(settings.port);
+        let timeout_ms = lifecycle::timeout(self.ready_timeout.or(settings.ready_timeout_ms))?;
+        if kind == Kind::Netbaui
+            && (settings.health.is_some()
+                || settings.restart.is_some()
+                || settings.ready_timeout_ms.is_some())
+        {
+            return Err("NetbaUI uses built-in preview readiness and watching".into());
+        }
+        let probe = settings
+            .health
+            .map(|health| {
+                let host = workspace::ip(host.as_deref())?;
+                let port = port.ok_or("Health checks require a dev port")?.get();
+                health.resolve((host, port).into())
+            })
+            .transpose()?;
+        let mut restart = settings
+            .restart
+            .or_else(|| probe.as_ref().map(|_| lifecycle::Restart::default()))
+            .map(lifecycle::Restart::validate)
+            .transpose()?;
+        if self.no_restart
+            && let Some(policy) = &mut restart
+        {
+            policy.max_retries = 0;
+        }
+        let service = lifecycle::Service {
+            dependencies: vec![],
+            available: Default::default(),
+            required: false,
+            level: 0,
+            probe,
+            timeout_ms,
+            restart,
+        };
         let bin = self.bin.or(settings.bin);
         let script = self.script.or(settings.script);
         let node = matches!(kind, Kind::Js | Kind::Ts);
@@ -163,7 +215,8 @@ impl Options {
         Ok(Plan {
             launcher,
             host,
-            port: self.port.or(settings.port),
+            port,
+            service,
             mode,
             debounce,
             patterns: settings.watch,
@@ -179,7 +232,10 @@ impl Plan {
         json!({"name":app.name,"root":app.root,"type":app.kind,"steps":app.steps(),
             "host":self.host,"port":self.port,"watchMode":self.mode,
             "debounce":(self.mode==WatchMode::Restart).then_some(self.debounce),
-            "watch":self.patterns,"ignore":self.ignore})
+            "watch":self.patterns,"ignore":self.ignore,
+            "dependsOn":self.service.names(),"level":self.service.level,
+            "health":self.service.probe.as_ref().map(|p| &p.config),
+            "readyTimeoutMs":self.service.timeout_ms,"restart":self.service.restart})
     }
 }
 

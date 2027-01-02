@@ -128,6 +128,12 @@ impl Proxy {
                 "Project excluded from this session",
             );
         };
+        if !route.available.as_ref().is_some_and(|state| state.ready()) {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Development service not ready",
+            );
+        }
         let upgrade = token(req.headers(), header::CONNECTION, "upgrade");
         if upgrade
             && (!route.websocket

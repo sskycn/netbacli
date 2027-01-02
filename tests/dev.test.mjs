@@ -15,7 +15,7 @@ const alive = pid => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
 
-async function session(files, inspect, options = []) {
+async function session(files, inspect, options = [], expectedStatus = 0) {
   const cwd = mkdtempSync(join(tmpdir(), 'netba-dev-test-'));
   const write = (file, body) => writeFileSync(join(cwd, file), body);
   for (const [name, body] of Object.entries(files)) {
@@ -35,8 +35,9 @@ async function session(files, inspect, options = []) {
     do {
       const found = fn(events());
       if (found) return found;
+      if (proc.exitCode !== null) break;
       await delay(40);
-    } while (proc.exitCode === null && Date.now() < deadline);
+    } while (Date.now() < deadline);
     throw Error('Waiting for ' + fn + '\n' + stdout + '\n' + stderr);
   };
   const read = file => {
@@ -44,13 +45,18 @@ async function session(files, inspect, options = []) {
   };
   try {
     await inspect({cwd, write, read, wait, events, exit});
+    if (expectedStatus) {
+      const timer=setTimeout(()=>proc.kill('SIGKILL'),5000);
+      await exit;
+      clearTimeout(timer);
+    }
   } finally {
     proc.kill('SIGTERM');
     const timer = setTimeout(() => proc.kill('SIGKILL'), 5000);
     const [status] = await exit;
     clearTimeout(timer);
     rmSync(cwd, {recursive:true, force:true, maxRetries:5});
-    if (process.platform !== 'win32') assert.equal(status, 0, stdout + stderr);
+    if (expectedStatus || process.platform !== 'win32') assert.equal(status, expectedStatus, stdout + stderr);
   }
 }
 
@@ -256,11 +262,17 @@ test('NetbaUI workspace preview and live reload use the same origin as the API',
   const files=projects(values);
   delete files['web/index.js'];
   delete files['web/package.json'];
+  const config=JSON.parse(files['netba.json']);
+  config.projects[1].dev.dependsOn=['web'];
+  files['netba.json']=JSON.stringify(config);
   files['web/netbaui.config.json']='{}';
   files['web/src/pages/index.html']='<p>Before</p>';
-  await session(files,async ({wait,read,write})=>{
+  await session(files,async ({wait,read,write,events})=>{
     const {url}=await wait(list=>list.find(e=>e.event==='gateway'));
     await wait(list=>list.some(e=>e.event==='built' && e.project==='web') && read('api/pid'));
+    const built=events().findIndex(e=>e.project==='web' && e.event==='built');
+    const ready=events().findIndex(e=>e.project==='web' && e.event==='ready');
+    assert.ok(built>=0 && built<ready && ready<events().findIndex(e=>e.project==='api' && e.event==='started'));
     const html=await (await fetch(url)).text();
     const reload=html.match(/src="([^"]*_netbaui\/reload.js[^"]*)"/);
     assert.ok(reload,html);
@@ -290,3 +302,152 @@ test('a busy member port aborts the workspace before any scripts run', async () 
     rmSync(cwd,{recursive:true,force:true,maxRetries:5});
   }
 });
+
+// A listening socket alone must not unblock HTTP dependents. Coordinate
+// transitions through marker files rather than assuming a startup speed.
+const checkedService = `
+const fs=require('node:fs');
+const generation=fs.existsSync('pid')?2:1;
+require('node:http').createServer((req,res)=>{
+  if(req.url==='/ready'){
+    fs.writeFileSync('probe','yes');
+    if(fs.existsSync('hang')) return;
+    const healthy=generation===2 || fs.existsSync('healthy') && !fs.existsSync('fail');
+    res.writeHead(healthy?204:503);
+    return res.end();
+  }
+  res.end('api'+generation);
+}).listen(Number(process.env.PORT),process.env.HOST,()=>fs.writeFileSync('pid',String(process.pid)));
+`;
+
+function dependentProjects(values) {
+  const files=projects(values);
+  const config=JSON.parse(files['netba.json']);
+  config.projects[0].dev.dependsOn=['api'];
+  Object.assign(config.projects[1].dev,{
+    health:{type:'http',path:'/ready',intervalMs:80,timeoutMs:500,failures:2},
+    readyTimeoutMs:15000,restart:{maxRetries:2,delayMs:100}
+  });
+  files['netba.json']=JSON.stringify(config);
+  files['api/index.js']=checkedService;
+  return files;
+}
+
+test('HTTP readiness gates dependents and routes, failed checks restart only the API', async () => {
+  const values=await ports();
+  const base='http://127.0.0.1:'+values[0];
+  const files=dependentProjects(values);
+  const config=JSON.parse(files['netba.json']);
+  config.projects.push({name:'worker',path:'worker',dev:{role:'worker'}});
+  files['netba.json']=JSON.stringify(config);
+  files['worker/package.json']='{}';
+  files['worker/index.js']="require('node:fs').writeFileSync('pid',String(process.pid));setInterval(()=>{},1000)";
+  await session(files,async ({wait,write,read,events})=>{
+    await wait(()=>read('api/probe') && read('worker/pid'));
+    assert.equal(read('web/pid'),'');
+    assert.equal((await fetch(base+'/api')).status,503);
+    assert.equal((await fetch(base)).status,503);
+    const api=read('api/pid'), worker=read('worker/pid');
+    write('api/healthy','yes');
+    await wait(list=>list.some(e=>e.event==='workspaceReady' && e.count===3));
+    const web=read('web/pid');
+    assert.ok(web);
+    const index=(project,event)=>events().findIndex(e=>e.project===project && e.event===event);
+    assert.ok(index('api','ready')>=0 && index('api','ready')<index('web','started'));
+    assert.equal(await (await fetch(base+'/api')).text(),'api1');
+    write('api/fail','yes');
+    await wait(list=>list.some(e=>e.project==='api' && e.event==='ready' && e.generation===2));
+    const retry=events().find(e=>e.event==='retrying');
+    assert.equal(retry.attempt,1);
+    assert.match(retry.message,/2 consecutive health failures: HTTP 503/);
+    assert.notEqual(read('api/pid'),api);
+    assert.equal(await (await fetch(base+'/api')).text(),'api2');
+    assert.equal(read('web/pid'),web);
+    assert.equal(read('worker/pid'),worker);
+    assert.equal(events().filter(e=>e.event==='workspaceReady').length,1);
+  },['--wait']);
+});
+
+test('implicit TCP checks and crash recovery work with no gateway or watcher', async () => {
+  const values=await ports();
+  const files=dependentProjects(values);
+  const config=JSON.parse(files['netba.json']);
+  delete config.projects[1].dev.health;
+  files['netba.json']=JSON.stringify(config);
+  files['api/index.js']=`
+const fs=require('node:fs');
+if(!fs.existsSync('crashed')){fs.writeFileSync('crashed','yes');process.exit(7);}
+const timer=setInterval(()=>{
+  if(!fs.existsSync('listen'))return;
+  clearInterval(timer);
+  require('node:net').createServer(socket=>socket.end()).listen(Number(process.env.PORT),process.env.HOST);
+},25);`;
+  await session(files,async ({wait,read,write,events})=>{
+    await wait(list=>list.some(e=>e.event==='restarted'));
+    assert.equal(read('web/pid'),'');
+    assert.equal(events().find(e=>e.event==='exited').code,7);
+    write('api/listen','yes');
+    await wait(()=>read('web/pid'));
+    assert.ok(events().some(e=>e.project==='api' && e.event==='ready' && e.generation===2));
+    assert.equal(events().filter(e=>e.event==='retrying').length,1);
+  },['--only','web','--no-gateway','--no-watch']);
+});
+
+test('readiness timeout cancels blocked projects and ignores an unresponsive HTTP server', async () => {
+  const files=dependentProjects(await ports());
+  const config=JSON.parse(files['netba.json']);
+  config.projects[1].dev.health.timeoutMs=30000;
+  files['netba.json']=JSON.stringify(config);
+  files['api/hang']='yes';
+  await session(files,async ({wait,events,read})=>{
+    await wait(list=>list.some(e=>e.event==='failed'));
+    const failed=events().find(e=>e.event==='failed');
+    assert.match(failed.message,/Readiness timeout/);
+    assert.equal(failed.attempts,0);
+    assert.equal(read('web/pid'),'');
+    assert.ok(!events().some(e=>e.event==='retrying'));
+  },['--no-restart','--ready-timeout','1500'],1);
+});
+
+test('single application exits with failure after bounded exponential retries', async () => {
+  await session({
+    'package.json':'{}','index.js':'process.exit(11)',
+    'netba.json':JSON.stringify({dev:{restart:{maxRetries:2,delayMs:50}}})
+  },async({wait,events})=>{
+    await wait(list=>list.some(e=>e.event==='failed'));
+    assert.deepEqual(events().filter(e=>e.event==='retrying').map(e=>e.delayMs),[50,100]);
+    assert.equal(events().filter(e=>e.event==='exited').length,3);
+  },['--no-watch'],1);
+});
+
+test('stopping cancels a pending probe and a dependent waiting for it', async () => {
+  const files=dependentProjects(await ports());
+  const config=JSON.parse(files['netba.json']);
+  config.projects[1].dev.health.timeoutMs=30000;
+  files['netba.json']=JSON.stringify(config);
+  files['api/hang']='yes';
+  await session(files,async ({wait,read})=>{
+    await wait(()=>read('api/probe'));
+    assert.equal(read('web/pid'),'');
+  });
+});
+
+test('native crash retries reuse the staged executable without recompiling',
+  {skip: spawnSync('go',['version']).error?.code==='ENOENT'}, async () => {
+    const source = `package main
+import ("os"; "time")
+func main(){
+  if _,err:=os.Stat("first"); err!=nil {
+    os.WriteFile("first",[]byte("done"),0600)
+    os.Exit(2)
+  }
+  os.WriteFile("resumed",[]byte("yes"),0600)
+  time.Sleep(time.Hour)
+}`;
+    await session({'go.mod':'module example.org/retry\ngo 1.21\n','main.go':source,
+      'netba.json':'{"dev":{"restart":{"delayMs":50}}}'},async({wait,read,events})=>{
+      await wait(()=>read('resumed')==='yes');
+      assert.equal(events().filter(e=>e.event==='building').length,1);
+      assert.ok(events().some(e=>e.event==='restarted' && e.generation===2));
+    });
+  });

@@ -21,6 +21,7 @@ pub use cache::{CacheMode, Hit, retention::Limits};
 pub use config::{Archive, Kind, Profile, component};
 pub use doctor::Report as DoctorReport;
 pub use files::{Files, checked};
+pub use graph::dependency_order;
 pub use install::install_new;
 pub use output::{Artifact, BuildReport};
 pub use plan::{Plan, Task, plan, release_plan};

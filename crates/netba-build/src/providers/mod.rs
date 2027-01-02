@@ -17,7 +17,7 @@ use std::{
 #[derive(Clone, Serialize)]
 pub struct Step {
     pub(crate) program: String,
-    args: Vec<String>,
+    pub(crate) args: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) env: BTreeMap<String, String>,
 }
@@ -31,7 +31,7 @@ impl Step {
         }
     }
 
-    fn command(&self, root: &Path, binary: Option<&Path>) -> Command {
+    fn command(&self, root: &Path, binary: Option<&Path>, deps: Option<&Path>) -> Command {
         #[cfg(windows)]
         let program = match self.program.as_str() {
             "npm" | "pnpm" | "yarn" => format!("{}.cmd", self.program),
@@ -40,6 +40,11 @@ impl Step {
         #[cfg(not(windows))]
         let program = &self.program;
         let mut cmd = Command::new(program);
+        if let Some(dir) = deps {
+            cmd.env("NETBA_DEPS_DIR", dir);
+        } else {
+            cmd.env_remove("NETBA_DEPS_DIR");
+        }
         cmd.current_dir(root)
             .args(self.args.iter().map(|s| match (s.as_str(), binary) {
                 ("<stage>/binary", Some(path)) => path.as_os_str(),
@@ -203,7 +208,7 @@ impl Build {
         }
     }
 
-    fn has_build(&self) -> bool {
+    pub(crate) fn has_build(&self) -> bool {
         !matches!(
             self.payload,
             Payload::Ui | Payload::Server { build: false, .. }
@@ -214,30 +219,37 @@ impl Build {
         self.steps.len() > usize::from(self.has_build())
     }
 
-    pub fn prepare_project(&self, root: &Path) -> Result<()> {
+    pub fn prepare_project(&self, root: &Path, deps: Option<&Path>) -> Result<()> {
         let before = self.steps.len() - usize::from(self.has_build());
         for step in &self.steps[..before] {
-            run(&mut step.command(root, None))?;
+            run(&mut step.command(root, None, deps))?;
         }
         Ok(())
     }
 
-    pub fn run(&self, root: &Path, stage: &Path, name: &str, target: &str) -> Result<Vec<PathBuf>> {
+    pub fn run(
+        &self,
+        root: &Path,
+        stage: &Path,
+        name: &str,
+        target: &str,
+        deps: Option<&Path>,
+    ) -> Result<Vec<PathBuf>> {
         if !self.has_build() {
             return Ok(vec![]);
         }
         let build = self.steps.last().ok_or("Missing external build step")?;
         match &self.payload {
-            Payload::Cargo { bins } => rust::build(build.command(root, None), bins, target),
+            Payload::Cargo { bins } => rust::build(build.command(root, None, deps), bins, target),
             Payload::Go => {
                 let dir = stage.join("bin");
                 fs::create_dir(&dir)?;
                 let path = dir.join(format!("{name}{}", crate::target::suffix(target)));
-                run(&mut build.command(root, Some(&path)))?;
+                run(&mut build.command(root, Some(&path), deps))?;
                 Ok(vec![path])
             }
             Payload::Static { .. } | Payload::Server { .. } => {
-                run(&mut build.command(root, None))?;
+                run(&mut build.command(root, None, deps))?;
                 Ok(Vec::new())
             }
             Payload::Ui => Err("Use the UI adapter".into()),

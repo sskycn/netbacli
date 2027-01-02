@@ -18,6 +18,9 @@ Release trusted projects for one or more targets.
   --all                    Require and build all configured native targets
   --only NAME,...          Select members of a projects configuration
   --jobs N                 Concurrent tasks (1-64, default up to 4)
+  --incremental            Reuse verified outputs and cache fresh builds
+  --reuse-build            Require verified cache hits for every task
+  --rebuild | --no-cache   Refresh or disable the shared build cache
   --check                  Show the plan without building or writing
   --test                   Run project tests before the external build
   --install                Install Node dependencies using a lockfile
@@ -64,6 +67,7 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
             request.output = Some(parent.join(output));
         }
     }
+    let test = request.test;
     let plan = netba_release::plan(request).map_err(|e| format!("NB5002 {e}"))?;
     if plan.kind() != Kind::Netbaui
         && (ui_options || options.ui_root.is_some() && plan.kind() != Kind::Workspace)
@@ -96,15 +100,16 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         return ui::native::run(native, options, flags.json, false);
     } else {
         let ui_root = options.ui_root.map(|p| plan.root().join(p));
+        let member = |root: &std::path::Path| netba_tools::ProjectOptions {
+            cwd: root.into(),
+            ui_root: ui_root.clone(),
+            ..Default::default()
+        };
         let report = plan
-            .execute_with_ui(|root, out| {
-                let opts = netba_tools::ProjectOptions {
-                    cwd: root.into(),
-                    ui_root: ui_root.clone(),
-                    ..Default::default()
-                };
-                crate::build::publish_ui(opts, out)
-            })
+            .execute_with_ui(
+                |root| crate::build::prepare_ui(member(root), test),
+                |root, out| crate::build::publish_ui(member(root), out),
+            )
             .map_err(|e| format!("NB5001 {e}"))?;
         if flags.json {
             outln!(

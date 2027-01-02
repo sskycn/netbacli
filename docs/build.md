@@ -105,7 +105,56 @@ netba build --test --all --json
 - Put `type`, `rust`, `go` or `node` at the root for a single project. Workspaces configure members inline under `projects` with unique names and directories. Member build description files are not read recursively. Each project must maintain its own script output directory.
 - Native targets follow `--project-target`, `--target`, member `targets`, root `build.targets`, then the host. `--all` conflicts with both overrides. Root `jobs` and `targets` are accepted alternatives to `build.jobs` and `build.targets`. Do not set the same option twice. `release` shares targets and concurrency but always uses the release profile and its own output rules.
 - Repeat `--project-target NAME=targets` once per selected Rust or Go member. Repeated targets are rejected after alias normalization. Examples include `host` (current platform), `win-i686` (`windows-386`), `linux-armhf` (`linux-armv7`) and `linux-loongarch64` (`linux-loong64`).
-- `--jobs` accepts 1 to 64 and defaults to the smaller of available CPUs and 4, capped at the task count. `--test` runs once per project on the host. Target builds start after all preparation succeeds. Parallel workers take one target per project per round. Cargo and Go share the available CPUs with at least one thread per task. Native caches are reused. Results stay in plan order.
+- `--jobs` accepts 1 to 64 and defaults to the smaller of available CPUs and 4, capped at the task count. `--test` runs once per project on the host. Each level completes preparation before starting target builds. Parallel workers take one target per project per round. Cargo and Go share the available CPUs with at least one thread per task. Native caches are reused. Results stay in plan order.
+
+## Incremental builds and dependencies
+
+The shared cache is opt-in. This `netba.json` builds a frontend before a Node service that consumes it. Both projects provide build and test scripts. The workspace contains a shared theme directory.
+
+```json
+{
+  "build": {"incremental": true, "jobs": 4},
+  "projects": [
+    {"name": "server", "path": "server", "dependsOn": ["web"],
+     "node": {"kind": "server", "entry": "dist/index.js"}},
+    {"name": "web", "path": "web", "inputs": ["shared/theme"], "cacheEnv": ["PUBLIC_API_URL"]}
+  ]
+}
+```
+
+```sh
+netba build --only server --check --json
+netba build --only server --incremental --test --json
+netba release --only server --reuse-build --release-version 1.2.3
+```
+
+The service build script can use `process.env.NETBA_DEPS_DIR` to copy the frontend into the service's `dist/public` directory for packaging.
+
+```js
+const fs = require("node:fs")
+const path = require("node:path")
+fs.cpSync(path.join(process.env.NETBA_DEPS_DIR, "web", "web"), "dist/public", {recursive: true})
+```
+
+- Set `dependsOn` on workspace members. Members run by dependency level, in declaration order within a level, subject to `--jobs`. The next level waits for all targets in the current level. Duplicate, unknown and cyclic dependencies fail during planning.
+- `--only` adds direct and transitive prerequisites. Builds include their outputs. Releases package only explicitly selected members. Omitting `--only` publishes every member. `--check --json` shows `level`, `dependsOn` and `selected` without reading or writing the cache or predicting hits.
+- A member with dependencies can read `NETBA_DEPS_DIR/<member>/<target>` during installation, tests and compilation. Static sites use `web`. Read only declared dependencies, leave them unchanged and never persist temporary paths. Cached dependencies have the same layout. Packaging collects extra `include` files separately.
+
+| Option | Behavior |
+| --- | --- |
+| `--incremental` | Verify and reuse local snapshots. Rebuild missing or corrupt entries. Equivalent to `build.incremental: true` |
+| `--rebuild` | Bypass reads and refresh the shared cache. Cargo and Go still manage their internal caches |
+| `--no-cache` | Disable Netba cache reads and writes for this invocation, overriding configuration |
+| `release --reuse-build` | Require verified release-profile hits for every target and dependency. Fail without compiling on a miss or corruption. Incompatible with `--install` and `--test` |
+
+These options are mutually exclusive. Incremental builds honor explicit installation and test requests. Inspect `artifacts[].cached` in `build.json`. Hits preserve identical managed files and restore missing or edited products from independent snapshots. Releases always collect extra files and generate new archives and checksums. Version changes invalidate Go builds that bind `${version}` in linker arguments. Use matching configuration, profiles and targets for both commands.
+
+### Cache boundaries
+
+- Local SHA-256 snapshots live in `.netba-cache/v1/`. Inputs include project file contents, common workspace manifests, target, profile, effective build arguments, common compiler environment variables and upstream fingerprints. Changing CLI concurrency preserves hits. Release reads verified snapshots independently of mutable files in `build/`.
+- Scans skip Git metadata, Netba cache and staging files, configured outputs, recognized build and release directories, the default `releases/`, Rust `target/`, Node script outputs and `node_modules/`. Node services also fingerprint the installed production dependency graph. Static sites rely on lockfiles. Links and special files in ordinary inputs cause errors.
+- Configure `inputs` (additional files or directories relative to the workspace root) and `cacheEnv` (variable names) per member or at the root of a single project. Pin toolchains and lockfiles. Changes in external compilers, SDKs, network data and dependencies outside the repository may go undetected. Use `--rebuild` after upgrades or declare version inputs. Keep generated files in separate output directories.
+- Reuse caches only in trusted workspaces. Checksums detect corruption and cannot authenticate sources. Historical snapshots remain until removed. Delete `.netba-cache/` when idle to reclaim space. Standalone NetbaUI keeps its native page cache. Workspace NetbaUI members support the shared cache.
 
 ## Outputs and failures
 
@@ -124,4 +173,4 @@ build/
 
 Builds and releases share `.netba-release.lock`. Outputs are staged on the same filesystem and installed after all tasks succeed, with the report committed last. Only selected project, target and profile directories are replaced. Preserve the `.release.netba.json` and `.debug.netba.json` ownership records next to those directories. Unmanaged directories, unexpected files and symlinks block replacement. Rebuilding overwrites previously tracked files. Avoid editing generated files.
 
-A failed task stops new work and waits for active workers. Installation failures trigger a reverse sequence of moves. Forced termination can interrupt a multi-directory update. External caches, dependencies and script outputs are not rolled back. Ignore `build/` and `.netba-release.lock` in version control. `netba clean` remains UI-specific.
+A failed task stops new work and waits for active workers. Installation failures trigger a reverse sequence of moves. Forced termination can interrupt a multi-directory update. External caches, dependencies and script outputs are not rolled back. Ignore `.netba-cache/`, `build/` and `.netba-release.lock` in version control. `netba clean` remains UI-specific.

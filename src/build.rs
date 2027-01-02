@@ -3,7 +3,7 @@ use crate::{
     cli::{self, Action, Globals},
     ui,
 };
-use netba_build::{Archive, Kind, Options, Profile};
+use netba_build::{Archive, CacheMode, Kind, Options, Profile};
 use netba_tools::{Command, ProjectOptions};
 use std::{collections::HashSet, path::PathBuf, process::ExitCode};
 
@@ -23,6 +23,9 @@ Build trusted Rust, Go, JS, TS and NetbaUI projects.
   --jobs N                 Concurrent tasks (1-64, default up to 4)
   --install                Install locked Node dependencies before building
   --test                   Run tests once per project
+  --incremental            Reuse verified outputs and cache fresh builds
+  --rebuild                Refresh cache entries without reading them
+  --no-cache               Disable the shared build cache
   --list-targets           List supported platforms (optional --type, no project)
   --doctor                 Inspect selected tools and targets without building
   --check                  Preview the plan without running builds or writing
@@ -65,13 +68,20 @@ pub(crate) fn parse(
                 | "--project-target"
                 | "--only"
                 | "--check"
+                | "--incremental"
+                | "--no-cache"
+                | "--rebuild"
                 | "--test"
                 | "--install"
         );
         let specific = if release {
             matches!(
                 key,
-                "--release-config" | "--release-version" | "--archive" | "--no-archive"
+                "--release-config"
+                    | "--release-version"
+                    | "--archive"
+                    | "--no-archive"
+                    | "--reuse-build"
             )
         } else {
             matches!(
@@ -90,6 +100,7 @@ pub(crate) fn parse(
         }
         let canonical = match key {
             "--no-archive" => "--archive",
+            "--incremental" | "--no-cache" | "--rebuild" | "--reuse-build" => "cache",
             "--doctor" | "--check" | "--list-targets" => "inspection",
             "--debug" | "--release" => "--profile",
             _ => key,
@@ -148,6 +159,10 @@ pub(crate) fn parse(
             _ if inline.is_some() => return Err(format!("Unexpected value for {key}")),
             "--debug" => request.profile = Some(Profile::Debug),
             "--release" => request.profile = Some(Profile::Release),
+            "--incremental" => request.cache = Some(CacheMode::Incremental),
+            "--no-cache" => request.cache = Some(CacheMode::Off),
+            "--rebuild" => request.cache = Some(CacheMode::Rebuild),
+            "--reuse-build" => request.cache = Some(CacheMode::Reuse),
             "--all" => request.all = true,
             "--no-archive" => request.archive = Some(Archive::None),
             "--test" => request.test = true,
@@ -204,11 +219,15 @@ fn apply_profile(options: &mut ProjectOptions, profile: Profile) {
     }
 }
 
-pub(crate) fn publish_ui(
-    mut opts: ProjectOptions,
-    out: &std::path::Path,
-) -> netba_build::Result<()> {
+pub(crate) fn prepare_ui(mut opts: ProjectOptions, test: bool) -> netba_build::Result<()> {
     netba_tools::check_ui(&mut opts)?;
+    if test {
+        test_ui(opts)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_ui(opts: ProjectOptions, out: &std::path::Path) -> netba_build::Result<()> {
     ui::publish_member(opts, out.to_str().ok_or("Expected UTF-8 path")?, None)?;
     Ok(())
 }
@@ -318,14 +337,10 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
             .map_err(|e| format!("NB5001 {e}"))?;
         return doctor(report, flags.json);
     }
-    if !standalone && (check || test) {
+    if !standalone && check {
         for task in plan.tasks().iter().filter(|t| t.kind == Kind::Netbaui) {
             let opts = member(&task.root);
-            if check {
-                opts.read_settings().map_err(|e| e.to_string())?;
-            } else {
-                test_ui(opts)?;
-            }
+            opts.read_settings().map_err(|e| e.to_string())?;
         }
     }
     if check {
@@ -339,7 +354,10 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let report = plan
-        .execute_with_ui(|root, out| publish_ui(member(root), out))
+        .execute_with_ui(
+            |root| prepare_ui(member(root), test),
+            |root, out| publish_ui(member(root), out),
+        )
         .map_err(|e| format!("NB5001 {e}"))?;
     if flags.json {
         outln!(
@@ -348,7 +366,12 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         );
     } else {
         for item in &report.artifacts {
-            outln!("  {} ({} bytes)", item.path, item.size);
+            outln!(
+                "  {} ({} bytes){}",
+                item.path,
+                item.size,
+                if item.cached { " [cached]" } else { "" }
+            );
         }
         outln!(
             "Built {} artifact(s) at {} in {} ms",

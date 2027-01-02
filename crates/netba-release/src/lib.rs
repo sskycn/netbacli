@@ -39,13 +39,17 @@ impl Plan {
         self.0.kind()
     }
     pub fn execute(&self) -> Result<Release> {
-        self.execute_with_ui(|_, _| Err("Use the UI adapter".into()))
+        self.execute_with_ui(
+            |_| Err("Use the UI adapter".into()),
+            |_, _| Err("Use the UI adapter".into()),
+        )
     }
 
     /// Workspace sites use the host's verified UI publisher, without coupling
     /// the native and Node providers to the UI compiler.
     pub fn execute_with_ui(
         &self,
+        prepare_ui: impl Fn(&Path) -> Result<()> + Sync,
         ui: impl Fn(&Path, &Path) -> Result<()> + Sync,
     ) -> Result<Release> {
         if self.kind() == Kind::Netbaui {
@@ -67,25 +71,31 @@ impl Plan {
             .tempdir_in(parent)?;
         let out = stage.path().join("release");
         fs::create_dir(&out)?;
-        let groups = self.0.run_tasks(stage.path(), ui, |task, files| {
-            let workspace = self.kind() == Kind::Workspace;
-            let mut prefix = String::new();
-            if workspace {
-                prefix = format!("{}/", task.name);
-            }
-            if task.archive == Archive::None && (workspace || self.0.tasks().len() > 1) {
-                prefix.push_str(&task.target);
-                prefix.push('/');
-            }
-            let mut items = artifact::package(task, &self.0.version, &out.join(&prefix), files)?;
-            for item in &mut items {
-                item.file = format!("{prefix}{}", item.file);
-                if workspace {
-                    item.project = Some(task.name.clone());
+        let groups = self
+            .0
+            .run_tasks(stage.path(), prepare_ui, ui, |task, files, _cached| {
+                if !task.selected {
+                    return Ok(vec![]);
                 }
-            }
-            Ok(items)
-        })?;
+                let workspace = self.kind() == Kind::Workspace;
+                let mut prefix = String::new();
+                if workspace {
+                    prefix = format!("{}/", task.name);
+                }
+                if task.archive == Archive::None && (workspace || self.0.tasks().len() > 1) {
+                    prefix.push_str(&task.target);
+                    prefix.push('/');
+                }
+                let mut items =
+                    artifact::package(task, &self.0.version, &out.join(&prefix), files)?;
+                for item in &mut items {
+                    item.file = format!("{prefix}{}", item.file);
+                    if workspace {
+                        item.project = Some(task.name.clone());
+                    }
+                }
+                Ok(items)
+            })?;
         let artifacts: Vec<_> = groups.into_iter().flatten().collect();
         if self.0.checksum {
             let mut sums =

@@ -111,6 +111,17 @@ Run `netba build --list-targets` for exact mappings. Aliases include `macos`, `w
 
 `--jobs` overrides `jobs` and accepts 1 through 64. The default is the smaller of the available CPU count and four, capped at the task count. Use one to debug serially. Parallel tasks share a CPU budget for Cargo and Go. Parallel Cargo builds use independent caches under `target/netba-release/<target>/<project>/`, with CARGO_TARGET_DIR replacing target if set. The first parallel build populates those caches.
 
+## Reusing build products
+
+```sh
+netba build --release --incremental --only api --test
+netba release --reuse-build --only api --release-version 2.1.0
+```
+
+Use the same workspace, release profile and targets. If both configuration files exist, pass `--build-config netba.release.json` to the build. Strict reuse requires verified cache hits for every target and prerequisite. A miss aborts without compiling or installing the version directory. Omit `--install` and `--test` in this mode. Use `release --incremental` to build missing products automatically.
+
+Each invocation collects `include` files and generates fresh archives, `release.json` and checksums. A version used only for naming can change. Versions embedded in Go linker arguments must match the build. See [incremental builds and dependencies](build.md#incremental-builds-and-dependencies).
+
 ## Workspace releases
 
 Put one `netba.release.json` in the workspace root. This example produces two Go packages, a Rust package, a static site and a host Node service.
@@ -132,8 +143,8 @@ Put one `netba.release.json` in the workspace root. This example produces two Go
 ```
 
 - Give each member a unique `name` and its own relative `path` below the root. Omit `type` to detect it in that directory. Declare provider options directly in the list. Child release configuration files are not read. Use independent scripts and separate build directories.
-- Set version, jobs and checksum at the root. Native targets follow CLI, member, root, then host priority. Static sites and Node services build once. `--only` selects members, retaining configuration order. Top-level `--type` is for single projects.
-- `--install` applies to selected JS/TS projects. Tests run once per external project on the host. Target builds wait for all preparation steps. A failure stops new tasks, waits for active processes and discards staging. External tools retain their dependencies, caches and workspace changes.
+- Set version, jobs and checksum at the root. Native targets follow CLI, member, root, then host priority. Static sites and Node services build once. `--only` builds selected members and their prerequisites, packaging only the selected members. Peers retain declaration order. Top-level `--type` is for single projects.
+- `--install` applies to selected JS/TS projects. Tests run once per project on the host. Each level waits for its own preparation steps. A failure stops new tasks, waits for active processes and discards staging. External tools retain their dependencies, caches and workspace changes.
 - All members share a new directory, `release.json` and checksum list. Archives go under `<member>/`, loose files under `<member>/<target>/`. Loose files for one project with multiple targets are grouped by target only. Single-target projects keep their original layout. The built-in compiler verifies workspace NetbaUI sites before packaging or publishing under `<member>/web/`. The destination appears only on complete success.
 
 ## Node services

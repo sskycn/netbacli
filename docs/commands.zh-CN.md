@@ -18,6 +18,8 @@
 | [多语言构建](build.zh-CN.md) | `netba build --target linux-amd64,linux-arm64 --jobs 2` | 支持 Rust、Go、JS、TS 和 NetbaUI，`--check --json` 预览，`--debug` 调试 |
 | 构建环境 | `netba build --list-targets --type rust` | 离线查询目标。用 `netba build --doctor --json` 检查已选项目工具链 |
 | 联合构建 | `netba build --project-target api=linux-armv7,linux-riscv64 --project-target worker=host` | 逐个指定工作区成员的目标，可配合 `--only` |
+| 增量构建 | `netba build --incremental --json` | `dependsOn` 编排上游，`--rebuild` 刷新缓存，`--no-cache` 禁用缓存 |
+| 复用发布 | `netba release --reuse-build` | 缺失或损坏时退出。用 `release --incremental` 自动补构建 |
 | [多语言本地发布](release.zh-CN.md) | `netba release [目录]` | 使用 `--target`、`--project-target`、`--jobs` 和 `--only` 选择平台、并发和成员，`--check` 查看计划 |
 | [制品分发、安装与回滚](distribution.zh-CN.md) | `netba release push DIR`、`netba release pull NAME VERSION DIR` | 指定 `--github OWNER/REPO` 或 `--registry PATH_OR_URL` |
 | 管理本机版本 | `netba install --release DIR`、`netba update --release DIR` | `netba rollback NAME VERSION` 重新校验并切换登记 |

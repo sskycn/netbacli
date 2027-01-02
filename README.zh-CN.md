@@ -35,6 +35,8 @@ netba package release-v1
 netba build --list-targets --type go
 netba build --doctor
 netba build --check --json
+netba build --release --incremental --json
+netba release --reuse-build
 netba build --test
 # 已准备交叉编译工具链的 Rust 或 Go 项目
 netba build --target linux-amd64,linux-arm64 --jobs 2

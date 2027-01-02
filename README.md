@@ -37,6 +37,8 @@ Run `netba build` in a Rust, Go, JS, TS or NetbaUI project. Native builds defaul
 netba build --list-targets --type go
 netba build --doctor
 netba build --check --json
+netba build --release --incremental --json
+netba release --reuse-build
 netba build --test
 # In a Rust or Go project with a cross toolchain
 netba build --target linux-amd64,linux-arm64 --jobs 2

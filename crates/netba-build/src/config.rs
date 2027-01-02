@@ -51,6 +51,7 @@ pub(crate) struct Settings {
     pub jobs: Option<usize>,
     pub targets: Option<Vec<String>>,
     pub profile: Option<Profile>,
+    pub incremental: bool,
     pub out_dir: Option<PathBuf>,
 }
 
@@ -70,6 +71,9 @@ pub(crate) struct Config {
     pub archive: Option<Archive>,
     pub checksum: Option<bool>,
     pub include: Vec<PathBuf>,
+    pub depends_on: Vec<String>,
+    pub inputs: Vec<PathBuf>,
+    pub cache_env: Vec<String>,
     pub rust: Option<Rust>,
     pub go: Option<Go>,
     pub node: Option<Node>,

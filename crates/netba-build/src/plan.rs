@@ -1,6 +1,6 @@
 //! Expand configuration into an ordered list of independent build tasks.
 use crate::{
-    Archive, Kind, Options, Profile, Result,
+    Archive, CacheMode, Kind, Options, Profile, Result,
     config::{self, Config, component},
     files, providers, target,
 };
@@ -32,6 +32,7 @@ pub struct Plan {
     pub(crate) release: bool,
     #[serde(skip)]
     pub custom_output: bool,
+    pub cache: CacheMode,
     pub version: String,
     pub commit: Option<String>,
     pub output: PathBuf,
@@ -63,6 +64,14 @@ pub struct Task {
     pub target: String,
     pub archive: Archive,
     pub include: Vec<PathBuf>,
+    #[serde(rename = "dependsOn")]
+    pub depends_on: Vec<String>,
+    pub level: usize,
+    pub selected: bool,
+    #[serde(skip)]
+    pub(crate) inputs: Vec<PathBuf>,
+    #[serde(skip)]
+    pub(crate) cache_env: Vec<String>,
     #[serde(flatten)]
     pub build: providers::Build,
 }
@@ -97,7 +106,7 @@ impl Plan {
     }
 }
 
-fn unique(names: &[String]) -> Result<()> {
+pub(crate) fn unique(names: &[String]) -> Result<()> {
     let mut seen = BTreeSet::new();
     for name in names {
         component(name)?;
@@ -125,75 +134,6 @@ fn archive(value: Archive, target: &str, ui: bool) -> Archive {
     }
 }
 
-fn members<'a>(
-    root: &Path,
-    cfg: &'a Config,
-    options: &Options,
-) -> Result<Vec<(PathBuf, &'a Config)>> {
-    if cfg.path.is_some() {
-        return Err("path is only valid in projects".into());
-    }
-    let Some(projects) = &cfg.projects else {
-        if !options.only.is_empty() {
-            return Err("--only requires projects".into());
-        }
-        return Ok(vec![(root.to_owned(), cfg)]);
-    };
-    if projects.is_empty()
-        || cfg.kind.is_some()
-        || options.kind.is_some()
-        || cfg.rust.is_some()
-        || cfg.go.is_some()
-        || cfg.node.is_some()
-        || !cfg.include.is_empty()
-    {
-        return Err("Expected nonempty projects and no root provider, type or include".into());
-    }
-    unique(&options.only)?;
-    let mut names = BTreeSet::new();
-    let mut dirs = BTreeSet::new();
-    let mut selected = vec![];
-    for member in projects {
-        let name = member.name.as_deref().ok_or("Missing project name")?;
-        component(name)?;
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "checksums.sha256" | "release.json"
-        ) {
-            return Err(format!("Reserved project name {name}").into());
-        }
-        if !names.insert(name.to_ascii_lowercase()) {
-            return Err(format!("Duplicate project {name}").into());
-        }
-        if member.build.is_some()
-            || member.projects.is_some()
-            || member.jobs.is_some()
-            || member.schema_version.is_some()
-            || member.version.is_some()
-            || member.checksum.is_some()
-        {
-            return Err(
-                "Set build, projects, jobs, schemaVersion, version and checksum on the root only"
-                    .into(),
-            );
-        }
-        let path = member.path.as_deref().ok_or("Missing project path")?;
-        files::relative(path)?;
-        if !options.only.is_empty() && !options.only.iter().any(|s| s == name) {
-            continue;
-        }
-        let dir = files::checked(root, path)?.canonicalize()?;
-        if !dir.is_dir() || !dir.starts_with(root) || !dirs.insert(dir.clone()) {
-            return Err(format!("Invalid or duplicate project path: {}", path.display()).into());
-        }
-        selected.push((dir, member));
-    }
-    if !options.only.is_empty() && selected.len() != options.only.len() {
-        return Err("Unknown project in --only".into());
-    }
-    Ok(selected)
-}
-
 fn expand(
     root: &Path,
     cfg: &Config,
@@ -207,12 +147,16 @@ fn expand(
     let mut has_node = false;
     let mut has_native = false;
     let mut scoped = options.project_targets.keys().collect::<BTreeSet<_>>();
-    for (dir, member) in members(root, cfg, options)? {
+    for (dir, member, level) in crate::graph::members(root, cfg, options)? {
         let kind = match options.kind.or(member.kind) {
             Some(k) => k,
             None => config::detect(&dir)?,
         };
         member.validate(kind)?;
+        for path in &member.inputs {
+            files::relative(path)?;
+        }
+        unique(&member.cache_env)?;
         let tools = member.tools(kind)?;
         let ui = kind == Kind::Netbaui;
         let node = matches!(kind, Kind::Js | Kind::Ts);
@@ -265,6 +209,7 @@ fn expand(
         } else {
             std::slice::from_ref(&default)
         };
+        let selected = options.only.is_empty() || options.only.contains(&name);
         for target in targets {
             target::validate(kind, target, server).map_err(|e| format!("{name}: {e}"))?;
             let mut build = build.clone();
@@ -289,12 +234,17 @@ fn expand(
                 return Err("NetbaUI uses its own site manifest and output layout".into());
             }
             tasks.push(Task {
+                depends_on: member.depends_on.clone(),
+                selected,
+                level,
+                inputs: member.inputs.clone(),
+                cache_env: member.cache_env.clone(),
                 root: dir.clone(),
                 name: name.clone(),
                 kind,
                 target: target.clone(),
                 archive,
-                include: if release || server {
+                include: if (release && selected) || server {
                     member.include.clone()
                 } else {
                     vec![]
@@ -403,6 +353,14 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         .canonicalize()?;
     let mut cfg = Config::read(&root, options.config.as_deref(), release)?;
     let settings = cfg.build.take().unwrap_or_default();
+    let cache = options.cache.unwrap_or(if settings.incremental {
+        CacheMode::Incremental
+    } else {
+        CacheMode::Off
+    });
+    if cache == CacheMode::Reuse && (!release || options.test || options.install) {
+        return Err("--reuse-build requires release without --install or --test".into());
+    }
     let profile = if release {
         Profile::Release
     } else {
@@ -443,6 +401,9 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         return Err("Expected 1 to 64 jobs".into());
     }
     let (mut tasks, package_version) = expand(&root, &cfg, &options, profile, release)?;
+    if tasks[0].kind == Kind::Netbaui && !workspace && cache != CacheMode::Off {
+        return Err("Standalone NetbaUI uses its own build cache".into());
+    }
     let (version, commit) =
         resolve_version(&root, options.version.or(cfg.version), package_version)?;
     let custom_output = options.output.is_some() || settings.out_dir.is_some();
@@ -463,6 +424,10 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
     } else {
         managed_output(output)?
     };
+    let cache_dir = root.join(".netba-cache");
+    if output.starts_with(&cache_dir) || tasks.iter().any(|t| t.root.starts_with(&cache_dir)) {
+        return Err("Reserved .netba-cache directory".into());
+    }
     let jobs = jobs.min(tasks.len());
     let threads = (jobs > 1).then(|| (cpus / jobs).max(1).to_string());
     let mut seen = BTreeSet::new();
@@ -505,6 +470,7 @@ fn create(mut options: Options, release: bool) -> Result<Plan> {
         }
     };
     Ok(Plan {
+        cache,
         profile,
         custom_output,
         release,

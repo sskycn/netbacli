@@ -105,7 +105,56 @@ netba build --test --all --json
 - 单项目将 `type`、`rust`、`go` 或 `node` 等字段直接放在根对象。工作区在 `projects` 中内联配置成员，成员名和目录必须唯一。成员配置不会继续读取子目录中的构建描述文件。各项目需独立维护自己的构建目录。
 - 原生目标选择顺序为 `--project-target`、`--target`、成员 `targets`、根 `build.targets`、本机。`--all` 与两种覆盖参数互斥。根级 `jobs` 和 `targets` 可作为 `build.jobs` 和 `build.targets` 的旧写法，同一字段不能重复设置。`release` 共享目标与并发配置，始终采用 release 模式及其自身的输出规则。
 - `--project-target NAME=目标列表` 可重复指定不同的已选 Rust 或 Go 成员。每个成员只写一次。别名归一化后禁止重复目标。例子包括 `host`（本机）、`win-i686`（`windows-386`）、`linux-armhf`（`linux-armv7`）和 `linux-loongarch64`（`linux-loong64`）。
-- `--jobs` 可设 1 至 64，默认取可用 CPU 数与 4 的较小值，实际并发不超过任务数。`--test` 按项目在本机执行一次，所有准备步骤成功后才启动目标构建。并行构建时按成员轮流取一个目标，Cargo 和 Go 平分可用 CPU 预算，每个任务至少一个线程。复用原生缓存，报告保持计划顺序。
+- `--jobs` 可设 1 至 64，默认取可用 CPU 数与 4 的较小值，实际并发不超过任务数。`--test` 按项目在本机执行一次，每一层的准备步骤成功后才启动该层的目标构建。并行构建时按成员轮流取一个目标，Cargo 和 Go 平分可用 CPU 预算，每个任务至少一个线程。复用原生缓存，报告保持计划顺序。
+
+## 增量构建与项目依赖
+
+共享缓存默认关闭。下面的 `netba.json` 启用缓存，先构建前端，再构建使用前端产物的 Node 服务。示例假定两个项目都有构建和测试脚本，且根目录存在共享主题目录。
+
+```json
+{
+  "build": {"incremental": true, "jobs": 4},
+  "projects": [
+    {"name": "server", "path": "server", "dependsOn": ["web"],
+     "node": {"kind": "server", "entry": "dist/index.js"}},
+    {"name": "web", "path": "web", "inputs": ["shared/theme"], "cacheEnv": ["PUBLIC_API_URL"]}
+  ]
+}
+```
+
+```sh
+netba build --only server --check --json
+netba build --only server --incremental --test --json
+netba release --only server --reuse-build --release-version 1.2.3
+```
+
+在服务的构建脚本中用 `process.env.NETBA_DEPS_DIR` 定位上游产物。例如将前端文件复制到服务的 `dist/public`，使它们随服务发布。
+
+```js
+const fs = require("node:fs")
+const path = require("node:path")
+fs.cpSync(path.join(process.env.NETBA_DEPS_DIR, "web", "web"), "dist/public", {recursive: true})
+```
+
+- `dependsOn` 只用于工作区成员。按依赖关系分层，同层按配置顺序列出，并发数受 `--jobs` 限制。同一成员的全部目标完成后，下游层才能开始。重复、未知和循环依赖会在计划阶段报错。
+- `--only` 自动补齐直接和间接依赖。构建结果包含所有参与成员，发布包只包含明确选择的成员。省略 `--only` 会发布全部成员。`--check --json` 展示 `level`、`dependsOn` 和 `selected`，不读写缓存或判断命中。
+- 有依赖的成员在安装、测试和构建命令中可读取 `NETBA_DEPS_DIR/<成员名>/<目标>`。静态站点目标是 `web`。只读取声明的依赖，不要改写文件或持久化临时路径。上游命中缓存时仍提供同样的目录结构。额外的 `include` 文件在打包时单独收集。
+
+| 参数 | 行为 |
+| --- | --- |
+| `--incremental` | 读取并校验本地缓存，缺失或损坏时重新构建。等价于配置 `build.incremental: true` |
+| `--rebuild` | 跳过缓存读取，重新调用构建工具并刷新缓存。Cargo 和 Go 仍管理各自的内部缓存 |
+| `--no-cache` | 本次不读写 Netba 共享缓存，可覆盖配置 |
+| `release --reuse-build` | 所有目标和依赖都必须命中已校验的 Release 缓存。缺失或损坏则退出，不补构建，不能与 `--install` 或 `--test` 同用 |
+
+四种参数互斥。增量模式下仍执行显式要求的安装和测试。查看 `build.json` 的 `artifacts[].cached` 判断命中。命中时保留内容一致的受管产物，缺失或被改写时从独立快照恢复。发布始终重新收集附加文件、生成归档和校验清单。Go 的 `${version}` 链接参数随版本变化会触发重建。两条命令请使用相同的项目配置、构建模式和目标。
+
+### 缓存边界
+
+- 缓存位于项目根目录的 `.netba-cache/v1/`，按 SHA-256 内容摘要索引。输入包括项目文件、常用工作区清单、目标、模式、实际构建参数、常用编译环境变量和上游摘要。调整命令行并发数不会使缓存失效。发布复用已验证的快照，不直接信任 `build/` 下的可编辑文件。
+- 扫描排除 Git 元数据、Netba 缓存和暂存文件、指定的输出目录、已识别的构建和发布目录、默认 `releases/`、Rust 的 `target/`、Node 脚本输出及 `node_modules/`。Node 服务另行校验实际生产依赖树。静态站点依靠锁文件跟踪依赖。普通输入遇到符号链接和特殊文件会报错。
+- 单项目在根配置、工作区在成员中设置 `inputs`（相对工作区根目录的额外文件或目录）和 `cacheEnv`（影响结果的环境变量名）。使用固定工具链和锁文件。外部编译器、SDK、网络数据及仓库外依赖的变化无法全部自动识别。升级工具链时用 `--rebuild`，或把版本写入声明的输入。构建脚本应只向独立输出目录写入生成文件。
+- 仅在可信工作区复用本地缓存。摘要校验用于检测损坏，不能验证来源。缓存按内容保留历史快照，空闲时可删除整个 `.netba-cache/` 回收空间。独立 NetbaUI 使用原有页面缓存，工作区中的 NetbaUI 可使用共享缓存。
 
 ## 产物与失败处理
 
@@ -124,4 +173,4 @@ build/
 
 项目锁 `.netba-release.lock` 在构建与发布间共用。新产物先写到同一文件系统的临时目录，所有任务成功后逐项替换，最后提交清单。只更新选中的项目、目标和模式。保留其他配置的结果。目标目录下的 `.release.netba.json` 或 `.debug.netba.json` 记录受管文件，勿编辑或删除。遇到非受管目录、额外文件或符号链接时拒绝替换。已登记的同名文件会在重建时覆盖，请不要直接编辑生成物。
 
-任务失败会停止调度并等待在途任务。提交出错时尝试撤回已完成的移动。强制中断无法保证跨目录原子性。外部工具写入的工作文件、依赖和缓存不会回滚。建议忽略 `build/` 和 `.netba-release.lock`。`netba clean` 仍用于 UI 产物。
+任务失败会停止调度并等待在途任务。提交出错时尝试撤回已完成的移动。强制中断无法保证跨目录原子性。外部工具写入的工作文件、依赖和缓存不会回滚。建议忽略 `.netba-cache/`、`build/` 和 `.netba-release.lock`。`netba clean` 仍用于 UI 产物。

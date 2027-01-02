@@ -30,6 +30,7 @@ pub struct Artifact {
     #[serde(rename = "type")]
     pub kind: Kind,
     pub target: String,
+    pub cached: bool,
     pub path: String,
     pub size: u64,
 }
@@ -39,14 +40,27 @@ impl Task {
         format!("{}/{}/{}", self.name, self.target, profile.name())
     }
 
-    fn collect(&self, files: Files, stage: &Path, profile: Profile) -> Result<Vec<Artifact>> {
+    fn collect(
+        &self,
+        files: Files,
+        stage: &Path,
+        profile: Profile,
+        hit: Option<&crate::Hit>,
+        output: &Path,
+    ) -> Result<Vec<Artifact>> {
         let prefix = self.directory(profile);
         let dir = stage.join(&prefix);
-        fs::create_dir_all(&dir)?;
+        let cached = hit.is_some();
+        let keep = hit.is_some_and(|h| {
+            self.include.is_empty()
+                && crate::checked(output, Path::new(&prefix))
+                    .is_ok_and(|p| h.matches(self, &files, &p))
+        });
         let artifact = |path, size| Artifact {
             name: self.name.clone(),
             kind: self.kind,
             target: self.target.clone(),
+            cached,
             path,
             size,
         };
@@ -54,10 +68,14 @@ impl Task {
         let mut total = 0;
         for (name, source) in &files.entries {
             let dest = dir.join(name);
-            fs::create_dir_all(dest.parent().unwrap())?;
+            if !keep {
+                fs::create_dir_all(dest.parent().unwrap())?;
+            }
             // Go writes into this task's private stage on the same filesystem.
             // Move that binary directly. Keep Cargo caches and script outputs intact.
-            let size = if self.kind == Kind::Go && files.binaries.contains(source) {
+            let size = if keep {
+                source.metadata()?.len()
+            } else if !cached && self.kind == Kind::Go && files.binaries.contains(source) {
                 let size = source.metadata()?.len();
                 install_new(source, &dest)?;
                 size
@@ -75,6 +93,9 @@ impl Task {
         }
         if files.binaries.is_empty() {
             artifacts.push(artifact(prefix, total));
+        }
+        if keep {
+            return Ok(artifacts);
         }
         // Store ownership alongside the output, never inside a web root.
         let marker = dir.with_file_name(format!(".{}.netba.json", profile.name()));
@@ -133,6 +154,9 @@ impl Plan {
                     self.output.join(t.directory(self.profile))
                 };
                 let mut task = json!(t.build);
+                task["level"] = json!(t.level);
+                task["selected"] = json!(t.selected);
+                task["dependsOn"] = json!(t.depends_on);
                 task["name"] = json!(t.name);
                 task["type"] = json!(t.kind);
                 task["target"] = json!(t.target);
@@ -142,12 +166,12 @@ impl Plan {
             })
             .collect::<Vec<_>>();
         json!({
-            "name": self.name(), "type":self.kind(), "profile":self.profile,
+            "cache":self.cache,"name": self.name(), "type":self.kind(), "profile":self.profile,
             "output":self.output, "version":self.version, "jobs":self.jobs, "tasks":tasks
         })
     }
 
-    fn destinations(&self) -> Result<Vec<(PathBuf, bool)>> {
+    fn destinations(&self, stage: &Path) -> Result<Vec<(PathBuf, bool)>> {
         let mut paths = vec![];
         exists(&self.output, true)?;
         for t in self.tasks() {
@@ -166,6 +190,12 @@ impl Plan {
             if old {
                 managed(&dir, &self.output.join(&marker))?;
             }
+            if !stage.join(&rel).try_exists()? {
+                if !old {
+                    return Err("Cached output disappeared during build".into());
+                }
+                continue;
+            }
             paths.push((rel, old));
             paths.push((marker, tracked));
         }
@@ -182,11 +212,15 @@ impl Plan {
     }
 
     pub fn execute(&self) -> Result<BuildReport> {
-        self.execute_with_ui(|_, _| Err("Use the UI adapter".into()))
+        self.execute_with_ui(
+            |_| Err("Use the UI adapter".into()),
+            |_, _| Err("Use the UI adapter".into()),
+        )
     }
 
     pub fn execute_with_ui(
         &self,
+        prepare_ui: impl Fn(&Path) -> Result<()> + Sync,
         ui: impl Fn(&Path, &Path) -> Result<()> + Sync,
     ) -> Result<BuildReport> {
         if self.release || self.kind() == Kind::Netbaui {
@@ -200,8 +234,9 @@ impl Plan {
             .prefix(".netba-build-")
             .tempdir_in(parent)?;
         let out = stage.path().join("out");
-        let groups = self.run_tasks(stage.path(), ui, |task, files| {
-            task.collect(files, &out, self.profile)
+        fs::create_dir(&out)?;
+        let groups = self.run_tasks(stage.path(), prepare_ui, ui, |task, files, cached| {
+            task.collect(files, &out, self.profile, cached, &self.output)
         })?;
         let report = BuildReport {
             schema_version: 1,
@@ -217,7 +252,7 @@ impl Plan {
         file.flush()?;
         drop(file);
         locks.verify()?;
-        let paths = self.destinations()?;
+        let paths = self.destinations(&out)?;
         self.commit(stage, &out, paths)?;
         Ok(report)
     }

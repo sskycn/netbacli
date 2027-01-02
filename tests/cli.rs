@@ -1336,3 +1336,20 @@ fn build_dispatch_preserves_standalone_ui_and_verifies_workspace_sites() {
     assert_eq!(report["artifacts"][0]["path"], "ui/web/release");
     kit.run(&["serve", "--out-dir", "build/ui/web/release", "--check"]);
 }
+
+#[test]
+fn workspace_ui_reuses_verified_snapshots_for_release() {
+    let kit = Kit::new();
+    kit.run(&["init", "site"]);
+    fs::write(
+        kit.file("netba.json"),
+        r#"{"projects":[{"name":"ui","path":"site"}]}"#,
+    )
+    .unwrap();
+    for cached in [false, true] {
+        let result = kit.json(&["build", "--incremental", "--test", "--json"], 0);
+        assert_eq!(result["artifacts"][0]["cached"], cached);
+    }
+    kit.run(&["release", "published", "--reuse-build", "--no-archive"]);
+    kit.run(&["serve", "--out-dir", "published/ui/web", "--check"]);
+}

@@ -24,6 +24,7 @@ fn excluded(name: &str) -> bool {
             | "id_ed25519"
             | "node_modules"
             | ".netba-release.lock"
+            | ".netba-cache"
     ) || name == ".env"
         || name.starts_with(".env.")
         || name.starts_with(".netba-release-")
@@ -76,7 +77,7 @@ impl Files {
         self.insert(source, dest, false)
     }
 
-    fn insert(&mut self, source: &Path, dest: &Path, dependencies: bool) -> Result<()> {
+    pub(crate) fn insert(&mut self, source: &Path, dest: &Path, dependencies: bool) -> Result<()> {
         validate(dest, dependencies)?;
         if !source.symlink_metadata()?.is_file() {
             return Err(format!("Expected regular file: {}", source.display()).into());
@@ -167,15 +168,27 @@ impl Files {
         if files.entries.is_empty() {
             return Err("Build produced no public files".into());
         }
+        Ok(files)
+    }
+
+    pub(crate) fn dependencies(workspace: &Path, root: &Path) -> Result<Self> {
+        let mut files = Files::default();
+        let package =
+            serde_json::from_slice(&std::fs::read(checked(root, Path::new("package.json"))?)?)?;
+        service::graph(&mut files, workspace, root, package)?;
+        Ok(files)
+    }
+
+    pub(crate) fn includes(&mut self, plan: &Task) -> Result<()> {
         for path in &plan.include {
             let file = checked(&plan.root, path)?;
             if file.is_dir() {
-                files.tree(&file, path)?;
+                self.tree(&file, path)?;
             } else {
-                files.add(&file, path)?;
+                self.add(&file, path)?;
             }
         }
-        Ok(files)
+        Ok(())
     }
 }
 

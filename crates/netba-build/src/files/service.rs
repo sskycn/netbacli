@@ -61,7 +61,12 @@ fn resolve(source: &Path, workspace: &Path, name: &str) -> Result<Option<PathBuf
     Ok(None)
 }
 
-fn graph(files: &mut Files, workspace: &Path, root: &Path, package: Value) -> Result<()> {
+pub(super) fn graph(
+    files: &mut Files,
+    workspace: &Path,
+    root: &Path,
+    package: Value,
+) -> Result<()> {
     let mut queue = VecDeque::from([(root.to_owned(), PathBuf::new(), package)]);
     let mut installed = BTreeMap::new();
     while let Some((source, dest, manifest)) = queue.pop_front() {

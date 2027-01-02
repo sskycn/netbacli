@@ -8,3 +8,4 @@
 /releases/
 .netba-release.lock
 /build/
+.netba-cache/

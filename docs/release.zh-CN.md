@@ -111,6 +111,17 @@ netba release --only api,worker --project-target api=linux-armv7,linux-riscv64 -
 
 `--jobs` 覆盖 `jobs`，范围 1 到 64。默认取可用 CPU 数和 4 中的较小值，实际并发数不超过任务数。设为 1 可串行排查。并发时按任务分配 Cargo 和 Go 的并行预算。Cargo 使用 `target/netba-release/<目标>/<成员名>/` 下的独立缓存，若设置了 CARGO_TARGET_DIR 则以它代替 target。首次并行构建会填充缓存。
 
+## 复用构建产物
+
+```sh
+netba build --release --incremental --only api --test
+netba release --reuse-build --only api --release-version 2.1.0
+```
+
+示例使用同一工作区的 Release 模式和目标。若有两份配置，可在构建时加 `--build-config netba.release.json`。严格复用要求每个目标和上游都命中并通过内容校验，失败时不编译、不生成版本目录。不能同时指定 `--install` 或 `--test`。需要自动补构建时改用 `release --incremental`。
+
+发布重新读取 `include`、生成归档、`release.json` 和校验清单。版本号只影响包名时可复用原产物，注入 Go 链接参数时需匹配构建版本。了解[增量构建与项目依赖](build.zh-CN.md#增量构建与项目依赖)。
+
 ## 多项目联合发布
 
 在仓库根目录写一份 `netba.release.json`。以下示例生成两个 Go 包、一个 Rust 包、一个静态站点包和一个本机 Node 服务包。
@@ -132,8 +143,8 @@ netba release --only api,worker --project-target api=linux-armv7,linux-riscv64 -
 ```
 
 - `projects` 中的 `name` 唯一，`path` 为根目录下各自独立的相对目录。省略 `type` 时按成员目录识别。成员参数直接写在此列表中，不会读取各子目录的发布配置。各成员的构建脚本应独立，使用各自的输出目录。
-- 根配置统一指定版本、并发数和校验文件开关。原生目标优先级为命令行、成员、根配置、本机。静态站点和 Node 服务各构建一次。`--only` 只构建列出的成员，输出顺序与配置一致。顶层 `--type` 仅用于单项目。
-- `--install` 只应用到选中的 JS/TS 项目。`--test` 在本机按项目运行一次。准备阶段全部成功后才开始目标构建。某个任务失败后停止分配新任务，等待正在运行的任务退出，清理暂存区。外部工具写入的依赖、缓存和工作目录不会回滚。
+- 根配置统一指定版本、并发数和校验文件开关。原生目标优先级为命令行、成员、根配置、本机。静态站点和 Node 服务各构建一次。`--only` 会构建列出的成员及其依赖，只发布列出的成员。同层按配置顺序输出。顶层 `--type` 仅用于单项目。
+- `--install` 只应用到选中的 JS/TS 项目。`--test` 在本机按项目运行一次。每一层准备成功后才开始该层的目标构建。某个任务失败后停止分配新任务，等待正在运行的任务退出，清理暂存区。外部工具写入的依赖、缓存和工作目录不会回滚。
 - 所有成员共用一个新版本目录、一份 `release.json` 和校验清单。归档放在 `<成员名>/` 下，散文件放在 `<成员名>/<目标>/` 下。单项目多目标散文件直接按目标分目录。单项目单目标保留原有布局。联合发布的 NetbaUI 站点先由内置编译器校验，再按成员配置归档或输出到 `<成员名>/web/`。发布目录只在全部任务成功后出现。
 
 ## Node 服务

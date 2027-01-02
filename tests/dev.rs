@@ -3,6 +3,12 @@ use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
 fn run(root: &Path, args: &[&str], ok: bool) -> Value {
+    let (success, report) = invoke(root, args);
+    assert_eq!(success, ok, "{args:?} {report}");
+    report
+}
+
+fn invoke(root: &Path, args: &[&str]) -> (bool, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_netba"))
         .arg("dev")
         .arg("--json")
@@ -14,13 +20,13 @@ fn run(root: &Path, args: &[&str], ok: bool) -> Value {
         .output()
         .unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(
-        output.status.success(),
-        ok,
-        "{args:?} {text} {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_str(&text).unwrap()
+    let report = serde_json::from_str(&text).unwrap_or_else(|e| {
+        panic!(
+            "{args:?} {e} {text} {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.success(), report)
 }
 
 #[test]
@@ -367,8 +373,24 @@ fn profiles_select_and_redact_service_plans_without_docker() {
     assert_eq!(ci["projects"].as_array().unwrap().len(), 3);
     let only = run(root, &["--check", "--only", "other"], true);
     assert_eq!(only["projects"].as_array().unwrap().len(), 2);
-    let doctor = run(root, &["--doctor", "--only", "db"], false);
-    assert_eq!(doctor["projects"][0]["name"], "docker");
+    // Windows can resolve docker.exe even with an empty child PATH.
+    let (success, doctor) = invoke(root, &["--doctor", "--only", "db"]);
+    assert_eq!(doctor["success"], success);
+    let tool = &doctor["projects"][0];
+    assert_eq!(tool["name"], "docker");
+    if success {
+        assert!(
+            tool["tools"]["docker"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+        );
+    } else {
+        assert!(
+            tool["errors"][0]
+                .as_str()
+                .is_some_and(|e| e.contains("docker"))
+        );
+    }
     for flags in [
         &["--env", "unknown"][..],
         &["--env", "local", "--env", "ci"],

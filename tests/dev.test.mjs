@@ -804,7 +804,9 @@ test('real Docker MySQL and Redis start, restart and release their containers',
         assert.equal(out.status,0,out.stderr);
         return out.stdout.trim();
       };
-      const [,mysql,redis]=run('--check').projects.map(p=>p.container?.name);
+      const containers=new Map(run('--check').projects.filter(p=>p.container).map(p=>[p.name,p.container.name]));
+      const mysql=containers.get('db'),redis=containers.get('cache');
+      assert.ok(mysql && redis && mysql!==redis);
       run('-d','--no-restart');
       const ready=async count=>{
         for(let i=0;i<260;i++){

@@ -24,7 +24,7 @@ netba build --project ./api --target linux-armv7,linux-riscv64 --doctor --json
 
 `--list-targets` needs no project or compiler. It lists the [target matrix](release.md#targets-and-parallel-builds), Rust triples and Go platforms. Static sites use `web`. Both `wasm32-web` and `wasm32-wasi` produce standalone `.wasm` modules. Supply the loader and runtime separately. Android builds produce command-line binaries without APK packaging.
 
-`--doctor` uses the build's project and target selection. It probes tools once per project, with an eight-second timeout per command. Choose one of `--doctor`, `--check` and `--list-targets`. Inspection invokes local tools for versions and target information. It skips project installation, tests and compilation and never installs toolchains itself. Normal builds skip these probes.
+`--doctor` uses the build's project and target selection. It probes tools once per project, with an eight-second timeout per command. Choose one of `--doctor`, `--check` and `--list-targets`. Inspection invokes local tools for versions and target information. It skips project installation, tests and compilation and never installs toolchains itself. Local builds and round-robin dispatch skip these probes. Use [worker inspection](#ssh-workers) to check a pool.
 
 - Rust checks Cargo, rustc, the target standard library and explicitly configured linkers. For missing libraries, run the suggested `rustup target add <triple>`. A warning may ask you to verify Cargo settings and the SDK when cross-compiling without an explicit linker.
 - Go checks the platform and CGO support against the local `go tool dist list -json`. Cross builds default to CGO off except Android 386, amd64 and armv7, which require CGO and an NDK compiler. Set `go.compilers` or `CC` for CGO cross builds.
@@ -188,17 +188,46 @@ netba release --target linux-amd64 --reuse-build --release-version 2.1.0
 
 ### SSH workers
 
+This example assumes a Rust workspace where `api` depends on `tools`. Install matching Netba versions and the required toolchains on both workers. Create a writable `/srv/netba/jobs` on each host. It can be empty.
+
 ```sh
-# Add --check for an offline preview of both assignments
-netba build --target linux-amd64,linux-arm64 --jobs 2 \
-  --worker ci@amd64:/srv/store --worker ci@arm64:/srv/store --json
+# Inspect capabilities without sending sources or artifacts
+netba build --only api --doctor --json \
+  --worker ci@amd64:/srv/netba/jobs --worker ci@arm64:/srv/netba/jobs
+
+# Sync sources, match targets to workers and allow two extra remote attempts
+netba build --only api --schedule smart --sync-source --worker-retries 2 \
+  --worker ci@amd64:/srv/netba/jobs --worker ci@arm64:/srv/netba/jobs --jobs 2 --json
+
+# Require verified hits and publish only api
+netba release --only api --reuse-build --release-version 2.1.0
 ```
 
-Provision the same trusted checkout, configuration, lockfiles, dependencies, toolchains and Netba version on every worker. Make `netba` available over non-interactive SSH or set `NETBA_WORKER_BIN=/opt/netba/bin/netba`. SSH runs in batch mode with strict host key checking. Prepare credentials and known_hosts in advance. Use host aliases for custom ports. Absolute remote paths accept letters, digits, dots, underscores and hyphens within each segment.
+SSH uses batch mode and strict host key checking. Prepare credentials and known_hosts in advance. Use host aliases for custom ports. Absolute remote paths accept letters, digits, dots, underscores and hyphens within each segment. Make `netba` and the toolchains available to non-interactive SSH sessions or set `NETBA_WORKER_BIN=/opt/netba/bin/netba` on the coordinator. Upgrade both ends together for the new worker protocol.
 
-- Repeat `--worker` to assign independent tasks round-robin in plan order. Include `--worker local` to share work with the coordinator. Hits skip dispatch. `--jobs` caps concurrency. A checkout serializes jobs under its project lock. Use distinct directories for concurrency. `--install`, `--test` and tasks with `dependsOn` run on the coordinator, where upstream outputs are available.
-- Each SSH session receives a task description on stdin. The worker reconstructs the plan and checks its fingerprint before and after building. Netba does not synchronize sources or forward the coordinator environment. Pass project-relative configuration paths. Worker errors including timeouts (30 minutes) and fingerprint mismatches abort by default. Use `--worker-fallback` to retry locally. Run `--doctor` separately on each machine.
-- `build --check --json` includes `distribution` and `tasks[].worker`. In build results, `artifacts[].source` identifies `local` and `worker` builds or `cache` and `remote` hits. Only hits set `cached: true`.
+#### Source synchronization
+
+- By default workers use a provisioned checkout. Its project lock serializes jobs in that checkout. With `--sync-source`, the remote path is a staging parent. For each remote cache miss the coordinator sends files over SSH. The worker reconstructs the plan in a private directory, verifies the fingerprint before and after compilation, returns the product and cleans up. Existing checkouts stay untouched. Forced termination may leave `.netba-build-*` directories behind.
+- The fingerprint scan selects the current member, common workspace manifests, configuration, lockfiles and explicit `inputs`. Declare shared sources, additional assets and other members needed by Cargo in `inputs`. Configuration paths must be relative to the project. Prepare `Cargo.lock`, `go.sum` and other lockfiles first. Creating or changing them during compilation causes a fingerprint mismatch.
+- Send sources only to trusted hosts. The scan can include untracked files and does not use `.gitignore` to decide what to send. It skips Git metadata, caches, managed outputs and `node_modules`. Regular inputs containing links, special files or restricted paths such as `.env`, `.npmrc` and private key names block transfer. Path checks cannot identify secrets in file contents. Configure the worker environment and credentials separately.
+- `--test` and preparation steps run on the coordinator. With source sync, `--install` also runs the locked JS/TS install in the worker's temporary directory. Preinstall dependencies for existing checkouts. Node services require matching host targets and production dependencies. The request including sources and dependencies is limited to 2 GiB with up to 100,000 files per tree. Each target sends its complete inputs. Retries reuse the staged request.
+
+#### Scheduling and recovery
+
+| Option | Behavior |
+| --- | --- |
+| `--worker HOST:/path` | Repeat for multiple workers. Include `--worker local` to use the coordinator. `--jobs` limits build concurrency |
+| `--doctor --worker ...` | Report each worker's `host`, `cpus`, tool versions, target status and errors. Overall success requires at least one capable worker for each task |
+| `--schedule round-robin` | Default. Assign all tasks in plan order including downstream tasks. Skip tool probing |
+| `--schedule smart` | Probe the pool once on the first cache miss. Skip unavailable or incompatible workers. Prefer untried workers, fewer failures, successful checks and native targets. Break ties by running tasks per CPU, previous assignments and declaration order |
+| `--worker-retries N` | Allow 0 to 5 extra attempts, default 1. Probe transport failures and remote tasks have separate budgets. Rotate workers and use exponential backoff when revisiting a worker. Set 0 to disable retries |
+| `--worker-fallback` | Build once on the coordinator when no worker qualifies or attempts run out. Requires local tools |
+
+Probes run in the worker base directory. They cannot guarantee the SDK, linker, matching NetbaUI runtime or full environment. SSH timeouts are two minutes for discovery and 30 minutes for a build attempt. Compilation, fingerprint, transport and integrity failures may all trigger retries. Use idempotent build scripts. Automatic retries never repeat local builds, publication or deployment.
+
+`dependsOn` retains level ordering. Once all targets of a prerequisite succeed, the coordinator forwards verified snapshots of directly declared dependencies with the downstream job. The worker verifies file sets and digests and exposes them under `NETBA_DEPS_DIR/<member>/<target>`. This works with local hits, remote hits and fresh builds on other nodes. Workers need no direct connectivity to each other. A corrupt dependency fails that attempt. Failed tasks do not commit new products.
+
+`build --check --json` previews `distribution` and round-robin `tasks[].worker` offline. Smart assignments happen at execution. In build results `artifacts[].source` is `local`, `worker`, `cache` or `remote`. The last two set `cached: true`. `worker` records the successful remote destination. `attempts` includes local fallback and is zero for cache hits.
 
 ### CI/CD shards and assembly
 

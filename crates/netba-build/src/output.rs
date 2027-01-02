@@ -32,6 +32,9 @@ pub struct Artifact {
     pub target: String,
     pub cached: bool,
     pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    pub attempts: usize,
     pub path: String,
     pub size: u64,
 }
@@ -51,7 +54,7 @@ impl Task {
     ) -> Result<Vec<Artifact>> {
         let prefix = self.directory(profile);
         let dir = stage.join(&prefix);
-        let cached = hit.is_some_and(|h| h.source != "worker");
+        let cached = hit.is_some_and(|h| matches!(h.source, "cache" | "remote"));
         let keep = hit.is_some_and(|h| {
             self.include.is_empty()
                 && crate::checked(output, Path::new(&prefix))
@@ -62,6 +65,8 @@ impl Task {
             kind: self.kind,
             target: self.target.clone(),
             cached,
+            worker: hit.and_then(|h| h.worker.clone()),
+            attempts: hit.map_or(1, |h| h.attempts),
             source: hit.map_or("local", |h| h.source),
             path,
             size,

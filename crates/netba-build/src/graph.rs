@@ -10,6 +10,7 @@ pub(crate) fn members<'a>(
     root: &Path,
     cfg: &'a Config,
     options: &Options,
+    isolated: bool,
 ) -> Result<Vec<(PathBuf, &'a Config, usize)>> {
     if !cfg.depends_on.is_empty() {
         return Err("dependsOn is only valid on workspace members".into());
@@ -114,7 +115,7 @@ pub(crate) fn members<'a>(
     }
     // Mark the transitive closure in a single reverse traversal.
     for &(i, _) in order.iter().rev() {
-        if needed[i] {
+        if needed[i] && !isolated {
             for dep in &projects[i].depends_on {
                 needed[index[dep.as_str()]] = true;
             }

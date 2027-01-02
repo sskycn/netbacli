@@ -21,7 +21,16 @@ impl Plan {
     ) -> Result<Vec<T>> {
         let cache = Cache::open(self)?;
         let deps = stage.join("deps");
+        let fleet = crate::remote::Fleet::new(self);
         let required: BTreeSet<_> = self.tasks().iter().flat_map(|t| &t.depends_on).collect();
+        let transfer = self.distribution.workers.iter().any(|w| w != "local");
+        let local_deps = !transfer
+            || self.distribution.fallback
+            || self.distribution.workers.iter().any(|w| w == "local")
+            || self
+                .tasks()
+                .iter()
+                .any(|t| !t.depends_on.is_empty() && t.build.needs_preparation());
         let mut upstream = Upstream::new();
         let mut outputs = Vec::with_capacity(self.tasks().len());
         let mut pending = vec![];
@@ -65,7 +74,8 @@ impl Plan {
                 let run = || -> Result<_> {
                     let dir = (!task.depends_on.is_empty()).then_some(deps.as_path());
                     let mut product = cache::Product::build(
-                        self,
+                        &fleet,
+                        &upstream,
                         task,
                         cache.as_ref(),
                         sources.get(&task.name).map_or("", |v| v.as_str()),
@@ -82,16 +92,21 @@ impl Plan {
                             Files::collect(task, self.root(), &work, &built)
                         },
                     )?;
-                    if self.cache != CacheMode::Reuse && required.contains(&task.name) {
+                    if local_deps && self.cache != CacheMode::Reuse && required.contains(&task.name)
+                    {
                         product
                             .files
                             .copy_to(&deps.join(&task.name).join(&task.target))?;
                     }
+                    let parent = cache
+                        .as_ref()
+                        .filter(|_| required.contains(&task.name))
+                        .map(|cache| product.dependency(task, cache, transfer));
                     if !self.release || task.selected {
                         product.files.includes(task)?;
                     }
                     let value = consume(task, product.files, product.hit.as_ref())?;
-                    Ok((value, product.digest, product.pending))
+                    Ok((value, parent, product.pending))
                 };
                 run().map_err(|e| format!("{} [{}]: {e}", task.name, task.target).into())
             })?;
@@ -109,9 +124,12 @@ impl Plan {
                     Ok(())
                 })?;
             }
-            for (task, (value, digest, entry)) in level.iter().zip(results) {
-                if cache.is_some() && required.contains(&task.name) {
-                    upstream.entry(task.name.clone()).or_default().push(digest);
+            for (task, (value, parent, entry)) in level.iter().zip(results) {
+                if let Some(dependency) = parent {
+                    upstream
+                        .entry(task.name.clone())
+                        .or_default()
+                        .push(dependency);
                 }
                 outputs.push(value);
                 pending.extend(entry);

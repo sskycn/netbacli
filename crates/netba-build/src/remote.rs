@@ -1,10 +1,21 @@
 //! Operator-controlled destinations. Project files cannot direct network I/O.
+mod fleet;
 pub(crate) mod ssh;
 mod store;
 use crate::{CacheMode, Result, Task, component, files};
+pub(crate) use fleet::Fleet;
+pub use fleet::{WorkerReport, serve_probe};
 use serde::Serialize;
 use std::{collections::BTreeSet, path::Path};
 pub(crate) use store::Store;
+
+#[derive(Default, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Schedule {
+    #[default]
+    RoundRobin,
+    Smart,
+}
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +26,9 @@ pub struct Distribution {
     pub required: bool,
     pub workers: Vec<String>,
     pub fallback: bool,
+    pub sync_source: bool,
+    pub schedule: Schedule,
+    pub retries: Option<usize>,
     pub shard: Option<String>,
 }
 
@@ -45,6 +59,17 @@ impl Distribution {
         if self.fallback && self.workers.is_empty() {
             return Err("--worker-fallback requires --worker".into());
         }
+        if self.workers.is_empty()
+            && (self.sync_source || self.schedule == Schedule::Smart || self.retries.is_some())
+        {
+            return Err("Worker options require --worker".into());
+        }
+        if self.sync_source && !self.workers.iter().any(|w| w != "local") {
+            return Err("--sync-source requires a remote worker".into());
+        }
+        if self.retries.is_some_and(|n| n > 5) {
+            return Err("Expected 0 to 5 worker retries".into());
+        }
         if !self.workers.is_empty() {
             if mode == CacheMode::Reuse {
                 return Err("--reuse-build cannot dispatch workers".into());
@@ -64,14 +89,8 @@ impl Distribution {
             }
             shard(tasks, spec)?;
         }
-        // Dependents consume locally staged artifacts. Only independent
-        // members may cross the SSH boundary, so no source files are sent.
-        for (i, t) in tasks
-            .iter_mut()
-            .filter(|t| t.depends_on.is_empty())
-            .enumerate()
-        {
-            if !self.workers.is_empty() {
+        if self.schedule == Schedule::RoundRobin && !self.workers.is_empty() {
+            for (i, t) in tasks.iter_mut().enumerate() {
                 let worker = &self.workers[i % self.workers.len()];
                 if worker != "local" {
                     t.worker = Some(worker.clone());

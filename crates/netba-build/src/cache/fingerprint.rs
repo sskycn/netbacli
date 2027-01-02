@@ -107,7 +107,12 @@ impl Hash {
         Ok(())
     }
 
-    fn tree(&mut self, root: &Path, path: &Path, ignore: &[PathBuf]) -> Result<()> {
+    fn tree(
+        root: &Path,
+        path: &Path,
+        ignore: &[PathBuf],
+        visit: &mut impl FnMut(&str, &Path) -> Result<()>,
+    ) -> Result<()> {
         let entries = WalkDir::new(path)
             .follow_root_links(false)
             .sort_by_file_name()
@@ -142,7 +147,7 @@ impl Hash {
                 .strip_prefix(root)?
                 .to_str()
                 .ok_or("Expected UTF-8 cache input")?;
-            self.file(&name.replace('\\', "/"), e.path())?;
+            visit(&name.replace('\\', "/"), e.path())?;
         }
         Ok(())
     }
@@ -174,7 +179,7 @@ pub(super) fn digest(files: &Files, key: &str, copy: Option<&Path>) -> Result<St
     Ok(hash.finish())
 }
 
-pub(crate) type Upstream = BTreeMap<String, Vec<String>>;
+pub(crate) type Upstream = BTreeMap<String, Vec<super::Dependency>>;
 
 pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<String> {
     let mut hash = Hash::default();
@@ -196,7 +201,7 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
     for name in &task.depends_on {
         hash.field(name);
         for key in &parents[name] {
-            hash.field(key)
+            hash.field(&key.digest)
         }
     }
     let vars = [
@@ -238,6 +243,23 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
             None => hash.field([0]),
         }
     }
+    visit_inputs(plan, task, |name, path| hash.file(name, path))?;
+    if matches!(task.build.payload, Payload::Server { .. }) {
+        hash.field(digest(
+            &Files::dependencies(root, &task.root)?,
+            "node",
+            None,
+        )?);
+    }
+    Ok(hash.finish())
+}
+
+pub(crate) fn visit_inputs(
+    plan: &Plan,
+    task: &Task,
+    mut visit: impl FnMut(&str, &Path) -> Result<()>,
+) -> Result<()> {
+    let root = plan.root();
     let mut ignore = vec![plan.output.clone(), root.join("releases")];
     match &task.build.payload {
         Payload::Cargo { .. } => {
@@ -256,7 +278,7 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
         } => ignore.push(task.root.join(directory)),
         _ => {}
     }
-    hash.tree(root, &task.root, &ignore)?;
+    Hash::tree(root, &task.root, &ignore, &mut visit)?;
     if task.root != root {
         let shared: &[&str] = match task.kind {
             Kind::Rust => &[
@@ -280,22 +302,15 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
         for name in shared {
             let path = Path::new(name);
             if root.join(path).try_exists()? {
-                hash.file(name, &checked(root, path)?)?
+                visit(name, &checked(root, path)?)?
             }
         }
     }
     for input in &task.inputs {
         let path = checked(root, input)?;
-        hash.tree(root, &path, &[])?;
+        Hash::tree(root, &path, &[], &mut visit)?;
     }
-    if matches!(task.build.payload, Payload::Server { .. }) {
-        hash.field(digest(
-            &Files::dependencies(root, &task.root)?,
-            "node",
-            None,
-        )?);
-    }
-    Ok(hash.finish())
+    Ok(())
 }
 
 pub(crate) fn key(plan: &Plan, task: &Task, sources: &str) -> Result<String> {

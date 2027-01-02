@@ -32,6 +32,8 @@ fn takes_value(flag: &str) -> bool {
                 | "--remote-cache"
                 | "--cache-namespace"
                 | "--worker"
+                | "--schedule"
+                | "--worker-retries"
                 | "--shard"
                 | "--project-target"
                 | "--target"

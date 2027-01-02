@@ -24,7 +24,7 @@ netba build --project ./api --target linux-armv7,linux-riscv64 --doctor --json
 
 `--list-targets` 无需项目或编译器，列出支持的[目标矩阵](release.zh-CN.md#多平台和并行构建)、Rust 三元组和 Go 平台。列表中的 `web` 用于静态站点，`wasm32-web` 和 `wasm32-wasi` 生成独立的 `.wasm` 文件，加载器和运行时需自行准备。Android 目标生成命令行程序，不包含 APK。
 
-`--doctor` 使用与构建相同的成员和目标选择规则，按项目探测一次工具链，单次调用限时 8 秒。它与 `--check`、`--list-targets` 互斥。它会调用本机工具读取版本与目标信息，不执行项目安装、测试和构建步骤，不自动安装工具链。普通构建不额外执行这些探测。
+`--doctor` 使用与构建相同的成员和目标选择规则，按项目探测一次工具链，单次调用限时 8 秒。它与 `--check`、`--list-targets` 互斥。它会调用本机工具读取版本与目标信息，不执行项目安装、测试和构建步骤，不自动安装工具链。本机构建与轮询调度跳过这些探测。可用[构建节点检测](#ssh-构建节点)检查多个节点。
 
 - Rust 检查 Cargo、rustc、目标标准库和显式指定的链接器。缺少标准库时按提示运行 `rustup target add <三元组>`。交叉目标缺少显式链接器时可能提示核实 Cargo 配置及 SDK。
 - Go 根据本地 `go tool dist list -json` 检查系统、架构及 CGO 支持。跨平台默认关闭 CGO，Android 的 386、amd64 和 armv7 需要启用 CGO 并配置 NDK 编译器。交叉编译启用 CGO 时请设置 `go.compilers` 或 `CC`。
@@ -188,17 +188,46 @@ netba release --target linux-amd64 --reuse-build --release-version 2.1.0
 
 ### SSH 构建节点
 
+下面的 Rust 工作区包含 `api` 及其上游 `tools`。两台构建机已经安装相同版本的 Netba 和相应工具链。`/srv/netba/jobs` 是各机预先创建的可写目录，可以为空。
+
 ```sh
-# 按计划顺序分配两个目标。先加 --check 查看分配，不联网
-netba build --target linux-amd64,linux-arm64 --jobs 2 \
-  --worker ci@amd64:/srv/store --worker ci@arm64:/srv/store --json
+# 探测能力，不传源码或产物
+netba build --only api --doctor --json \
+  --worker ci@amd64:/srv/netba/jobs --worker ci@arm64:/srv/netba/jobs
+
+# 自动同步源码，按能力选节点，远程失败最多额外尝试两次
+netba build --only api --schedule smart --sync-source --worker-retries 2 \
+  --worker ci@amd64:/srv/netba/jobs --worker ci@arm64:/srv/netba/jobs --jobs 2 --json
+
+# 严格复用，发布包只含 api
+netba release --only api --reuse-build --release-version 2.1.0
 ```
 
-在各节点预先检出同一份可信源码和配置，准备锁文件、依赖、工具链及相同版本的 `netba`。命令需在非交互式 SSH 中可用，或设置 `NETBA_WORKER_BIN=/opt/netba/bin/netba`。SSH 使用批处理和严格主机密钥检查。提前配置密钥和 known_hosts，可用 SSH 别名指定端口。远端绝对路径的各段只允许字母、数字、点、短横线和下划线。
+SSH 使用非交互模式和严格主机密钥检查。提前配置密钥及 known_hosts，可用 SSH 别名指定端口。远端绝对路径的各段只允许字母、数字、点、短横线和下划线。非交互式 SSH 需要能找到 `netba` 及构建工具，也可在调度机设置 `NETBA_WORKER_BIN=/opt/netba/bin/netba`。调度机和节点请同时升级，节点协议已更新。
 
-- 可重复指定 `--worker`，用 `--worker local` 让本机参与轮询。按独立任务的计划顺序分配，缓存命中不发请求。`--jobs` 限制并发，同一检出目录会串行加锁。需要并行时请使用独立目录。`--install` 和 `--test` 在调度机运行。带 `dependsOn` 的任务留在调度机消费上游产物。
-- 通过 SSH 标准输入提交任务描述，节点重新生成计划并在编译前后核对指纹。不会同步源码或复制调度机的环境。配置文件参数需为项目内相对路径。超时（30 分钟）、指纹不符、构建或传输失败默认终止，`--worker-fallback` 允许在本机重试。`--doctor` 只检查本机，请在节点上单独检查。
-- `build --check --json` 中的 `distribution` 和 `tasks[].worker` 展示策略及节点分配。`artifacts[].source` 为 `local`（本机构建）、`worker`（节点构建）、`cache`（本地命中）或 `remote`（远程命中）。仅两种命中标记 `cached: true`。
+#### 源码同步
+
+- 默认使用远端已有检出，多个任务共用检出时按项目锁串行执行。加 `--sync-source` 后，远端路径用作临时目录的父目录。每个未命中缓存的远程任务通过 SSH 传入文件，在独立目录重新生成计划、核对构建前后指纹、返回产物并清理临时目录。不会覆盖已有检出。强制中断后可能需要清理遗留的 `.netba-build-*` 目录。
+- 同步使用构建输入的扫描规则，包括当前成员、工作区公共清单、配置、锁文件和显式 `inputs`。请将共享源码、额外资源以及 Cargo 工作区所需的其他成员加入 `inputs`。配置文件参数须为项目内相对路径。准备好 `Cargo.lock`、`go.sum` 等锁文件，编译期间生成或修改锁文件会导致节点指纹不匹配。
+- 只向可信节点同步。扫描可能包含未跟踪文件，`.gitignore` 不控制传输范围。排除 Git 元数据、构建缓存、受管输出和 `node_modules`。普通输入遇到链接、特殊文件、`.env`、`.npmrc`、私钥等受限路径会拒绝传输。路径检查无法识别文件内容中的秘密。调度机不转发自身环境，需独立配置节点环境和凭据。
+- `--test` 和构建准备步骤仍在调度机执行。同步 JS/TS 时，`--install` 还会在节点的临时目录执行锁定安装。已有检出模式需要自行准备节点依赖。Node 服务要求匹配主机目标和生产依赖。单个任务请求含源码和全部依赖最多 2 GiB，每组文件最多 10 万个。每个目标发送一次完整输入，同一任务重试复用暂存请求。
+
+#### 节点选择与失败处理
+
+| 选项 | 行为 |
+| --- | --- |
+| `--worker HOST:/path` | 可重复指定。加 `--worker local` 让本机参与，`--jobs` 控制构建并发 |
+| `--doctor --worker ...` | 返回各节点的 `host`、`cpus`、工具版本、目标状态和错误。所有任务各自至少有一个可用节点时整体成功 |
+| `--schedule round-robin` | 默认按计划顺序轮询所有任务，包括下游。跳过能力探测 |
+| `--schedule smart` | 首次缓存未命中时按节点探测一次，跳过不可用节点和不支持的目标。优先选择未尝试、失败少、检查通过、原生匹配的节点，再比较在途任务与 CPU 数的比值、已分配次数和声明顺序 |
+| `--worker-retries N` | 允许 0 至 5 次额外尝试，默认 1。探测通信失败与远程任务失败分别计数。优先换节点，再次使用同一节点时指数退避。0 关闭自动重试 |
+| `--worker-fallback` | 没有可用节点或远程尝试耗尽时在本机执行一次，需具备本地工具链 |
+
+探测在节点基目录运行，不安装依赖，也不保证 SDK、链接器、NetbaUI 配套运行库和环境变量完全匹配。每次探测 SSH 限时 2 分钟，远程构建限时 30 分钟。编译失败、指纹不匹配、传输或校验错误均可能触发重试。构建脚本可能多次运行，应避免不可重复的外部操作。自动重试不重复执行本机构建、发布或部署。
+
+`dependsOn` 继续按层编排。同一上游的全部目标成功后，调度机从已验证快照中取出下游直接声明的依赖，随任务发送到目标节点。节点重新验证文件集和摘要，按 `NETBA_DEPS_DIR/<成员>/<目标>` 提供给脚本。上游来自本地缓存、远程缓存或其他节点时行为一致。节点之间无需 SSH 互访。依赖损坏时中止该次尝试，失败的任务不会提交新产物。
+
+`build --check --json` 离线展示 `distribution` 和轮询计划中的 `tasks[].worker`。智能模式在执行时选择节点。构建结果的 `artifacts[].source` 为 `local`、`worker`、`cache` 或 `remote`，后两项标记 `cached: true`。`worker` 字段记录最终成功的远端，`attempts` 包括本地回退，缓存命中为 0。
 
 ### CI/CD 分片与汇总
 

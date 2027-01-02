@@ -22,8 +22,11 @@ Release trusted projects for one or more targets.
   --cache-namespace NAME   Isolate products by project and toolchain
   --cache-read-only        Download only
   --cache-required         Fail on cache transport or integrity errors
-  --worker HOST:/project   Dispatch independent targets (repeatable, or local)
-  --worker-fallback        Retry a failed worker task locally
+  --worker HOST:/project   Dispatch tasks (repeatable, or local)
+  --sync-source            Send task sources to an isolated worker directory
+  --schedule MODE          round-robin (default) or smart toolchain selection
+  --worker-retries N       Extra remote attempts (0-5, default 1)
+  --worker-fallback        Build locally after remote attempts fail
   --incremental            Reuse verified outputs and cache fresh builds
   --reuse-build            Require verified cache hits for every task
   --rebuild | --no-cache   Refresh or disable the shared build cache

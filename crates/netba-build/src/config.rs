@@ -111,7 +111,7 @@ pub(crate) struct Node {
 }
 
 impl Config {
-    pub fn read(root: &Path, file: Option<&Path>, release: bool) -> Result<Self> {
+    pub(crate) fn default_file(root: &Path, release: bool) -> Result<&'static Path> {
         // Read exactly one file. A dedicated release config retains precedence
         // for release, while builds prefer the shared project description.
         let default = if (release && root.join("netba.release.json").try_exists()?)
@@ -121,7 +121,13 @@ impl Config {
         } else {
             "netba.json"
         };
-        let path = root.join(file.unwrap_or(Path::new(default)));
+        Ok(Path::new(default))
+    }
+    pub fn read(root: &Path, file: Option<&Path>, release: bool) -> Result<Self> {
+        let path = root.join(match file {
+            Some(file) => file,
+            None => Self::default_file(root, release)?,
+        });
         if file.is_none() && !path.try_exists()? {
             return Ok(Self::default());
         }

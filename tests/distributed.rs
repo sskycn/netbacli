@@ -220,7 +220,7 @@ fn sharding_retains_all_upstream_targets_and_check_is_offline() {
         assert_eq!(tasks[1]["selected"], false);
         assert_eq!(tasks[2]["target"], target);
         assert_eq!(tasks[2]["selected"], true);
-        assert!(tasks[2]["worker"].is_null());
+        assert_eq!(tasks[2]["worker"], "user@worker:/repo");
     }
     for bad in [
         ["--shard", "0/2"],

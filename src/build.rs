@@ -27,8 +27,11 @@ Build trusted Rust, Go, JS, TS and NetbaUI projects.
   --cache-namespace NAME   Isolate products by project and toolchain
   --cache-read-only        Download only
   --cache-required         Fail on cache transport or integrity errors
-  --worker HOST:/project   Dispatch independent targets (repeatable, or local)
-  --worker-fallback        Retry a failed worker task locally
+  --worker HOST:/project   Dispatch tasks (repeatable, or local)
+  --sync-source            Send task sources to an isolated worker directory
+  --schedule MODE          round-robin (default) or smart toolchain selection
+  --worker-retries N       Extra remote attempts (0-5, default 1)
+  --worker-fallback        Build locally after remote attempts fail
   --shard I/N              Build one CI partition (1-based) with dependencies
   --incremental            Reuse verified outputs and cache fresh builds
   --rebuild                Refresh cache entries without reading them
@@ -81,6 +84,9 @@ pub(crate) fn parse(
                 | "--cache-required"
                 | "--worker"
                 | "--worker-fallback"
+                | "--sync-source"
+                | "--schedule"
+                | "--worker-retries"
                 | "--incremental"
                 | "--no-cache"
                 | "--rebuild"
@@ -127,6 +133,17 @@ pub(crate) fn parse(
             "--remote-cache" => request.distribution.remote_cache = Some(value()?),
             "--cache-namespace" => request.distribution.namespace = Some(value()?),
             "--worker" => request.distribution.workers.push(value()?),
+            "--schedule" => {
+                request.distribution.schedule = serde_json::from_value(value()?.into())
+                    .map_err(|_| "Expected --schedule smart or round-robin")?
+            }
+            "--worker-retries" => {
+                request.distribution.retries = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "Expected 0 to 5 worker retries")?,
+                )
+            }
             "--shard" => request.distribution.shard = Some(value()?),
             "--project" => request.project = Some(value()?.into()),
             "--jobs" => {
@@ -179,6 +196,7 @@ pub(crate) fn parse(
             "--release" => request.profile = Some(Profile::Release),
             "--cache-read-only" => request.distribution.read_only = true,
             "--cache-required" => request.distribution.required = true,
+            "--sync-source" => request.distribution.sync_source = true,
             "--worker-fallback" => request.distribution.fallback = true,
             "--incremental" => request.cache = Some(CacheMode::Incremental),
             "--no-cache" => request.cache = Some(CacheMode::Off),
@@ -287,6 +305,11 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if args == ["build", "--worker-probe"] {
+        netba_build::serve_probe(netbaui_compiler::UI_VERSION)
+            .map_err(|e| format!("NB5001 {e}"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if args == ["build", "--worker-stdio"] {
         netba_build::serve_worker(|root, out, profile| {
             let mut opts = ProjectOptions {
@@ -365,6 +388,25 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         apply_profile(&mut opts, plan.profile);
         opts
     };
+    if mode == Mode::Doctor && !plan.distribution.workers.is_empty() {
+        let report = plan.worker_report().map_err(|e| format!("NB5001 {e}"))?;
+        if flags.json {
+            outln!(
+                "{}",
+                serde_json::to_string(&report).map_err(|e| e.to_string())?
+            );
+        } else {
+            outln!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        }
+        return Ok(if report.success {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     if mode == Mode::Doctor {
         let report = plan
             .doctor(|root| {

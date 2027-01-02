@@ -32,6 +32,8 @@ pub struct Plan {
     #[serde(skip)]
     pub(crate) release: bool,
     #[serde(skip)]
+    pub(crate) install: bool,
+    #[serde(skip)]
     pub custom_output: bool,
     pub cache: CacheMode,
     pub distribution: crate::Distribution,
@@ -146,6 +148,7 @@ fn expand(
     options: &Options,
     profile: Profile,
     release: bool,
+    isolated: bool,
 ) -> Result<(Vec<Task>, Option<String>)> {
     let workspace = cfg.projects.is_some();
     let mut tasks = vec![];
@@ -153,7 +156,7 @@ fn expand(
     let mut has_node = false;
     let mut has_native = false;
     let mut scoped = options.project_targets.keys().collect::<BTreeSet<_>>();
-    for (dir, member, level) in crate::graph::members(root, cfg, options)? {
+    for (dir, member, level) in crate::graph::members(root, cfg, options, isolated)? {
         let kind = match options.kind.or(member.kind) {
             Some(k) => k,
             None => config::detect(&dir)?,
@@ -346,13 +349,22 @@ fn managed_output(output: PathBuf) -> Result<PathBuf> {
 }
 
 pub fn plan(options: Options) -> Result<Plan> {
-    create(options, false, false)
+    create(options, false, None)
 }
 pub fn release_plan(options: Options) -> Result<Plan> {
-    create(options, true, false)
+    create(options, true, None)
 }
 
-pub(crate) fn create(mut options: Options, release: bool, cross_go: bool) -> Result<Plan> {
+/// A dispatched task consumes staged dependencies instead of expanding them.
+pub(crate) struct WorkerContext {
+    pub cross_go: bool,
+}
+
+pub(crate) fn create(
+    mut options: Options,
+    release: bool,
+    worker: Option<WorkerContext>,
+) -> Result<Plan> {
     let root = options
         .project
         .as_deref()
@@ -410,7 +422,8 @@ pub(crate) fn create(mut options: Options, release: bool, cross_go: bool) -> Res
     if !(1..=64).contains(&jobs) {
         return Err("Expected 1 to 64 jobs".into());
     }
-    let (mut tasks, package_version) = expand(&root, &cfg, &options, profile, release)?;
+    let (mut tasks, package_version) =
+        expand(&root, &cfg, &options, profile, release, worker.is_some())?;
     options
         .distribution
         .configure(&root, &mut tasks, cache, release, options.config.as_deref())?;
@@ -461,7 +474,7 @@ pub(crate) fn create(mut options: Options, release: bool, cross_go: bool) -> Res
             .map_err(|e| format!("{} [{}]: {e}", task.name, task.target))?;
         // A cross build on the coordinator may be native on the worker.
         // Preserve the coordinator's default without overriding explicit CGO.
-        if cross_go && task.kind == Kind::Go {
+        if worker.as_ref().is_some_and(|w| w.cross_go) && task.kind == Kind::Go {
             task.build
                 .steps
                 .last_mut()
@@ -499,6 +512,7 @@ pub(crate) fn create(mut options: Options, release: bool, cross_go: bool) -> Res
         config: options.config,
         profile,
         custom_output,
+        install: options.install,
         release,
         version,
         commit,

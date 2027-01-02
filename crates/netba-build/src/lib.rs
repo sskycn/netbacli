@@ -21,7 +21,7 @@ pub use files::{Files, checked};
 pub use install::install_new;
 pub use output::{Artifact, BuildReport};
 pub use plan::{Plan, Task, plan, release_plan};
-pub use remote::Distribution;
+pub use remote::{Distribution, Schedule, WorkerReport, serve_probe};
 use std::path::PathBuf;
 pub use target::{TARGETS, Target, host};
 pub use worker::serve_worker;

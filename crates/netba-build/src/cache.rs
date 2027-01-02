@@ -1,9 +1,11 @@
 //! Verified, content-addressed snapshots. Never hard-link mutable outputs to
 //! cached files. Use the project lock and same-filesystem directory moves.
+mod dependency;
 mod fingerprint;
+use dependency::Dependency;
 pub(crate) mod wire;
 use crate::{Files, Kind, Plan, Result, Task, install_new, providers::Payload};
-pub(crate) use fingerprint::{Upstream, key, sources};
+pub(crate) use fingerprint::{Upstream, key, sources, visit_inputs};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -30,6 +32,8 @@ struct Index {
 
 /// Proof of a verified hit, used to avoid replacing identical managed outputs.
 pub struct Hit {
+    pub(crate) worker: Option<String>,
+    pub(crate) attempts: usize,
     pub(crate) source: &'static str,
     digest: String,
     key: String,
@@ -65,7 +69,8 @@ pub(crate) struct Product {
 
 impl Product {
     pub(crate) fn build(
-        plan: &Plan,
+        fleet: &crate::remote::Fleet<'_>,
+        upstream: &Upstream,
         task: &Task,
         cache: Option<&Cache>,
         inputs: &str,
@@ -79,6 +84,7 @@ impl Product {
                 digest: String::new(),
             });
         };
+        let plan = fleet.plan;
         let before = key(plan, task, inputs)?;
         if let Some((files, hit)) = cache.local(task, &before)? {
             return Ok(Self {
@@ -103,26 +109,35 @@ impl Product {
         if cache.mode == CacheMode::Reuse {
             return Err("No matching cached build. Run netba build --incremental first".into());
         }
-        if let Some(worker) = &task.worker {
-            let result = crate::worker::request(plan, task, worker, &before)
-                .and_then(|data| cache.receive(task, &before, data, "worker"));
-            match result {
-                Err(e) if plan.distribution.fallback => eprintln!(
-                    "Worker failed, building {} [{}] locally: {e}",
-                    task.name, task.target
-                ),
-                other => return other,
-            }
-        }
-        let files = compile()?;
-        let after = key(plan, task, inputs)?;
-        let (entry, digest) = cache.stage(&files, &after)?;
-        Ok(Self {
-            files,
-            digest,
-            hit: None,
-            pending: Some(entry),
-        })
+        let local = |attempts| {
+            let files = compile()?;
+            let after = key(plan, task, inputs)?;
+            let (entry, digest) = cache.stage(&files, &after)?;
+            Ok(Self {
+                files,
+                hit: (attempts > 1).then(|| Hit {
+                    source: "local",
+                    worker: None,
+                    attempts,
+                    digest: digest.clone(),
+                    key: after,
+                }),
+                digest,
+                pending: Some(entry),
+            })
+        };
+        fleet.dispatch(
+            task,
+            local,
+            || crate::worker::request(plan, task, &before, upstream),
+            |worker, attempts, data| {
+                let mut product = cache.receive(task, &before, data, "worker")?;
+                let hit = product.hit.as_mut().unwrap();
+                hit.worker = Some(worker.into());
+                hit.attempts = attempts;
+                Ok(product)
+            },
+        )
     }
 }
 
@@ -205,6 +220,8 @@ impl Cache {
                     return Ok(Some((
                         files,
                         Hit {
+                            worker: None,
+                            attempts: 0,
                             source: "cache",
                             key: key.to_owned(),
                             digest,
@@ -230,6 +247,8 @@ impl Cache {
         let (mut entry, files, digest) = wire::decode(data, &self.base, key, task)?;
         entry.upload = source == "worker";
         let hit = Hit {
+            worker: None,
+            attempts: 0,
             source,
             key: key.into(),
             digest: digest.clone(),
@@ -268,7 +287,7 @@ impl Cache {
             let send = || -> Result<()> {
                 let mut data = tempfile::tempfile()?;
                 e.encode(&mut data)?;
-                store.put(e.dest.file_name().unwrap().to_str().unwrap(), data)
+                store.put(e.key(), data)
             };
             match send() {
                 Err(e) if !self.required => {
@@ -310,6 +329,9 @@ impl Cache {
 }
 
 impl Pending {
+    fn key(&self) -> &str {
+        self.dest.file_name().unwrap().to_str().unwrap()
+    }
     pub(crate) fn commit(self) -> Result<()> {
         let previous = if directory(&self.dest)? {
             let backup = tempfile::tempdir_in(self.dest.parent().unwrap())?;
@@ -337,9 +359,20 @@ fn read(entry: &Path, task: &Task, key: &str) -> Result<(Files, String)> {
     verify(&data, task, key, serde_json::from_slice(&fs::read(index)?)?)
 }
 
-fn verify(data: &Path, task: &Task, key: &str, mut index: Index) -> Result<(Files, String)> {
+fn verify(data: &Path, task: &Task, key: &str, index: Index) -> Result<(Files, String)> {
+    if matches!(task.kind, Kind::Go | Kind::Rust) == index.binaries.is_empty() {
+        return Err("Cache checksum or file set mismatch".into());
+    }
+    verify_files(
+        data,
+        matches!(task.build.payload, Payload::Server { .. }),
+        key,
+        index,
+    )
+}
+
+fn verify_files(data: &Path, server: bool, key: &str, mut index: Index) -> Result<(Files, String)> {
     let mut files = Files::default();
-    let server = matches!(task.build.payload, Payload::Server { .. });
     // Discover real names on disk. Manifest strings are never opened as paths.
     for file in WalkDir::new(data).min_depth(1).follow_root_links(false) {
         let file = file?;
@@ -357,7 +390,6 @@ fn verify(data: &Path, task: &Task, key: &str, mut index: Index) -> Result<(File
     }
     if files.entries.is_empty()
         || !index.binaries.is_empty()
-        || matches!(task.kind, Kind::Go | Kind::Rust) == files.binaries.is_empty()
         || fingerprint::digest(&files, key, None)? != index.digest
     {
         return Err("Cache checksum or file set mismatch".into());

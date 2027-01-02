@@ -29,7 +29,7 @@ netba package release-v1
 
 ## 多语言构建
 
-在项目根目录执行 `netba build`。原生项目默认构建本机 Release，使用 `--debug` 切换到调试模式。支持 Rust、Go、JS、TS 和 NetbaUI。详见[构建配置、目标和工作区](docs/build.zh-CN.md)、[远程缓存、SSH 节点与 CI 分片](docs/build.zh-CN.md#远程缓存与分布式构建)。
+在项目根目录执行 `netba build`。原生项目默认构建本机 Release，使用 `--debug` 切换到调试模式。支持 Rust、Go、JS、TS 和 NetbaUI。详见[构建配置、目标和工作区](docs/build.zh-CN.md)、[远程缓存、源码同步、智能调度与 CI 分片](docs/build.zh-CN.md#远程缓存与分布式构建)。
 
 ```sh
 netba build --list-targets --type go

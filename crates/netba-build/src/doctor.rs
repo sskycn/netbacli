@@ -1,5 +1,4 @@
-//! Explicit, project-local probes. Planning and normal builds never pay for
-//! these subprocesses. Probes do not run build scripts or install toolchains.
+//! Local and worker toolchain inspection. Never execute project scripts.
 use crate::{Kind, Plan, Result, Task, providers::Payload, scheduler, target};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,14 +11,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Report {
     pub host: String,
+    pub cpus: usize,
     pub success: bool,
     pub projects: Vec<Project>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
     #[serde(rename = "type")]
@@ -29,10 +29,10 @@ pub struct Project {
     pub errors: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Check {
     pub target: String,
-    pub status: &'static str,
+    pub status: String,
     pub detail: String,
 }
 
@@ -136,16 +136,16 @@ impl Project {
         }
     }
 
-    fn check(&mut self, task: &Task, status: &'static str, detail: impl Into<String>) {
+    fn check(&mut self, task: &Spec, status: &'static str, detail: impl Into<String>) {
         self.targets.push(Check {
             target: task.target.clone(),
-            status,
+            status: status.into(),
             detail: detail.into(),
         });
     }
 
-    fn check_program(&mut self, task: &Task, program: &str, detail: String) {
-        if installed(&task.root, program) {
+    fn check_program(&mut self, root: &Path, task: &Spec, program: &str, detail: String) {
+        if installed(root, program) {
             self.check(task, "ok", detail);
         } else {
             self.check(
@@ -156,8 +156,7 @@ impl Project {
         }
     }
 
-    fn rust(&mut self, tasks: &[Task]) -> Result<()> {
-        let root = &tasks[0].root;
+    fn rust(&mut self, root: &Path, tasks: &[Spec]) -> Result<()> {
         self.version(root, "cargo", &["--version"]);
         let compiler = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
         let Some(version) = self.version(root, &compiler, &["-vV"]) else {
@@ -200,9 +199,8 @@ impl Project {
                 continue;
             }
             let key = target::linker_key(triple);
-            let step = task.build.steps.last().unwrap();
-            if let Some(linker) = step.env.get(&key).cloned().or_else(|| env::var(&key).ok()) {
-                self.check_program(task, &linker, format!("{triple}, {key}={linker}"));
+            if let Some(linker) = task.tool.clone().or_else(|| env::var(&key).ok()) {
+                self.check_program(root, task, &linker, format!("{triple}, {key}={linker}"));
             } else if triple != host && !triple.starts_with("wasm32-") {
                 self.check(
                     task,
@@ -216,7 +214,7 @@ impl Project {
         Ok(())
     }
 
-    fn go(&mut self, tasks: &[Task]) -> Result<()> {
+    fn go(&mut self, root: &Path, tasks: &[Spec]) -> Result<()> {
         #[derive(Deserialize)]
         struct Platform {
             #[serde(rename = "GOOS")]
@@ -226,16 +224,14 @@ impl Project {
             #[serde(rename = "CgoSupported")]
             cgo: bool,
         }
-        let root = &tasks[0].root;
         if self.version(root, "go", &["version"]).is_none() {
             return Ok(());
         }
         let platforms: Vec<Platform> =
             serde_json::from_str(&probe(root, "go", &["tool", "dist", "list", "-json"])?)?;
         for task in tasks {
-            let vars = &task.build.steps.last().unwrap().env;
-            let (os, arch) = (&vars["GOOS"], &vars["GOARCH"]);
-            let Some(platform) = platforms.iter().find(|p| p.os == *os && p.arch == *arch) else {
+            let (os, arch, arm) = target::go_target(&task.target)?;
+            let Some(platform) = platforms.iter().find(|p| p.os == os && p.arch == arch) else {
                 self.check(
                     task,
                     "error",
@@ -244,11 +240,11 @@ impl Project {
                 continue;
             };
             let mut detail = format!("{os}/{arch}");
-            if let Some(arm) = vars.get("GOARM") {
+            if let Some(arm) = arm {
                 detail.push_str(&format!(" GOARM={arm}"));
             }
-            let cgo = match vars.get("CGO_ENABLED") {
-                Some(v) => v == "1",
+            let cgo = match task.cgo {
+                Some(v) => v,
                 None => probe(root, "go", &["env", "CGO_ENABLED"])? == "1",
             };
             if !cgo {
@@ -259,7 +255,7 @@ impl Project {
                 self.check(task, "error", format!("{detail} does not support CGO"));
                 continue;
             }
-            let cc = match vars.get("CC").cloned().or_else(|| env::var("CC").ok()) {
+            let cc = match task.tool.clone().or_else(|| env::var("CC").ok()) {
                 Some(tool) => tool,
                 None if task.target == target::host() => probe(root, "go", &["env", "CC"])?,
                 None => {
@@ -271,62 +267,147 @@ impl Project {
                     continue;
                 }
             };
-            self.check_program(task, &cc, format!("{detail} CGO_ENABLED=1 CC={cc}"));
+            self.check_program(root, task, &cc, format!("{detail} CGO_ENABLED=1 CC={cc}"));
         }
         Ok(())
+    }
+}
+
+// Send only tool requirements. No source, build commands or user environment.
+#[derive(Serialize, Deserialize)]
+struct Spec {
+    target: String,
+    tool: Option<String>,
+    cgo: Option<bool>,
+    coordinator: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Need {
+    name: String,
+    kind: Kind,
+    server: bool,
+    manager: Option<String>,
+    targets: Vec<Spec>,
+}
+
+impl Need {
+    pub fn from_tasks(tasks: &[Task]) -> Self {
+        let t = &tasks[0];
+        let manager = matches!(t.kind, Kind::Js | Kind::Ts)
+            .then(|| t.build.steps.first().map(|s| s.program.clone()))
+            .flatten();
+        Self {
+            name: t.name.clone(),
+            kind: t.kind,
+            server: matches!(t.build.payload, Payload::Server { .. }),
+            manager,
+            targets: tasks
+                .iter()
+                .map(|task| {
+                    let env = task.build.steps.last().map(|s| &s.env);
+                    let tool = env.and_then(|vars| match task.kind {
+                        Kind::Rust => vars
+                            .iter()
+                            .find(|(k, _)| k.ends_with("_LINKER"))
+                            .map(|(_, v)| v.clone()),
+                        Kind::Go => vars.get("CC").cloned(),
+                        _ => None,
+                    });
+                    Spec {
+                        target: task.target.clone(),
+                        tool,
+                        coordinator: target::host(),
+                        cgo: env.and_then(|e| e.get("CGO_ENABLED")).map(|s| s == "1"),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    pub fn inspect(
+        &self,
+        root: &Path,
+        worker: bool,
+        ui: impl FnOnce(&Path) -> Result<String>,
+    ) -> Project {
+        let mut project = Project {
+            name: self.name.clone(),
+            kind: self.kind,
+            tools: BTreeMap::new(),
+            targets: vec![],
+            errors: vec![],
+        };
+        let result = match self.kind {
+            Kind::Rust => project.rust(root, &self.targets),
+            Kind::Go => project.go(root, &self.targets),
+            Kind::Js | Kind::Ts => {
+                let manager = self.manager.as_deref();
+                if manager != Some("bun") || self.server {
+                    project.version(root, "node", &["--version"]);
+                }
+                match manager {
+                    Some(m @ ("bun" | "npm" | "pnpm" | "yarn")) => {
+                        project.version(root, m, &["--version"]);
+                        Ok(())
+                    }
+                    None => Ok(()),
+                    _ => Err("Invalid package manager".into()),
+                }
+            }
+            Kind::Netbaui => ui(root).map(|v| {
+                project.tools.insert("netbaui".into(), v);
+            }),
+            Kind::Workspace => Err("Expected a project type".into()),
+        };
+        if let Err(e) = result {
+            project.errors.push(e.to_string())
+        }
+        for task in &self.targets[project.targets.len()..] {
+            if project.errors.is_empty() {
+                project.check(task, "ok", "Runtime available")
+            } else {
+                project.check(task, "error", "Toolchain unavailable")
+            }
+        }
+        for (task, check) in self.targets.iter().zip(&mut project.targets) {
+            if worker
+                && task.coordinator != target::host()
+                && (self.server || self.kind == Kind::Go && task.cgo != Some(false))
+                && check.status != "error"
+            {
+                check.status = "error".into();
+                check.detail = "Build requires matching host ABI".into();
+            }
+        }
+        project
+    }
+}
+
+impl Report {
+    pub(crate) fn new(projects: Vec<Project>) -> Self {
+        let success = projects
+            .iter()
+            .all(|p| p.errors.is_empty() && p.targets.iter().all(|t| t.status != "error"));
+        Self {
+            host: target::host(),
+            cpus: std::thread::available_parallelism().map_or(1, usize::from),
+            success,
+            projects,
+        }
     }
 }
 
 impl Plan {
     pub fn doctor(&self, ui: impl Fn(&Path) -> Result<String> + Sync) -> Result<Report> {
         let groups = self.projects();
-        let projects = scheduler::parallel(self.jobs, groups.len(), |i| {
-            let tasks = groups[i];
-            let t = &tasks[0];
-            let mut project = Project {
-                name: t.name.clone(),
-                kind: t.kind,
-                tools: BTreeMap::new(),
-                targets: vec![],
-                errors: vec![],
-            };
-            let result = match t.kind {
-                Kind::Rust => project.rust(tasks),
-                Kind::Go => project.go(tasks),
-                Kind::Js | Kind::Ts => {
-                    let manager = t.build.steps.first().map(|s| s.program.as_str());
-                    if manager != Some("bun") || matches!(t.build.payload, Payload::Server { .. }) {
-                        project.version(&t.root, "node", &["--version"]);
-                    }
-                    if let Some(manager) = manager {
-                        project.version(&t.root, manager, &["--version"]);
-                    }
-                    Ok(())
-                }
-                Kind::Netbaui => ui(&t.root).map(|v| {
-                    project.tools.insert("netbaui".into(), v);
-                }),
-                Kind::Workspace => unreachable!(),
-            };
-            if let Err(e) = result {
-                project.errors.push(e.to_string())
-            }
-            for task in &tasks[project.targets.len()..] {
-                if project.errors.is_empty() {
-                    project.check(task, "ok", "Runtime available")
-                } else {
-                    project.check(task, "error", "Toolchain unavailable")
-                }
-            }
-            Ok(project)
-        })?;
-        let success = projects
-            .iter()
-            .all(|p| p.errors.is_empty() && p.targets.iter().all(|t| t.status != "error"));
-        Ok(Report {
-            host: target::host(),
-            success,
-            projects,
-        })
+        Ok(Report::new(scheduler::parallel(
+            self.jobs,
+            groups.len(),
+            |i| {
+                let tasks = groups[i];
+                Ok(Need::from_tasks(tasks).inspect(&tasks[0].root, false, &ui))
+            },
+        )?))
     }
 }

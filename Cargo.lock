@@ -1039,7 +1039,6 @@ name = "netba-build"
 version = "0.1.0"
 dependencies = [
  "netba-lock",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1048,7 +1047,6 @@ dependencies = [
  "ureq",
  "url",
  "walkdir",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1137,7 +1135,9 @@ name = "netba-lock"
 version = "0.1.0"
 dependencies = [
  "rustix",
+ "tempfile",
  "winapi-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

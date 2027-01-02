@@ -29,6 +29,10 @@ pub struct Release {
 }
 
 impl Plan {
+    pub fn with_ui_fingerprint(self, fingerprint: &'static str) -> Self {
+        Self(self.0.with_ui_fingerprint(fingerprint))
+    }
+
     pub fn build_plan(&self) -> &netba_build::Plan {
         &self.0
     }

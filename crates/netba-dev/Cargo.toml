@@ -19,7 +19,7 @@ walkdir = "2"
 globset = { version = "0.4", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["signal"] }
+nix = { version = "0.32", features = ["signal", "poll"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }

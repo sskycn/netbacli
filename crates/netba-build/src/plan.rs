@@ -28,6 +28,8 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 #[derive(Serialize)]
 pub struct Plan {
     #[serde(skip)]
+    pub(crate) ui_fingerprint: &'static str,
+    #[serde(skip)]
     pub profile: Profile,
     #[serde(skip)]
     pub(crate) release: bool,
@@ -85,6 +87,12 @@ pub struct Task {
 }
 
 impl Plan {
+    /// Bind UI snapshots to the host's compiler without linking it into the build engine.
+    pub fn with_ui_fingerprint(mut self, fingerprint: &'static str) -> Self {
+        self.ui_fingerprint = fingerprint;
+        self
+    }
+
     pub fn root(&self) -> &Path {
         match &self.layout {
             Layout::Single(t) => &t.root,
@@ -508,6 +516,7 @@ pub(crate) fn create(
         }
     };
     Ok(Plan {
+        ui_fingerprint: "",
         cache,
         distribution: options.distribution,
         config: options.config,

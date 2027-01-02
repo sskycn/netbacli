@@ -350,8 +350,14 @@ impl Pending {
             None
         };
         if let Err(e) = install_new(self.temp.path(), &self.dest) {
-            if let Some(backup) = previous {
-                install_new(&backup.path().join("old"), &self.dest)?;
+            if let Some(backup) = previous
+                && let Err(rollback) = install_new(&backup.path().join("old"), &self.dest)
+            {
+                return Err(format!(
+                    "{e}. Cache rollback failed ({rollback}). Backup at {}",
+                    backup.keep().display()
+                )
+                .into());
             }
             return Err(e.into());
         }

@@ -334,7 +334,7 @@ impl Writer {
                 }
                 self.out.push('>');
                 if n.foreign || !void(tag) {
-                    if !inert
+                    if !n.foreign
                         && matches!(tag, "pre" | "textarea" | "listing")
                         && n.children
                             .first()

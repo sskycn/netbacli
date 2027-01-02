@@ -2,14 +2,17 @@
 //! publishing and remove only paths from this checkout's last manifest.
 use super::{Remote, receive, send, transfer};
 use crate::{Plan, WatchMode, watch};
-use netba_build::Result;
+use netba_build::{Result, install_new};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use walkdir::WalkDir;
@@ -198,9 +201,19 @@ pub(super) fn upload(
     Ok(())
 }
 
+pub(super) struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly keep the descriptor open until exec.
+        // Release explicitly when the last checkout user finishes.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Checkout {
     pub root: PathBuf,
-    pub lock: File,
+    pub lock: Arc<Lease>,
     manifest: PathBuf,
     index: Index,
 }
@@ -250,7 +263,7 @@ impl Checkout {
             root,
             manifest,
             index: Index::new(),
-            lock,
+            lock: Arc::new(Lease(lock)),
         };
         if this.manifest.try_exists()? {
             if !this.manifest.symlink_metadata()?.is_file() {
@@ -278,17 +291,26 @@ impl Checkout {
         if !self.root.symlink_metadata()?.is_dir() {
             return Err("Invalid remote checkout".into());
         }
+        let dest = self.root.join(name);
         let mut path = self.root.clone();
         for part in name.split('/') {
             path.push(part);
             if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
                 return Err("Remote source symlink".into());
             }
-            if create && path != self.root.join(name) {
+            if create && path != dest {
                 directory(&path)?;
             }
         }
         Ok(path)
+    }
+
+    fn prune(&self, path: &Path) {
+        for dir in path.ancestors().skip(1) {
+            if dir == self.root || fs::remove_dir(dir).is_err() {
+                break;
+            }
+        }
     }
 
     pub fn apply(&mut self, input: &mut impl Read) -> Result<serde_json::Value> {
@@ -336,28 +358,88 @@ impl Checkout {
                 return Err(format!("Remote file is not managed: {name}").into());
             }
         }
-        for name in &delta.removed {
-            self.index.remove(name);
-            let path = self.path(name, false)?;
-            if path.try_exists()? {
-                fs::remove_file(&path)?;
-            }
-            for dir in path.ancestors().skip(1) {
-                if dir == self.root || fs::remove_dir(dir).is_err() {
-                    break;
-                }
-            }
-        }
-        for (name, sig) in &delta.changed {
-            let dest = self.path(name, true)?;
-            fs::rename(stage.path().join(name), dest)?;
-            self.index.insert(name.clone(), sig.clone());
+        let names: Vec<_> = self
+            .index
+            .keys()
+            .filter(|key| !removed.contains(key) && !delta.changed.contains_key(*key))
+            .chain(delta.changed.keys())
+            .collect();
+        if names.len() > 100000 {
+            return Err("Remote manifest limit exceeded".into());
         }
         let mut temp = tempfile::NamedTempFile::new_in(base)?;
-        send(&mut temp, &self.index.keys().collect::<Vec<_>>())?;
-        temp.persist(&self.manifest)?;
+        send(&mut temp, &names)?;
+
+        // Keep both the previous files and the in-memory index until the
+        // manifest commits. Numbered backups also allow file/directory swaps.
+        let backup = tempfile::tempdir_in(base)?;
+        let mut saved = Vec::new();
+        let mut installed = Vec::new();
+        let commit = (|| -> Result<()> {
+            for name in delta.removed.iter().chain(delta.changed.keys()) {
+                if !self.index.contains_key(name) {
+                    continue;
+                }
+                let path = self.path(name, false)?;
+                if path.try_exists()? {
+                    if !path.symlink_metadata()?.is_file() {
+                        return Err(format!("Expected managed file: {name}").into());
+                    }
+                    let old = backup.path().join(saved.len().to_string());
+                    install_new(&path, &old)?;
+                    saved.push((name, old));
+                    if removed.contains(name) {
+                        self.prune(&path);
+                    }
+                }
+            }
+            for (name, sig) in &delta.changed {
+                let dest = self.path(name, true)?;
+                if !self.index.contains_key(name)
+                    && dest.is_file()
+                    && Signature::read(&dest)? == *sig
+                {
+                    continue;
+                }
+                install_new(&stage.path().join(name), &dest)?;
+                installed.push((name, dest));
+            }
+            temp.persist(&self.manifest)?;
+            Ok(())
+        })();
+        if let Err(error) = commit {
+            let mut failed = false;
+            for (name, dest) in installed.into_iter().rev() {
+                if !Signature::read(&dest).is_ok_and(|sig| sig == delta.changed[name])
+                    || fs::remove_file(&dest).is_err()
+                {
+                    failed = true;
+                } else {
+                    self.prune(&dest);
+                }
+            }
+            for (name, old) in saved.into_iter().rev() {
+                failed |= self
+                    .path(name, true)
+                    .and_then(|dest| Ok(install_new(&old, &dest)?))
+                    .is_err();
+            }
+            if failed {
+                return Err(format!(
+                    "{error}. Rollback incomplete. Backups at {}",
+                    backup.keep().display()
+                )
+                .into());
+            }
+            return Err(error);
+        }
+        for name in &delta.removed {
+            self.index.remove(name);
+        }
+        let changed = delta.changed.len();
+        self.index.extend(delta.changed);
         Ok(
-            serde_json::json!({"event":"synced","files":self.index.len(),"changed":delta.changed.len(),"removed":delta.removed.len(),"bytes":bytes}),
+            serde_json::json!({"event":"synced","files":self.index.len(),"changed":changed,"removed":delta.removed.len(),"bytes":bytes}),
         )
     }
 }
@@ -400,8 +482,54 @@ mod tests {
         .unwrap();
         assert!(checkout.apply(&mut &packet[..]).is_err());
         assert_eq!(fs::read(user).unwrap(), b"local");
+        let supervisor = checkout.lock.clone();
         drop(checkout);
+        assert!(Checkout::open(tmp.path(), ID, &mut io::sink()).is_err());
+        drop(supervisor);
         Checkout::open(tmp.path(), ID, &mut io::sink()).unwrap();
+    }
+
+    #[test]
+    fn failed_manifest_commit_restores_the_whole_delta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut checkout = Checkout::open(tmp.path(), ID, &mut io::sink()).unwrap();
+        let src = tmp.path().join("source");
+        let apply = |checkout: &mut Checkout, names: &[&str], removed: Vec<String>, data: &str| {
+            fs::write(&src, data).unwrap();
+            let changed = names
+                .iter()
+                .map(|&name| (name.to_owned(), Signature::read(&src).unwrap()))
+                .collect();
+            let mut packet = Vec::new();
+            send(&mut packet, &Delta { changed, removed }).unwrap();
+            transfer::write_files(
+                &mut packet,
+                names.iter().map(|&name| (name, src.clone())),
+                0,
+            )
+            .unwrap();
+            checkout.apply(&mut &packet[..])
+        };
+        apply(&mut checkout, &["old.js", "sub/file.js"], vec![], "old").unwrap();
+        let manifest = checkout.manifest.clone();
+        checkout.manifest = tmp.path().join("blocked");
+        fs::create_dir(&checkout.manifest).unwrap();
+        let update = |checkout: &mut Checkout| {
+            apply(
+                checkout,
+                &["new.js", "sub/file.js"],
+                vec!["old.js".into()],
+                "new",
+            )
+        };
+        assert!(update(&mut checkout).is_err());
+        assert_eq!(fs::read(checkout.root.join("old.js")).unwrap(), b"old");
+        assert_eq!(fs::read(checkout.root.join("sub/file.js")).unwrap(), b"old");
+        assert!(!checkout.root.join("new.js").exists());
+        checkout.manifest = manifest;
+        update(&mut checkout).unwrap();
+        assert!(!checkout.root.join("old.js").exists());
+        assert_eq!(fs::read(checkout.root.join("new.js")).unwrap(), b"new");
     }
 
     #[test]

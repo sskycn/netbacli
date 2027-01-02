@@ -397,15 +397,18 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if args == ["build", "--worker-stdio"] {
-        netba_build::serve_worker(|root, out, profile| {
-            let mut opts = ProjectOptions {
-                cwd: root.into(),
-                ..Default::default()
-            };
-            apply_profile(&mut opts, profile);
-            prepare_ui(opts.clone(), false)?;
-            publish_ui(opts, out)
-        })
+        netba_build::serve_worker_with_ui_fingerprint(
+            netbaui_compiler::COMPILER_FINGERPRINT,
+            |root, out, profile| {
+                let mut opts = ProjectOptions {
+                    cwd: root.into(),
+                    ..Default::default()
+                };
+                apply_profile(&mut opts, profile);
+                prepare_ui(opts.clone(), false)?;
+                publish_ui(opts, out)
+            },
+        )
         .map_err(|e| format!("NB5001 {e}"))?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -427,7 +430,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         request.kind.get_or_insert(Kind::Netbaui);
     }
     let test = request.test;
-    let mut plan = netba_build::plan(request).map_err(|e| format!("NB5002 {e}"))?;
+    let mut plan = netba_build::plan(request)
+        .map_err(|e| format!("NB5002 {e}"))?
+        .with_ui_fingerprint(netbaui_compiler::COMPILER_FINGERPRINT);
     let standalone = plan.kind() == Kind::Netbaui;
     if !standalone
         && (native.analyze

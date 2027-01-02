@@ -14,7 +14,7 @@ The Cargo workspace uses nine packages. Related stages that exchange a mutable p
 | netba-compiler | HTML components, SWC transforms, project configuration, dependency graph, cache, assets, CSS, JS, SSR plans, watch and preview | optional netbaui-encoding and netba-lock |
 | netbaui-encoding | Compression and wire encoding | none |
 | netba-manager | Product descriptor validation and local registration | netba-lock |
-| netba-lock | Shared and exclusive file locks, file identity checks | none |
+| netba-lock | Shared and exclusive file locks, file identity checks, no-replace renames | none |
 
 Development plans reuse build providers and workspace validation. Each selected member has an independent supervisor. The session shares cancellation, compiler capacity and an event sink. The runtime graph reuses build topological sorting with independent `dev.dependsOn` edges. Dependencies wake waiters through condition variables. Gateway requests read atomic readiness flags. Probes share an on-demand Tokio runtime and track failure counts and deadlines per generation. Retries reuse the last successful command and staged executable. The CLI supplies process signals and the embedded UI host. The optional gateway runs one Tokio thread with a pooled HTTP/1.1 client. It streams bodies and tunnels WebSocket upgrades using routes resolved before startup. Native compilation stages a new executable before stopping the previous process tree. Unix uses process groups and Windows uses Job Objects.
 

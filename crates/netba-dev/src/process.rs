@@ -5,8 +5,46 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
 };
 
+// A detached descendant can keep the write end open after the process
+// group is gone. Wake idle readers on shutdown and drain queued log bytes.
+#[cfg(unix)]
+struct LogPipe<R> {
+    input: R,
+    stop: io::PipeReader,
+    remaining: usize,
+}
+
+#[cfg(unix)]
+impl<R: io::Read + std::os::fd::AsFd> io::Read for LogPipe<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::fd::AsFd;
+        let mut fds = [
+            PollFd::new(self.input.as_fd(), PollFlags::POLLIN),
+            PollFd::new(self.stop.as_fd(), PollFlags::POLLIN),
+        ];
+        poll(&mut fds, PollTimeout::NONE)?;
+        if fds[1].any().unwrap_or(true) {
+            if !fds[0]
+                .revents()
+                .is_some_and(|flags| flags.contains(PollFlags::POLLIN))
+                || self.remaining == 0
+            {
+                return Ok(0);
+            }
+            let len = buffer.len().min(self.remaining);
+            let n = self.input.read(&mut buffer[..len])?;
+            self.remaining -= n;
+            return Ok(n);
+        }
+        self.input.read(buffer)
+    }
+}
+
 pub(crate) struct Process {
     child: Child,
+    #[cfg(unix)]
+    stops: Vec<io::PipeWriter>,
     readers: Vec<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
@@ -39,12 +77,24 @@ impl Process {
 
     fn capture(
         &mut self,
-        pipe: impl io::Read + Send + 'static,
+        #[cfg(unix)] pipe: impl io::Read + std::os::fd::AsFd + Send + 'static,
+        #[cfg(windows)] pipe: impl io::Read + Send + 'static,
         name: &str,
         stream: &'static str,
         sink: crate::LogSink,
     ) -> io::Result<()> {
         use io::{BufRead, Read};
+        #[cfg(unix)]
+        let pipe = {
+            let (stop, writer) = io::pipe()?;
+            self.stops.push(writer);
+            // Bound shutdown even if a detached writer continuously produces logs.
+            LogPipe {
+                input: pipe,
+                stop,
+                remaining: 1024 * 1024,
+            }
+        };
         let name = name.to_owned();
         let reader = std::thread::Builder::new().spawn(move || {
             let mut reader = io::BufReader::new(pipe);
@@ -97,6 +147,7 @@ impl Process {
             cmd.process_group(0);
             Ok(Self {
                 child: cmd.spawn()?,
+                stops: vec![],
                 readers: vec![],
             })
         }
@@ -182,8 +233,42 @@ impl Drop for Process {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        #[cfg(unix)]
+        self.stops.clear();
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn shutdown_drains_partial_logs_without_waiting_for_an_inherited_writer() {
+    use std::{
+        io::Write,
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+    let (read, mut write) = io::pipe().unwrap();
+    let (lines, log) = mpsc::channel();
+    let mut process = Process::spawn(&mut Command::new("true")).unwrap();
+    process
+        .capture(
+            read,
+            "test",
+            "stdout",
+            Arc::new(move |_, _, line| lines.send(line.to_owned()).unwrap()),
+        )
+        .unwrap();
+    write.write_all(b"last line").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let shutdown = std::thread::spawn(move || {
+        drop(process);
+        let _ = tx.send(());
+    });
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    drop(write);
+    shutdown.join().unwrap();
+    result.unwrap();
+    assert_eq!(log.recv().unwrap(), "last line");
 }

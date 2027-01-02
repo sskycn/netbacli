@@ -62,7 +62,7 @@ fn run() -> Result<()> {
     }
     let cancel = stop.clone();
     // Keep the checkout locked through application teardown after input EOF.
-    let _lease = checkout.lock.try_clone()?;
+    let _lease = checkout.lock.clone();
     // A failed application can finish while the reader is blocked. This
     // dedicated worker process exits with the supervisor in that case.
     std::thread::Builder::new().spawn(move || {

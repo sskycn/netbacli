@@ -384,9 +384,8 @@ pub(crate) fn parse_with_attributes(
         .split(['>', ' ', '\t', '\n', '\r', '\x0c'])
         .next()
         .unwrap_or_default();
-    let document = matches!(
-        first.to_ascii_lowercase().as_str(),
-        "<!doctype" | "<html" | "<head" | "<body"
-    );
+    let document = ["<!doctype", "<html", "<head", "<body"]
+        .iter()
+        .any(|tag| first.eq_ignore_ascii_case(tag));
     parse_mode(origin, document, attribute)
 }

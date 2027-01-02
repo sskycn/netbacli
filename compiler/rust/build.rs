@@ -25,17 +25,17 @@ fn main() {
         controller_inputs(&root);
         // A changed codec, trial policy or target must not reuse older wire bytes.
         use sha2::{Digest, Sha256};
+        fn hex(hash: Sha256) -> String {
+            hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        }
         let mut fingerprint = Sha256::new();
-        fingerprint.update(std::env::var("TARGET").unwrap());
         for path in ["../../Cargo.lock", "encoding/Cargo.toml", "encoding/lib.rs"] {
             println!("cargo::rerun-if-changed={path}");
             fingerprint.update(std::fs::read(path).unwrap());
         }
-        let key: String = fingerprint
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let portable = fingerprint.clone().finalize();
+        fingerprint.update(std::env::var("TARGET").unwrap());
+        let key = hex(fingerprint);
         println!("cargo::rustc-env=NETBA_ENCODER={key}");
 
         // Include compiler sources and embedded data even for two private
@@ -57,7 +57,8 @@ fn main() {
         }
         println!("cargo::rerun-if-changed=src");
         let mut build = Sha256::new();
-        build.update(key);
+        build.update(portable);
+        build.update(Sha256::digest(include_bytes!("../runtime.json")));
         build.update(version);
         sources(std::path::Path::new("src"), &mut build);
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -69,11 +70,12 @@ fn main() {
         ] {
             build.update(Sha256::digest(std::fs::read(path).unwrap()));
         }
-        let graph: String = build
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        // Shared workspace snapshots travel between build hosts. Only the
+        // local encoding and restart caches also depend on the host target.
+        let compiler = hex(build.clone());
+        println!("cargo::rustc-env=NETBA_COMPILER={compiler}");
+        build.update(key);
+        let graph = hex(build);
         println!("cargo::rustc-env=NETBA_GRAPH={graph}");
     }
 }

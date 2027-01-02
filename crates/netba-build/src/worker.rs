@@ -235,6 +235,13 @@ impl Request {
 }
 
 pub fn serve_worker(ui: impl FnOnce(&Path, &Path, Profile) -> Result<()>) -> Result<()> {
+    serve_worker_with_ui_fingerprint("", ui)
+}
+
+pub fn serve_worker_with_ui_fingerprint(
+    fingerprint: &'static str,
+    ui: impl FnOnce(&Path, &Path, Profile) -> Result<()>,
+) -> Result<()> {
     let mut input = io::stdin().lock().take(wire::MAX_BYTES + 1);
     let job: Job = serde_json::from_slice(&wire::bytes(&mut input, HEADER)?)?;
     crate::component(&job.member)?;
@@ -289,7 +296,8 @@ pub fn serve_worker(ui: impl FnOnce(&Path, &Path, Profile) -> Result<()>) -> Res
         Some(crate::plan::WorkerContext {
             cross_go: job.cross_go,
         }),
-    )?;
+    )?
+    .with_ui_fingerprint(fingerprint);
     let [task] = plan.tasks() else {
         return Err("Expected a single worker task".into());
     };

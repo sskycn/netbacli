@@ -40,7 +40,12 @@ pub struct Filter {
 
 pub fn patterns(kind: Kind, extra: &[String], ignore: &[String]) -> Result<Filter> {
     let defaults: &[&str] = match kind {
-        Kind::Rust => &["**/*.rs", "**/Cargo.toml", ".cargo/config.toml"],
+        Kind::Rust => &[
+            "**/*.rs",
+            "**/Cargo.toml",
+            ".cargo/config",
+            ".cargo/config.toml",
+        ],
         Kind::Go => &["**/*.{go,c,h,s,cc,cpp}", "**/go.mod", "go.work"],
         _ => &["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts,vue,svelte,html,css,scss,json}"],
     };
@@ -286,6 +291,7 @@ mod tests {
         for (kind, paths) in [
             (Kind::Go, ["main.go", "cmd/app/main.go"]),
             (Kind::Rust, ["Cargo.toml", "lib/src/lib.rs"]),
+            (Kind::Rust, [".cargo/config", ".cargo/config.toml"]),
             (Kind::Ts, ["index.cts", "pages/a.tsx"]),
             (Kind::Js, ["app.cjs", "public/main.css"]),
         ] {

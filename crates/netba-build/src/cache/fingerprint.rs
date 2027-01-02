@@ -44,13 +44,16 @@ fn generated(dir: &Path) -> bool {
 }
 
 #[derive(Default)]
-struct Hash(Sha256);
+struct Hash {
+    digest: Sha256,
+    buffer: Vec<u8>,
+}
 
 impl Hash {
     fn field(&mut self, data: impl AsRef<[u8]>) {
         let bytes = data.as_ref();
-        self.0.update((bytes.len() as u64).to_le_bytes());
-        self.0.update(bytes);
+        self.digest.update((bytes.len() as u64).to_le_bytes());
+        self.digest.update(bytes);
     }
 
     fn file(&mut self, name: &str, path: &Path) -> Result<()> {
@@ -85,17 +88,19 @@ impl Hash {
         #[cfg(not(unix))]
         let _ = input;
         self.field(metadata.len().to_le_bytes());
-        let mut buf = [0; 65536];
+        // Reuse one scratch buffer across every file in this scan.
+        self.buffer.resize(65536, 0);
+        let buf = &mut self.buffer;
         let mut size = 0;
         loop {
-            let n = file.read(&mut buf)?;
+            let n = file.read(buf)?;
             if n == 0 {
                 break;
             }
             if let Some(out) = &mut out {
                 out.write_all(&buf[..n])?;
             }
-            self.0.update(&buf[..n]);
+            self.digest.update(&buf[..n]);
             size += n as u64;
         }
         if let Some(out) = out {
@@ -147,7 +152,7 @@ impl Hash {
                 .strip_prefix(root)?
                 .to_str()
                 .ok_or("Expected UTF-8 cache input")?;
-            visit(&name.replace('\\', "/"), e.path())?;
+            visit(&name.replace(std::path::MAIN_SEPARATOR, "/"), e.path())?;
         }
         Ok(())
     }
@@ -155,7 +160,7 @@ impl Hash {
     fn finish(self) -> String {
         use std::fmt::Write;
         let mut hex = String::with_capacity(64);
-        for byte in self.0.finalize() {
+        for byte in self.digest.finalize() {
             write!(hex, "{byte:02x}").unwrap();
         }
         hex
@@ -186,6 +191,9 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
     let root = plan.root();
     hash.field(env!("CARGO_PKG_VERSION"));
     hash.field("netba-portable-v1");
+    if task.kind == Kind::Netbaui && !plan.ui_fingerprint.is_empty() {
+        hash.field(plan.ui_fingerprint);
+    }
     hash.field([u8::from(cfg!(unix))]);
     hash.field(plan.distribution.namespace.as_deref().unwrap_or("default"));
     hash.field(serde_json::to_vec(&(
@@ -196,7 +204,7 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
             .strip_prefix(root)?
             .to_str()
             .ok_or("Non-UTF8 member")?
-            .replace('\\', "/"),
+            .replace(std::path::MAIN_SEPARATOR, "/"),
     ))?);
     for name in &task.depends_on {
         hash.field(name);
@@ -207,6 +215,7 @@ pub(crate) fn sources(plan: &Plan, task: &Task, parents: &Upstream) -> Result<St
     let vars = [
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
         "RUSTC",
         "RUSTUP_TOOLCHAIN",
         "GOFLAGS",
@@ -285,6 +294,7 @@ pub(crate) fn visit_inputs(
                 "Cargo.toml",
                 "rust-toolchain",
                 "rust-toolchain.toml",
+                ".cargo/config",
                 ".cargo/config.toml",
             ],
             Kind::Go => &["go.work", "go.work.sum", "go.mod"],
@@ -335,7 +345,7 @@ pub(crate) fn key(plan: &Plan, task: &Task, sources: &str) -> Result<String> {
                         .strip_prefix(plan.root())?
                         .to_str()
                         .ok_or("Non-UTF8 lockfile path")?
-                        .replace('\\', "/"),
+                        .replace(std::path::MAIN_SEPARATOR, "/"),
                     &path,
                 )?;
             }
@@ -371,14 +381,51 @@ pub(crate) fn key(plan: &Plan, task: &Task, sources: &str) -> Result<String> {
                     }
                 }
             }
-            let key = crate::target::linker_key(triple);
-            if !step.env.contains_key(&key)
-                && let Some(value) = env::var_os(&key)
-            {
-                hash.field(value.as_encoded_bytes());
+            let linker = crate::target::linker_key(triple);
+            let flags = format!(
+                "CARGO_TARGET_{}_RUSTFLAGS",
+                triple.replace('-', "_").to_ascii_uppercase()
+            );
+            for key in [linker, flags] {
+                if !step.env.contains_key(&key)
+                    && let Some(value) = env::var_os(&key)
+                {
+                    hash.field(key);
+                    hash.field(value.as_encoded_bytes());
+                }
             }
         }
         hash.field(serde_json::to_vec(&step)?);
     }
     Ok(hash.finish())
+}
+
+#[test]
+fn only_ui_members_depend_on_the_compiler_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("web")).unwrap();
+    fs::create_dir(root.join("app")).unwrap();
+    fs::write(root.join("web/netbaui.config.json"), "{}").unwrap();
+    fs::write(root.join("app/go.mod"), "module example.org/app").unwrap();
+    fs::write(
+        root.join("netba.json"),
+        r#"{"projects":[{"name":"web","path":"web"},{"name":"app","path":"app"}]}"#,
+    )
+    .unwrap();
+    let plan = crate::plan(crate::Options {
+        project: Some(root.into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let scan = |plan: &Plan| {
+        plan.tasks()
+            .iter()
+            .map(|task| sources(plan, task, &Upstream::new()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = scan(&plan);
+    let after = scan(&plan.with_ui_fingerprint("updated-compiler"));
+    assert_ne!(before[0], after[0]);
+    assert_eq!(before[1], after[1]);
 }

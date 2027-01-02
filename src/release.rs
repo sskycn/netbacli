@@ -84,7 +84,9 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
     }
     let test = request.test;
-    let plan = netba_release::plan(request).map_err(|e| format!("NB5002 {e}"))?;
+    let plan = netba_release::plan(request)
+        .map_err(|e| format!("NB5002 {e}"))?
+        .with_ui_fingerprint(netbaui_compiler::COMPILER_FINGERPRINT);
     if plan.kind() != Kind::Netbaui
         && (ui_options || options.ui_root.is_some() && plan.kind() != Kind::Workspace)
     {

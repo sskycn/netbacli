@@ -170,6 +170,27 @@ pub(crate) struct Fleet<'a> {
     load: Mutex<Vec<Load>>,
 }
 
+// A task may unwind inside the caller's build or receive callback.
+// Always return its slot before the scheduler joins the remaining workers.
+struct Attempt<'a> {
+    fleet: &'a Fleet<'a>,
+    index: usize,
+    start: Instant,
+    failed: bool,
+    sample: Option<u32>,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.fleet.finish(
+            self.index,
+            self.failed || thread::panicking(),
+            self.start,
+            self.sample,
+        );
+    }
+}
+
 impl<'a> Fleet<'a> {
     pub fn new(plan: &'a Plan, progress: &'a crate::progress::Progress) -> Self {
         Self {
@@ -302,7 +323,13 @@ impl<'a> Fleet<'a> {
                 Err(err) => break err,
             };
             let node = &policy.workers[index];
-            let start = Instant::now();
+            let mut attempt = Attempt {
+                fleet: self,
+                index,
+                start: Instant::now(),
+                failed: false,
+                sample: None,
+            };
             self.progress.event(
                 "attempt",
                 Some(task),
@@ -310,41 +337,32 @@ impl<'a> Fleet<'a> {
             );
             if node == "local" {
                 let result = local(used.len() + 1);
-                self.finish(
-                    index,
-                    result.is_err(),
-                    start,
-                    if policy.schedule == Schedule::Dynamic {
-                        crate::doctor::load_milli()
-                    } else {
-                        None
-                    },
-                );
+                attempt.failed = result.is_err();
+                if policy.schedule == Schedule::Dynamic {
+                    attempt.sample = crate::doctor::load_milli();
+                }
                 return result;
             }
             if let Some(make) = prepare.take() {
                 match make() {
                     Ok(data) => request = Some(data),
-                    Err(err) => {
-                        self.finish(index, false, start, None);
-                        break err;
-                    }
+                    Err(err) => break err,
                 }
             }
             if used.contains(&index) {
                 pause(used.len() - 1)
             }
             used.push(index);
-            let mut sample = None;
             let result = request
                 .as_mut()
                 .unwrap()
                 .execute(node, self.progress, task)
                 .and_then(|(data, load)| {
-                    sample = load;
+                    attempt.sample = load;
                     receive(node, used.len(), data)
                 });
-            self.finish(index, result.is_err(), start, sample);
+            attempt.failed = result.is_err();
+            drop(attempt);
             if result.is_err() && used.len() <= retries {
                 self.progress.event(
                     "retry",
@@ -383,6 +401,33 @@ impl<'a> Fleet<'a> {
 #[cfg(test)]
 mod tests {
     use super::Load;
+    #[test]
+    fn unwinding_a_local_build_releases_the_worker_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.org/app").unwrap();
+        let plan = crate::plan(crate::Options {
+            project: Some(dir.path().into()),
+            distribution: crate::Distribution {
+                workers: vec!["local".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let progress = crate::Progress::new(&plan).unwrap();
+        let fleet = super::Fleet::new(&plan, &progress);
+        let result = std::panic::catch_unwind(|| {
+            fleet.dispatch::<()>(
+                &plan.tasks()[0],
+                |_| panic!("local build"),
+                || unreachable!(),
+                |_, _, _| unreachable!(),
+            )
+        });
+        assert!(result.is_err());
+        assert_eq!(fleet.load.lock().unwrap()[0].running, 0);
+    }
+
     #[test]
     fn price_tracks_active_tasks_capacity_weight_timing_and_recent_pressure() {
         let idle = Load::default();

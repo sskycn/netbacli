@@ -452,3 +452,94 @@ fn custom_output_and_mutable_products_are_not_sources_for_release() {
         b"verified"
     );
 }
+
+#[test]
+fn workspace_rust_cache_tracks_legacy_cargo_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let p = temp.path();
+    write(
+        p,
+        "netba.json",
+        r#"{"projects":[{"name":"app","path":"app"}]}"#,
+    );
+    write(
+        p,
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[workspace]",
+    );
+    write(
+        p,
+        "app/src/main.rs",
+        r#"fn main(){print!("{}",env!("NETBA_TEST_VALUE"))}"#,
+    );
+    let build = || run(p, &["build", "--incremental"], true);
+    for value in ["first", "second"] {
+        write(
+            p,
+            ".cargo/config",
+            &format!("[env]\nNETBA_TEST_VALUE='{value}'\n"),
+        );
+        let result = build();
+        assert_eq!(hits(&result), [false], "{value}");
+        let app = p
+            .join("build")
+            .join(result["artifacts"][0]["path"].as_str().unwrap());
+        assert_eq!(Command::new(app).output().unwrap().stdout, value.as_bytes());
+        assert_eq!(hits(&build()), [true]);
+    }
+}
+
+#[test]
+fn rust_flags_invalidate_shared_artifacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[package]\nname='flags'\nversion='1.0.0'\nedition='2021'\n[workspace]",
+    );
+    write(
+        root,
+        "src/main.rs",
+        r#"fn main(){print!("{}", cfg!(feature="a"))}"#,
+    );
+    for (feature, expected) in [("a", "true"), ("b", "false")] {
+        let result = Command::new(env!("CARGO_BIN_EXE_netba"))
+            .current_dir(root)
+            .args(["build", "--incremental", "--json"])
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("CARGO_TARGET_DIR")
+            .env(
+                "CARGO_BUILD_RUSTFLAGS",
+                format!(r#"--cfg=feature="{feature}""#),
+            )
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let report = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(hits(&report), [false]);
+        let path = root
+            .join("build")
+            .join(report["artifacts"][0]["path"].as_str().unwrap());
+        assert_eq!(
+            Command::new(path).output().unwrap().stdout,
+            expected.as_bytes()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backslash_is_not_a_unix_directory_separator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(root, "package.json", r#"{"name":"svc"}"#);
+    write(root, "netba.json", r#"{"node":{"kind":"server"}}"#);
+    write(root, "index.js", "app");
+    write(root, "assets/user.js", "content");
+    let build = || run(root, &["build", "--incremental"], true);
+    assert_eq!(hits(&build()), [false]);
+    fs::rename(root.join("assets/user.js"), root.join(r"assets\user.js")).unwrap();
+    assert_eq!(hits(&build()), [false]);
+}

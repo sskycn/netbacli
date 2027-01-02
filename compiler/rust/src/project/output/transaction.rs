@@ -211,7 +211,22 @@ pub(super) fn install(from: &Path, to: &Path, exchange: bool) -> io::Result<()> 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         return Err(io::ErrorKind::Unsupported.into());
     }
-    fs::rename(from, to)
+    netba_lock::install_new(from, to)
+}
+
+// Check the displaced bytes, including for a single edit or a retirement.
+// A writer outside the project lock may have edited them during staging.
+fn verify(c: &Change<'_>, original: &Path) -> io::Result<()> {
+    if let Some(expected) = c.previous
+        && (!original.symlink_metadata()?.is_file()
+            || super::paths::file_digest(fs::File::open(original)?, &mut [0; 8192])? != expected)
+    {
+        return Err(io::Error::other(format!(
+            "Output changed during publication: {}",
+            c.dest.display()
+        )));
+    }
+    Ok(())
 }
 
 // A small edit usually replaces only an HTML file, its encodings and the
@@ -244,6 +259,7 @@ fn replace_batch(
             }
             rename(&staged[i], &change.dest, true)?;
             applied += 1;
+            verify(change, &staged[i])?;
         }
         check(Phase::Installed)
     })();
@@ -270,6 +286,7 @@ fn replace_batch(
 enum Step {
     Pending,
     Exchanged,
+    BackedUp,
     Renamed,
 }
 
@@ -330,22 +347,6 @@ pub(super) fn apply(
             && changes[..count]
                 .iter()
                 .all(|c| c.previous.is_some() && c.data.is_some());
-        // An outside writer may edit a destination during staging. Check
-        // the actual displaced bytes before discarding any backup.
-        let verify = |c: &Change<'_>, original: &Path| -> io::Result<()> {
-            if bulk
-                && let Some(expected) = c.previous
-                && (!original.symlink_metadata()?.is_file()
-                    || super::paths::file_digest(fs::File::open(original)?, &mut [0; 8192])?
-                        != expected)
-            {
-                return Err(io::Error::other(format!(
-                    "Output changed during publication: {}",
-                    c.dest.display()
-                )));
-            }
-            Ok(())
-        };
         if bulk {
             batch(&mut steps[..count], |i, step| {
                 let c = &changes[i];
@@ -391,13 +392,12 @@ pub(super) fn apply(
                     continue;
                 }
                 rename(&c.dest, &backup(i), false)?;
+                steps[i] = Step::BackedUp;
+                verify(c, &backup(i))?;
             }
-            steps[i] = Step::Renamed;
             if c.data.is_some() {
                 rename(&stage(i), &c.dest, false)?;
-            }
-            if bulk && c.existed {
-                verify(c, &backup(i))?;
+                steps[i] = Step::Renamed;
             }
         }
         check(Phase::Installed)
@@ -407,6 +407,10 @@ pub(super) fn apply(
         // A failed batch can leave non-contiguous exchanges in either half.
         for (i, c) in changes.iter().enumerate().rev() {
             if steps[i] == Step::Pending {
+                continue;
+            }
+            if steps[i] == Step::BackedUp {
+                failed |= netba_lock::install_new(&backup(i), &c.dest).is_err();
                 continue;
             }
             if !can_undo(&c.dest, c.data) {
@@ -420,8 +424,8 @@ pub(super) fn apply(
             if c.dest.exists() && fs::rename(&c.dest, stage(i)).is_err() {
                 failed = true;
             }
-            if c.existed && fs::rename(backup(i), &c.dest).is_err() {
-                failed = true;
+            if c.existed {
+                failed |= netba_lock::install_new(&backup(i), &c.dest).is_err();
             }
         }
         failed |= prune(created);

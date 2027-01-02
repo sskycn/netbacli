@@ -28,6 +28,10 @@ pub fn page_outputs(page: &PageRecord) -> impl Iterator<Item = &str> {
     std::iter::once(page.html.as_str()).chain(page.assets.keys().map(String::as_str))
 }
 
+#[cfg(feature = "project")]
+#[doc(hidden)]
+pub const COMPILER_FINGERPRINT: &str = env!("NETBA_COMPILER");
+
 mod components;
 mod compose;
 mod html;

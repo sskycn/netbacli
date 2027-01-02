@@ -137,7 +137,7 @@ fn managed(dir: &Path, marker: &Path) -> Result<()> {
             .strip_prefix(dir)?
             .to_str()
             .ok_or("Expected UTF-8 output")?
-            .replace('\\', "/");
+            .replace(std::path::MAIN_SEPARATOR, "/");
         if !entry.file_type().is_file() || !known.contains(&relative) {
             return Err(format!(
                 "Refusing to replace unmanaged file {}",

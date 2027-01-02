@@ -1,4 +1,7 @@
 //! Advisory locks for stable, single-link files. Callers own directory creation.
+mod install;
+pub use install::install_new;
+
 use std::{
     fs::{self, File},
     io,

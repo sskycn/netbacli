@@ -1279,3 +1279,37 @@ fn large_build_stops_read_ahead_on_error_and_preserves_mixed_inputs() {
     assert!(read("report.html").contains("from model"));
     assert!(read("z255.html").contains("page 255"));
 }
+
+#[test]
+fn small_publications_preserve_edits_made_during_staging() {
+    use netbaui_compiler::PublicationPhase::Staged;
+    for action in ["replace", "remove", "create"] {
+        let (dir, options) = fixture();
+        let root = dir.path();
+        let mut project = Project::open(options).unwrap();
+        project.build_guarded(true, |_, _, _| Ok(())).unwrap();
+        let state = root.join(".dist.netbaui-state.json");
+        let before = fs::read(&state).unwrap();
+        let page = if action == "create" {
+            "new.html"
+        } else {
+            "c.html"
+        };
+        let src = root.join("src/pages").join(page);
+        let dest = root.join("dist").join(page);
+        if action == "remove" {
+            fs::remove_file(src).unwrap();
+        } else {
+            fs::write(src, "candidate").unwrap();
+        }
+        let result = project.build_guarded(true, |_, _, phase| {
+            if phase == Staged {
+                fs::write(&dest, "external").unwrap();
+            }
+            Ok(())
+        });
+        assert!(result.is_err(), "{action}");
+        assert_eq!(fs::read(dest).unwrap(), b"external");
+        assert_eq!(fs::read(state).unwrap(), before);
+    }
+}

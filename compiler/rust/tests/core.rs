@@ -168,3 +168,17 @@ fn file_boundaries_do_not_count_as_element_levels() {
             .contains(r#"<span class="nb-tag">ok</span>"#)
     );
 }
+
+#[test]
+fn preserves_leading_newlines_inside_templates() {
+    for html_mode in [HtmlMode::Readable, HtmlMode::Compact, HtmlMode::Minimal] {
+        let opt = HtmlOptions {
+            html_mode,
+            ..Default::default()
+        };
+        let source = "<template><pre>\n\ntext</pre><textarea>\n\nmore</textarea></template>";
+        let first = compile_html(source, &opt).unwrap().html;
+        assert_eq!(first, source);
+        assert_eq!(compile_html(&first, &opt).unwrap().html, first);
+    }
+}

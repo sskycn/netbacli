@@ -42,6 +42,8 @@ netba release releases/cross --target linux-amd64,linux-arm64 --jobs 2
 
 To restart a Linux service and automatically restore the previous release if readiness fails, add `--service api --health-url http://127.0.0.1:8080/ready` to [SSH deployment](docs/distribution.md#service-restarts-health-checks-and-automatic-rollback). Preview with `--check --json`.
 
+Preview [Rolling updates, canaries and cluster recovery](docs/rollout.md) with `netba deploy --hosts hosts.txt --release ./release --canary 10% --batch-size 2 --check --json`.
+
 ## Build and verify
 
 Use Rust 1.100.0, Node.js 22 or 24 with the built-in `node:sqlite` enabled, and tar. The initial build fetches dependencies from the Cargo lockfile. Release integration tests also use Git and npm or pnpm. Install Go 1.22+ to exercise the Go executable test. From this repository run

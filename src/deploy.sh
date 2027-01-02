@@ -3,15 +3,33 @@
 set -eu
 umask 022
 fail() { echo "$1" >&2; exit 1; }
+mode=${3%%:*}
+token=
+case "$3" in *:*) token=${3#*:};; esac
+tmp=
+# An explicit rejection is distinguishable from a lost SSH reply. Replace
+# this trap before the first change to current.
+preflight_exit() {
+  if [ -n "$tmp" ]; then rm -rf -- "$tmp"; fi
+  case "$mode" in
+    install|application|rollback)
+      if [ -n "$token" ]; then printf 'rejected:%s\n' "$token"; fi;;
+  esac
+}
+trap preflight_exit EXIT
 cd -P "$1"
 [ "$(pwd -P)" = "$1" ] || fail "Use a canonical deployment directory"
 exec 9<.
-flock -n 9 || fail "Another deployment is active"
-mode=$3
+if [ "$mode" = undo ]; then
+  # A disconnected sender may still have a remote activation in flight.
+  flock -w 10 9 || fail "Deployment still active, recovery unconfirmed"
+else
+  flock -n 9 || fail "Another deployment is active"
+fi
 store=.netbaui-releases
 payload=public
 format=netbaui-static-v1
-if [ "$mode" = application ] || { [ "$mode" = rollback ] && [ -d .netba-releases ]; }; then
+if [ "$mode" = application ] || { [ "$mode" != install ] && [ -d .netba-releases ]; }; then
   store=.netba-releases
   payload=app
   format=netba-app-v1
@@ -33,7 +51,6 @@ elif [ -e current ]; then
   fail "Refusing to replace an existing file or directory"
 fi
 tmp=$(mktemp -d "$store/.stage.XXXXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT
 verify() (
   cd -P "$1" || exit 1
   [ -f sums ] && [ ! -L sums ] && [ -d "$payload" ] && [ ! -L "$payload" ] || fail "Invalid revision"
@@ -95,6 +112,9 @@ activate() {
   if [ "$unit" != - ]; then
     control restart >&2 || { echo "Service restart failed: $unit" >&2; return 1; }
   fi
+  ready
+}
+ready() {
   if [ "$url" != - ]; then
     probe || { echo "Health check failed within ${health_timeout}s" >&2; return 1; }
   fi
@@ -122,12 +142,62 @@ recover() {
   fi
 }
 
+# A single ownership record per root lets a later SSH connection undo only
+# its own switch, including when the initial SSH acknowledgement was lost.
+marker=$store/rollout
+record() {
+  [ -n "$token" ] || return 0
+  printf '%s %s %s %s\n' "$token" "$revision" "${old:--}" "$1" > "$tmp/marker" &&
+    mv -Tf "$tmp/marker" "$marker"
+}
+revision=$2
+restore() {
+  if recover; then
+    record restored
+  else
+    record failed
+    return 1
+  fi
+}
+if [ "$mode" = observe ] || [ "$mode" = undo ]; then
+  [ -n "$token" ] && [ -f "$marker" ] && [ ! -L "$marker" ] || fail "No rollout record"
+  read -r owner candidate previous state < "$marker" || fail "Invalid rollout record"
+  [ "$token" = "$owner" ] && [ "$revision" = "$candidate" ] || fail "Rollout ownership changed"
+  if [ "$previous" != - ]; then
+    [ "${#previous}" = 64 ] || fail "Invalid predecessor"
+    case "$previous" in *[!a-f0-9]*) fail "Invalid predecessor";; esac
+  fi
+  if [ "$mode" = observe ]; then
+    [ "$state" = active ] && [ "$old" = "$revision" ] || fail "Canary changed"
+    [ -d "$dest" ] && [ ! -L "$dest" ] || fail "Invalid canary"
+    verify "$dest" "$revision"
+    ready
+    printf 'verified:%s\n' "$previous"
+    exit 0
+  fi
+  case "$state" in
+    restored) [ "${old:--}" = "$previous" ] || fail "Restored link changed";;
+    active)
+      [ "$old" = "$revision" ] || fail "Current link changed"
+      old=$previous
+      if [ "$old" = - ]; then old=; fi
+      restore || fail "Rollout recovery failed";;
+    *) fail "Earlier recovery failed, inspect current and service state";;
+  esac
+  if [ "$previous" = "$revision" ]; then
+    printf 'unchanged:%s\n' "$previous"
+  else
+    printf 'restored:%s\n' "$previous"
+  fi
+  exit 0
+fi
+
 # Hold flock through the entire switch and any single recovery attempt.
 finish() {
   trap - EXIT
   trap '' HUP INT TERM PIPE
   if [ "$pending" = 1 ]; then
-    recover || echo "Automatic rollback failed, inspect current and service state" >&2
+    restore || echo "Automatic rollback failed, inspect current and service state" >&2
   fi
   rm -rf -- "$tmp"
   exit "$1"
@@ -154,6 +224,11 @@ else
   prepare "$dest" "$2"
 fi
 
+if [ -n "$token" ]; then
+  record active
+elif [ -e "$marker" ] || [ -L "$marker" ]; then
+  unlink "$marker"
+fi
 pending=0
 trap 'finish "$?"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -161,4 +236,8 @@ if [ "$unit" != - ] || [ "$url" != - ]; then pending=1; fi
 switch_to "$dest"
 activate
 pending=0
-printf '%s\n' "$old"
+if [ -n "$token" ]; then
+  printf 'activated:%s\n' "${old:--}"
+else
+  printf '%s\n' "$old"
+fi

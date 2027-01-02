@@ -370,6 +370,22 @@ fn release_and_deploy_options_share_project_argument_rules() {
     assert_eq!(plan["activated"], false);
     assert_eq!(plan["activation"]["autoRollback"], true);
     assert_eq!(plan["activation"]["healthTimeout"], 2);
+    let cluster = kit.json(
+        &[
+            "ui",
+            "deploy",
+            "a:/site",
+            "b:/site",
+            "--out-dir=-site",
+            "--canary=1",
+            "--check",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(cluster["release"], plan["release"]);
+    assert_eq!(cluster["nodes"][0]["canary"], true);
+    assert_eq!(cluster["nodes"][1]["batch"], 2);
     let rollback = kit.json(
         &[
             "rollback",

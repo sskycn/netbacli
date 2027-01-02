@@ -157,3 +157,34 @@ if FAULT=all sh "$script" "$root" "$first" rollback worker.service user 1 - 2 1 
 grep -q 'Release contents differ' error
 grep -q 'Automatic rollback failed' error
 test "$(cat service/current/worker)" = v1
+
+# Each SSH process reacquires the lock. Old coordinators cannot replace a
+# subsequent release, even when the release digest happens to be identical.
+cluster=$(pwd -P)/cluster
+mkdir cluster
+owner1=$(printf owner1 | sha256sum | cut -d ' ' -f 1)
+owner2=$(printf owner2 | sha256sum | cut -d ' ' -f 1)
+rollout() {
+    sh "$script" "$cluster" "$1" "$2:$3"
+}
+test "$(rollout "$first" application "$owner1" < v1.tar)" = "activated:-"
+test "$(rollout "$first" observe "$owner1")" = "verified:-"
+test "$(rollout "$first" undo "$owner1")" = "restored:-"
+test ! -L cluster/current
+test "$(rollout "$first" rollback "$owner1")" = "activated:-"
+test "$(rollout "$second" application "$owner2" < v2.tar)" = "activated:$first"
+if rollout "$first" undo "$owner1" 2>error; then exit 1; fi
+grep -q 'ownership changed' error
+test "$(cat cluster/current/worker)" = v2
+test "$(rollout "$second" undo "$owner2")" = "restored:$first"
+test "$(cat cluster/current/worker)" = v1
+test "$(rollout "$second" rollback "$owner1")" = "activated:$first"
+test "$(rollout "$second" rollback "$owner2")" = "activated:$second"
+if rollout "$second" undo "$owner1" 2>error; then exit 1; fi
+test "$(rollout "$second" undo "$owner2")" = "unchanged:$second"
+test "$(cat cluster/current/worker)" = v2
+if rollout "$third" rollback "$owner1" >out 2>error; then exit 1; fi
+test "$(cat out)" = "rejected:$owner1"
+sh "$script" "$cluster" "$first" rollback >/dev/null
+test ! -e cluster/.netba-releases/rollout
+printf '%s\n' 'Cluster ownership, guarded undo and rollback receipts passed'

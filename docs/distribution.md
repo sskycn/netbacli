@@ -1,6 +1,6 @@
 # Artifact distribution, installation and rollback
 
-[简体中文](distribution.zh-CN.md) · [Build and package](release.md) · [Command reference](commands.md)
+[简体中文](distribution.zh-CN.md) · [Build and package](release.md) · [Command reference](commands.md) · [Rolling updates, canaries and cluster recovery](rollout.md)
 
 `netba release` only builds. For a trusted native project named api, build once and choose where to publish. Add `--json` for structured output.
 

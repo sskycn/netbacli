@@ -4,8 +4,14 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use url::Url;
 
-pub const HELP: &str = "netba deploy HOST:/ROOT [--release DIR [--only MEMBER] [--target TARGET]]
-netba rollback HOST:/ROOT RELEASE_ID
+pub const HELP: &str =
+    "netba deploy HOST:/ROOT... [--release DIR [--only MEMBER] [--target TARGET]]
+netba rollback HOST:/ROOT... RELEASE_ID
+  --hosts FILE                Read ordered HOST:/ROOT lines instead of positionals
+  --batch-size N              Parallel nodes per rolling batch (1-32, default 1)
+  --batch-delay SECONDS       Pause between rolling batches (default 0)
+  --canary N|P%               Verify the first N nodes or percentage before promotion
+  --canary-wait SECONDS       Wait before rechecking canaries (default batch delay)
   --service UNIT              Restart systemd service and check active state
   --service-scope system|user Choose system (default) or user manager
   --restart-timeout SECONDS   Limit each service operation (default 30)
@@ -13,7 +19,7 @@ netba rollback HOST:/ROOT RELEASE_ID
   --health-timeout SECONDS    Readiness deadline per version (default 30)
   --health-interval SECONDS   Delay between probes (default 1)
   --connect-timeout SECONDS   SSH connection limit (default 15)
-  --timeout SECONDS           Total client limit (default 300)
+  --timeout SECONDS           Client limit per SSH operation (default 300)
   --check                     Preview without SSH
   --json                      Print one structured result
 Service or health failures automatically restore the previous version.
@@ -21,6 +27,11 @@ Without --release, deploy uses the NetbaUI static site. See netba ui --help.";
 
 #[derive(Default)]
 pub struct Options {
+    pub(super) hosts: Option<String>,
+    pub(super) batch_size: Option<usize>,
+    pub(super) batch_delay: Option<u32>,
+    pub(super) canary: Option<String>,
+    pub(super) canary_wait: Option<u32>,
     connect: Option<u32>,
     total: Option<u32>,
     service: Option<String>,
@@ -34,7 +45,12 @@ pub struct Options {
 pub fn recognizes(key: &str) -> bool {
     matches!(
         key,
-        "--connect-timeout"
+        "--hosts"
+            | "--batch-size"
+            | "--batch-delay"
+            | "--canary"
+            | "--canary-wait"
+            | "--connect-timeout"
             | "--timeout"
             | "--service"
             | "--service-scope"
@@ -55,6 +71,27 @@ impl Options {
                 .ok_or_else(|| format!("Expected positive seconds for {key}"))
         };
         match key {
+            "--hosts" => self.hosts = Some(value.to_owned()),
+            "--batch-size" => {
+                self.batch_size = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=32).contains(n))
+                        .ok_or("Expected --batch-size from 1 to 32")?,
+                );
+            }
+            "--canary" => self.canary = Some(value.to_owned()),
+            "--batch-delay" | "--canary-wait" => {
+                let delay = value
+                    .parse()
+                    .map_err(|_| format!("Expected nonnegative seconds for {key}"))?;
+                if key == "--batch-delay" {
+                    self.batch_delay = Some(delay);
+                } else {
+                    self.canary_wait = Some(delay);
+                }
+            }
             "--connect-timeout" => self.connect = Some(seconds()?),
             "--timeout" => self.total = Some(seconds()?),
             "--restart-timeout" => self.restart = Some(seconds()?),
@@ -85,6 +122,9 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.canary_wait.is_some() && self.canary.is_none() {
+            return Err("--canary-wait requires --canary".into());
+        }
         if self.service.is_none() && (self.scope.is_some() || self.restart.is_some()) {
             return Err("--service-scope and --restart-timeout require --service".into());
         }

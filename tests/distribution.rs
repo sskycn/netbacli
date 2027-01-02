@@ -506,3 +506,119 @@ exec /bin/sh -c "$cmd"
     );
     assert_eq!(current(), old);
 }
+
+#[cfg(unix)]
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux deployment tools")]
+fn cluster_restores_each_predecessor_even_after_a_lost_ssh_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().canonicalize().unwrap();
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        linux_fixture(&p, version);
+    }
+    let mut fleet = String::new();
+    for host in ["a", "b", "c", "d"] {
+        let root = p.join(host);
+        fs::create_dir(&root).unwrap();
+        fleet.push_str(&format!("{host}:{}\n", root.display()));
+    }
+    fs::write(p.join("fleet"), &fleet).unwrap();
+    let script = |name: &str, body: &str| {
+        let path = p.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // Acknowledge neither success nor failure after c actually switched.
+    script(
+        "ssh",
+        r#"
+while [ "$#" -gt 2 ]; do shift; done
+case "$1:${2##* }" in
+  c:application:*) if [ -f lose ]; then /bin/sh -c "$2" >/dev/null; exit 255; fi;;
+esac
+exec /bin/sh -c "$2"
+"#,
+    );
+    script(
+        "tar",
+        r#"
+for arg in "$@"; do
+  if [ "$arg" = -cf ]; then echo pack >> "$LOG"; fi
+done
+exec /usr/bin/tar "$@"
+"#,
+    );
+    let call = |args: &[&str], ok| {
+        let result = Command::new(env!("CARGO_BIN_EXE_netba"))
+            .current_dir(&p)
+            .env(
+                "PATH",
+                format!("{}:{}", p.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("LOG", p.join("packing"))
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut targets = fleet.lines();
+    let first = call(
+        &["deploy", targets.next().unwrap(), "--release", "1.0.0"],
+        true,
+    );
+    let second = call(
+        &["deploy", targets.next().unwrap(), "--release", "2.0.0"],
+        true,
+    );
+    fs::write(p.join("packing"), "").unwrap();
+    fs::write(p.join("lose"), "").unwrap();
+    let args = [
+        "deploy",
+        "--release",
+        "3.0.0",
+        "--hosts",
+        "fleet",
+        "--canary=25%",
+        "--batch-size=2",
+    ];
+    let result = call(&args, false);
+    assert_eq!(fs::read_to_string(p.join("packing")).unwrap(), "pack\n");
+    let nodes = &result["nodes"];
+    assert_eq!(nodes[0]["previous"], first["release"]);
+    assert_eq!(nodes[1]["previous"], second["release"]);
+    assert_eq!(nodes[2]["status"], "failed");
+    assert_eq!(nodes[2]["rollback"], "restored");
+    assert_eq!(nodes[3]["status"], "skipped");
+    assert!(!p.join("c/current").is_symlink());
+    assert!(!p.join("d/.netba-releases").exists());
+    let version = |host: &str| {
+        serde_json::from_slice::<Value>(
+            &fs::read(p.join(host).join("current/package.json")).unwrap(),
+        )
+        .unwrap()["version"]
+            .clone()
+    };
+    assert_eq!(version("a"), "1.0.0");
+    assert_eq!(version("b"), "2.0.0");
+    fs::remove_file(p.join("lose")).unwrap();
+    assert_eq!(call(&args, true)["activated"], true);
+    for host in ["a", "b", "c", "d"] {
+        assert_eq!(version(host), "3.0.0");
+    }
+    // The requested rollback revision was never installed on b.
+    let failure = call(
+        &[
+            "rollback",
+            "--hosts",
+            "fleet",
+            first["release"].as_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(failure["nodes"][0]["rollback"], "restored");
+    assert_eq!(failure["nodes"][1]["rollback"], "notRequired");
+    assert_eq!(version("a"), "3.0.0");
+}

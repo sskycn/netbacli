@@ -33,11 +33,12 @@ Compiler and release commands
   analyze | build --analyze       Report transfer sizes and build decisions
   serve | preview [--check]       Serve or verify a release
   package | release DIRECTORY [--ssr FILE]  Create a verified release
-  deploy HOST:/ROOT [--check]     Deploy static files
+  deploy HOST:/ROOT... [--check]     Deploy static files
   rollback HOST:/ROOT RELEASE_ID  Activate a prior static release
     --service UNIT --health-url URL  Optional restart and health checks with rollback
     --connect-timeout SECONDS     SSH connection limit (default 15)
-    --timeout SECONDS             Total deploy or rollback limit (default 300)
+    --timeout SECONDS             Single-host or per-SSH limit (default 300)
+    --hosts FILE --batch-size N --canary N|P%  Rolling and canary deployments
   dist [--manifest] | embed       Library and Cargo build tools
 
 Project options

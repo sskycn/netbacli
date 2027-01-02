@@ -1,6 +1,6 @@
 # 制品分发、安装与回滚
 
-[English](distribution.md) · [构建与打包](release.zh-CN.md) · [命令手册](commands.zh-CN.md)
+[English](distribution.md) · [构建与打包](release.zh-CN.md) · [命令手册](commands.zh-CN.md) · [滚动发布、灰度和集群回滚](rollout.zh-CN.md)
 
 `netba release` 只构建。下面以名为 api 的原生项目为例，构建一次，再选择发布位置。所有示例均使用已审核的项目和制品。使用 `--json` 可读取结构化结果。
 

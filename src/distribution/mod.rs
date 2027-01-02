@@ -19,8 +19,9 @@ const HELP: &str = "netba release push DIR --github OWNER/REPO | --registry PATH
 netba release pull NAME VERSION DIR --github OWNER/REPO | --registry PATH_OR_URL
 netba install|update --release DIR [--only MEMBER] [--bin FILE | --node ABSOLUTE_PATH]
 netba install|update NAME --release-version VERSION --registry PATH_OR_URL | --github OWNER/REPO
-netba deploy HOST:/ROOT --release DIR [--only MEMBER] [--target linux-amd64]
-netba rollback HOST:/ROOT RELEASE_ID
+netba deploy HOST:/ROOT... --release DIR [--only MEMBER] [--target linux-amd64]
+netba rollback HOST:/ROOT... RELEASE_ID
+  --hosts FILE --batch-size N --canary N|P%   Rolling and canary deployments
   --service UNIT [--health-url URL]   Restart and verify with automatic rollback
   See netba deploy --help for service scope, probe intervals and timeouts.
 netba rollback NAME VERSION
@@ -42,9 +43,12 @@ pub fn matches(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         Some("release") => matches!(args.get(1).map(String::as_str), Some("push" | "pull")),
         Some("deploy") => flag("--release"),
-        Some("rollback") => args
-            .get(1)
-            .is_some_and(|name| !name.starts_with('-') && !name.contains(':')),
+        Some("rollback") => {
+            !flag("--hosts")
+                && args
+                    .get(1)
+                    .is_some_and(|name| !name.starts_with('-') && !name.contains(':'))
+        }
         Some("install" | "update") => {
             flag("--release")
                 || flag("--registry")
@@ -165,7 +169,7 @@ fn perform(action: &str, args: &Args) -> Result<Value> {
             )
         }
         ("rollback", [name, version]) => install::rollback(name, version, check),
-        ("deploy", [destination]) => {
+        ("deploy", destinations) => {
             let dir = Path::new(args.get("--release").ok_or("Missing --release")?);
             let index = Index::open(dir, pin)?;
             let item = index.select(member, target)?;
@@ -173,7 +177,7 @@ fn perform(action: &str, args: &Args) -> Result<Value> {
                 return Err("Deploy a Linux or web target".into());
             }
             deploy::deploy_bundle(
-                destination,
+                destinations,
                 &index,
                 item,
                 regular(dir, &item.file)?,
@@ -261,6 +265,9 @@ pub fn run(args: &[String], flags: Globals) -> std::result::Result<ExitCode, Str
             format!("NB5001 {action}: {message}")
         }
     })?;
+    if action == "deploy" && result.get("nodes").is_some() {
+        return Ok(deploy::print_cluster(&result, flags.json));
+    }
     if flags.json {
         outln!("{result}");
     } else {

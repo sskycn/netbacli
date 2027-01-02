@@ -2,7 +2,7 @@
 //! plans, so never copy the entire release directory.
 use super::release::{Site, Variant, hex_digest};
 
-use crate::deploy::{Options, Payload, activate, destination, pack, remaining};
+use crate::deploy::{Options, Payload, Plan, pack, print_cluster, remaining};
 use netbaui_compiler::ProjectOptions;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -15,13 +15,13 @@ use std::{
 
 pub fn upload(
     options: ProjectOptions,
-    target: &str,
+    targets: &[&str],
     check: bool,
     json: bool,
     deployment: &Options,
-) -> Result<(), String> {
+) -> Result<std::process::ExitCode, String> {
     let deadline = deployment.deadline();
-    let remote = destination(target)?;
+    let plan = Plan::new(targets.iter().copied(), deployment)?;
     let site = Site::load(options, None, true, Some(deadline))?;
     let mut files = BTreeMap::new();
     for (name, asset) in &site.files {
@@ -50,40 +50,43 @@ pub fn upload(
     }
     let id = hex_digest(&Sha256::digest(&sums));
     remaining(deadline).map_err(|e| format!("NB8003 {e}"))?;
-    let previous = if check {
+    let dir = if check {
         None
     } else {
-        let archive = stage(&files, &sums, deadline)
-            .map_err(|e| format!("NB8003 Cannot prepare static tar archive: {e}"))?;
-        Some(activate(
-            remote,
-            &id,
-            Payload::Static(archive),
-            deployment,
-            deadline,
-        )?)
+        Some(
+            stage(&files, &sums, deadline)
+                .map_err(|e| format!("NB8003 Cannot prepare static tar archive: {e}"))?,
+        )
     };
+    let archive = dir.as_ref().map(|d| d.path().join("transfer.tar"));
+    let mut result = plan.run(&id, archive.as_deref().map(Payload::Static), deadline)?;
+    result["files"] = json!(files.keys().collect::<Vec<_>>());
+    if plan.cluster() {
+        return Ok(print_cluster(&result, json));
+    }
+    let target = targets[0];
     if json {
-        outln!(
-            "{}",
-            deployment.report(json!({"release":id,"previous":previous,"activated":!check,"files":files.keys().collect::<Vec<_>>()}))
-        );
+        outln!("{result}");
     } else {
         outln!(
             "{} static release {id} ({} files) for {target}",
             if check { "Verified" } else { "Activated" },
             files.len()
         );
-        if let Some(old) = previous
+        if let Some(old) = result["previous"].as_str()
             && !old.is_empty()
         {
             outln!("Previous release {old}");
         }
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
-fn stage(files: &BTreeMap<String, &Variant>, sums: &str, deadline: Instant) -> io::Result<File> {
+fn stage(
+    files: &BTreeMap<String, &Variant>,
+    sums: &str,
+    deadline: Instant,
+) -> io::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     for (name, variant) in files {
         let path = dir.path().join("public").join(name);
@@ -92,5 +95,6 @@ fn stage(files: &BTreeMap<String, &Variant>, sums: &str, deadline: Instant) -> i
         variant.copy_verified(&mut dest, Some(deadline))?;
     }
     fs::write(dir.path().join("sums"), sums)?;
-    pack(dir.path(), &["sums", "public"], deadline)
+    pack(dir.path(), &["sums", "public"], deadline)?;
+    Ok(dir)
 }

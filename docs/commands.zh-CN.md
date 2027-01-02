@@ -19,6 +19,7 @@
 | [制品分发、安装与回滚](distribution.zh-CN.md) | `netba release push DIR`、`netba release pull NAME VERSION DIR` | 指定 `--github OWNER/REPO` 或 `--registry PATH_OR_URL` |
 | 管理本机版本 | `netba install --release DIR`、`netba update --release DIR` | `netba rollback NAME VERSION` 重新校验并切换登记 |
 | 部署应用 | `netba deploy HOST:/ROOT --release DIR` | `netba rollback HOST:/ROOT ID` 恢复远端版本 |
+| [滚动发布、灰度和集群回滚](rollout.zh-CN.md) | `netba deploy --hosts hosts.txt --release DIR --canary 10% --batch-size 2` | 按清单顺序选灰度节点，复检通过后分批发布。失败时反向逐批恢复 |
 | [重启和健康检查](distribution.zh-CN.md#自动重启健康检查和失败回滚) | 部署或远程回滚时加 `--service api --health-url http://127.0.0.1:8080/ready` | 重启或检查失败会尝试恢复原版本。用 `--check --json` 离线预览 |
 | 创建独立发布目录 | `netba ui release releases/v1` | 父目录需存在，目标目录必须是新的 |
 | 验证或启动站点 | `netba ui serve`、`netba ui preview` | 两者等价，`--check` 只校验 |
@@ -44,7 +45,7 @@ Windows、Linux 和 macOS 的 `release` 和 `package` 都会拒绝覆盖已有�
 
 静态部署使用本机 SSH 和 tar，远端为 Linux 专用目录，首次安装时应为空。使用非交互式 SSH 登录，提前核实主机密钥。该操作仅发布清单中的公开静态文件。应用 API、SSR 服务和编辑器不随之部署。部署和回滚通过校验后，将公开目录权限设为 `0755`，公开文件（含压缩版本）设为 `0644`。部署根目录及其父目录的访问权限由运维人员管理。
 
-`deploy` 和 `rollback` 支持 `--connect-timeout 秒数`（SSH 连接，默认 15 秒）和 `--timeout 秒数`（总时限，默认 300 秒），均为正整数。校验、暂存、打包和 SSH 共用总时限。若在 SSH 阶段超时，远端可能已经完成切换，重试前请先检查 `current` 链接。
+单机 `deploy` 和 `rollback` 支持 `--connect-timeout 秒数`（SSH 连接，默认 15 秒）和 `--timeout 秒数`（总时限，默认 300 秒），均为正整数。校验、暂存、打包和 SSH 共用总时限。若在 SSH 阶段超时，远端可能已经完成切换，重试前请先检查 `current` 链接。
 
 ### 审阅和自动化
 

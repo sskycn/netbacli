@@ -62,15 +62,15 @@ pub fn run(
             netba_tools::check_ui(&mut options)?;
             serve::publish(options, directory, native.ssr, json)?;
         }
-        ["deploy", target]
+        ["deploy", targets @ ..]
             if settings
                 .keys()
                 .all(|k| matches!(k.as_str(), "outDir" | "base")) =>
         {
-            serve::deploy::upload(options, target, check, json, &native.deployment)?;
+            return serve::deploy::upload(options, targets, check, json, &native.deployment);
         }
-        ["rollback", target, id] if options.config.is_none() && settings.is_empty() => {
-            crate::deploy::rollback(target, id, check, json, &native.deployment)?;
+        ["rollback", targets @ .., id] if options.config.is_none() && settings.is_empty() => {
+            return crate::deploy::rollback(targets, id, check, json, &native.deployment);
         }
         _ => return Err(format!("NB5002 Unsupported {name} arguments\n{UI_HELP}")),
     }

@@ -24,6 +24,7 @@ pub(super) fn prepare(
     cfg: &Config,
     test: bool,
     install: bool,
+    profile: Profile,
 ) -> Result<(Metadata, Build)> {
     let package: Package = serde_json::from_slice(&fs::read(root.join("package.json"))?)?;
     let defaults = Default::default();
@@ -36,6 +37,10 @@ pub(super) fn prepare(
     let script = settings
         .build_script
         .as_deref()
+        .or_else(|| {
+            (profile == Profile::Debug && package.scripts.contains_key("build:debug"))
+                .then_some("build:debug")
+        })
         .or_else(|| (!server || package.scripts.contains_key("build")).then_some("build"));
     let payload = if server {
         let directory = settings
@@ -43,7 +48,7 @@ pub(super) fn prepare(
             .clone()
             .or_else(|| script.map(|_| PathBuf::from("dist")));
         if let Some(dir) = &directory {
-            crate::artifact::relative(dir)?;
+            crate::files::relative(dir)?;
         }
         let entry = settings.entry.clone().or(package.main).unwrap_or_else(|| {
             if let Some(dir) = &directory {
@@ -54,7 +59,7 @@ pub(super) fn prepare(
                 "index.js".into()
             }
         });
-        crate::artifact::relative(&entry)?;
+        crate::files::relative(&entry)?;
         if !matches!(
             entry.extension().and_then(|s| s.to_str()),
             Some("js" | "cjs" | "mjs")
@@ -71,7 +76,7 @@ pub(super) fn prepare(
             return Err("node.entry requires node.kind server".into());
         }
         let directory = settings.output.clone().unwrap_or_else(|| "dist".into());
-        crate::artifact::relative(&directory)?;
+        crate::files::relative(&directory)?;
         Payload::Static { directory }
     };
     let locked = |files: &&[&str]| files.iter().any(|s| root.join(s).is_file());

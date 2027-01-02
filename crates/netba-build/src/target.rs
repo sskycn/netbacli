@@ -70,3 +70,26 @@ pub fn suffix(target: &str) -> &'static str {
         ""
     }
 }
+
+pub(crate) fn normalize(name: &str) -> String {
+    if name == "host" {
+        return host();
+    }
+    let Some((os, rest)) = name.split_once('-') else {
+        return name.into();
+    };
+    let os = match os {
+        "macos" => "darwin",
+        "win" => "windows",
+        v => v,
+    };
+    let (arch, abi) = rest
+        .split_once('-')
+        .map_or((rest, ""), |(a, _)| (a, &rest[a.len()..]));
+    let arch = match arch {
+        "x86_64" | "x64" => "amd64",
+        "aarch64" => "arm64",
+        v => v,
+    };
+    format!("{os}-{arch}{abi}")
+}

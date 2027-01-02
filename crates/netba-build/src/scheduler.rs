@@ -36,7 +36,7 @@ pub fn parallel<T: Send>(
         }
         let mut results = Vec::with_capacity(count);
         for worker in workers {
-            results.extend(worker.join().map_err(|_| "Release worker panicked")?);
+            results.extend(worker.join().map_err(|_| "Build worker panicked")?);
         }
         results.sort_unstable_by_key(|(index, _)| *index);
         results.into_iter().map(|(_, result)| result).collect()

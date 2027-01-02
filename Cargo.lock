@@ -955,10 +955,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "netba-build"
+version = "0.1.0"
+dependencies = [
+ "netba-lock",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "walkdir",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "netba-cli"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
+ "netba-build",
  "netba-compiler",
  "netba-manager",
  "netba-release",
@@ -1036,16 +1051,13 @@ name = "netba-release"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "netba-lock",
- "rustix",
+ "netba-build",
  "serde",
  "serde_json",
  "sha2",
  "tar",
  "tempfile",
- "toml",
  "walkdir",
- "windows-sys 0.61.2",
  "zip",
 ]
 

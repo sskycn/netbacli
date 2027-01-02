@@ -1,10 +1,10 @@
 //! Top-level release dispatch. The explicit UI commands retain their grammar.
 use crate::{
-    cli::{self, Action, Globals},
+    cli::{Action, Globals},
     ui,
 };
-use netba_release::{Archive, Kind, Options};
-use std::{collections::HashSet, fs, path::PathBuf, process::ExitCode};
+use netba_release::Kind;
+use std::{fs, process::ExitCode};
 
 const HELP: &str = "netba release [DIRECTORY] [options]
 
@@ -32,99 +32,6 @@ Default directory: releases/v<VERSION>. Existing destinations are never replaced
 NetbaUI produces a verified site directly. See netba ui --help for UI options.
 Builds can run project code. Use --check to inspect the plan first.";
 
-fn parse(args: &[String]) -> Result<(Options, bool, cli::Invocation), String> {
-    let mut request = Options::default();
-    let mut check = false;
-    let mut seen = HashSet::new();
-    let mut rest = vec![];
-    let mut args = args.iter().cloned().peekable();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            rest.push(arg);
-            rest.extend(args);
-            break;
-        }
-        let (key, inline) = cli::split_option(&arg);
-        if !matches!(
-            key,
-            "--type"
-                | "--project"
-                | "--release-config"
-                | "--jobs"
-                | "--all"
-                | "--target"
-                | "--only"
-                | "--release-version"
-                | "--archive"
-                | "--no-archive"
-                | "--check"
-                | "--test"
-                | "--install"
-        ) {
-            rest.push(arg);
-            continue;
-        }
-        let canonical = if key == "--no-archive" {
-            "--archive"
-        } else {
-            key
-        };
-        if !seen.insert(canonical.to_owned()) {
-            return Err(format!("Duplicate or conflicting option {key}"));
-        }
-        let mut value = || cli::option_value(key, inline, &mut args, false);
-        match key {
-            "--project" => request.project = Some(value()?.into()),
-            "--jobs" => {
-                request.jobs = Some(
-                    value()?
-                        .parse()
-                        .map_err(|_| "Expected positive job count")?,
-                )
-            }
-            "--target" => request.targets = value()?.split(',').map(String::from).collect(),
-            "--only" => request.only = value()?.split(',').map(String::from).collect(),
-            "--release-config" => request.config = Some(value()?.into()),
-            "--release-version" => request.version = Some(value()?),
-            "--type" => {
-                request.kind = Some(
-                    serde_json::from_value(value()?.into())
-                        .map_err(|_| "Expected rust, go, js, ts or netbaui")?,
-                )
-            }
-            "--archive" => {
-                request.archive = Some(
-                    serde_json::from_value(value()?.into())
-                        .map_err(|_| "Expected auto, tar.gz, zip or none")?,
-                )
-            }
-            _ if inline.is_some() => return Err(format!("Unexpected value for {key}")),
-            "--all" => request.all = true,
-            "--no-archive" => request.archive = Some(Archive::None),
-            "--test" => request.test = true,
-            "--install" => request.install = true,
-            "--check" => check = true,
-            _ => unreachable!(),
-        }
-    }
-    let parsed = cli::parse(rest, true, Some("release"), false).map_err(|e| {
-        e.trim_start_matches("NB5002 ")
-            .split('\n')
-            .next()
-            .unwrap_or("")
-            .to_string()
-    })?;
-    let Action::Native(native) = &parsed.action else {
-        return Err("Expected release".into());
-    };
-    match &native.words[1..] {
-        [] => {}
-        [dir] if !dir.is_empty() => request.output = Some(PathBuf::from(dir)),
-        _ => return Err("Expected at most one output directory".into()),
-    }
-    Ok((request, check, parsed))
-}
-
 pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
     if flags.help || flags.version {
         let (key, text) = if flags.help {
@@ -139,7 +46,8 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let (mut request, check, parsed) = parse(args).map_err(|e| format!("NB5002 {e}"))?;
+    let (mut request, check, parsed) =
+        crate::build::parse(args, true).map_err(|e| format!("NB5002 {e}"))?;
     let Action::Native(mut native) = parsed.action else {
         unreachable!()
     };
@@ -188,14 +96,12 @@ pub fn run(args: &[String], flags: Globals) -> Result<ExitCode, String> {
         let ui_root = options.ui_root.map(|p| plan.root().join(p));
         let report = plan
             .execute_with_ui(|root, out| {
-                let mut opts = netba_tools::ProjectOptions {
+                let opts = netba_tools::ProjectOptions {
                     cwd: root.into(),
                     ui_root: ui_root.clone(),
                     ..Default::default()
                 };
-                netba_tools::check_ui(&mut opts)?;
-                ui::publish_member(opts, out.to_str().ok_or("Expected UTF-8 path")?, None)?;
-                Ok(())
+                crate::build::publish_ui(opts, out)
             })
             .map_err(|e| format!("NB5001 {e}"))?;
         if flags.json {

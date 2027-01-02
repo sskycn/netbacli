@@ -6,4 +6,5 @@
 /.kit-*/
 
 /releases/
-/.netba-release.lock
+.netba-release.lock
+/build/

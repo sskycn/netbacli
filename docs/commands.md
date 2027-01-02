@@ -11,7 +11,8 @@ Use `netba COMMAND` or `netba ui COMMAND`. `netba studio` shares `init`, `dev`, 
 | `new [DIR]`, `init [DIR]` | Scaffold minimal (default), shell, admin or workshop with `--template`. |
 | `dev`, `run` | Start the application preview. Add `--reload` for live refresh. |
 | `watch` | Rebuild on changes without opening a listener. Stop with Ctrl+C. |
-| `build [--manifest]` | Compile production pages and assets. Use `--analyze` for optimization details. |
+| `netba build [--target OS-ARCH,...] [--jobs N]` | [Build Rust, Go, JS, TS and NetbaUI](build.md). Use `--check --json` to preview or `--debug` for development. |
+| `netba ui build [--manifest]` | Compile production pages and assets. Use `--analyze` for optimization details. |
 | `check [--deep]` | Validate without publishing. Deep checks compare a previous production build. |
 | `test` | Check the rendered pages for accessibility and deprecated markup. |
 | `clean [--check]` | Preview with `--check`. Otherwise remove unchanged managed outputs. Preserve other files and the ownership ledger. Modified managed files block cleanup. |

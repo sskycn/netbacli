@@ -216,7 +216,11 @@ pub fn run(group: Group, args: &[String], globals: cli::Globals) -> Result<ExitC
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_tool(options: ProjectOptions, command: Command, json: bool) -> Result<ExitCode, String> {
+pub(crate) fn run_tool(
+    options: ProjectOptions,
+    command: Command,
+    json: bool,
+) -> Result<ExitCode, String> {
     let report = netba_tools::tools::execute_for_output(options, command, json)?;
     write_report(report, json)
 }

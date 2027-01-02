@@ -3,13 +3,13 @@ use std::{io, path::Path};
 // The early existence check is only a fast path. Another publisher may
 // create the destination during the build, even an empty directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn install_release(site: &Path, target: &Path) -> io::Result<()> {
+pub fn install_new(site: &Path, target: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, site, CWD, target, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
 #[cfg(windows)]
-pub fn install_release(site: &Path, target: &Path) -> io::Result<()> {
+pub fn install_new(site: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |path: &Path| -> io::Result<Vec<u16>> {
@@ -30,13 +30,13 @@ pub fn install_release(site: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn install_release(site: &Path, target: &Path) -> io::Result<()> {
+pub fn install_new(site: &Path, target: &Path) -> io::Result<()> {
     std::fs::rename(site, target)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::install_release;
+    use super::install_new;
     use std::fs;
 
     #[test]
@@ -47,14 +47,14 @@ mod tests {
         fs::create_dir(&site).unwrap();
         fs::write(site.join("index.html"), "new").unwrap();
         fs::create_dir(&target).unwrap();
-        assert!(install_release(&site, &target).is_err());
+        assert!(install_new(&site, &target).is_err());
         assert!(target.read_dir().unwrap().next().is_none());
         fs::remove_dir(&target).unwrap();
         fs::write(&target, "existing").unwrap();
-        assert!(install_release(&site, &target).is_err());
+        assert!(install_new(&site, &target).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "existing");
         fs::remove_file(&target).unwrap();
-        install_release(&site, &target).unwrap();
+        install_new(&site, &target).unwrap();
         assert_eq!(
             fs::read_to_string(target.join("index.html")).unwrap(),
             "new"

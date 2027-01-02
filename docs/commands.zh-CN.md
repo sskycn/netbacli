@@ -15,6 +15,7 @@
 | 更新内容 | `netba ui content [--write]` | 适用于 Studio 生成的内容站点，默认预览 |
 | 升级或恢复生成代码 | `netba ui upgrade [--rollback ID]` | 写入需要 `--write --expect HASH` |
 | 构建并校验应用 | `netba ui publish --json` | 可写入受管内容并深度校验 |
+| [多语言构建](build.zh-CN.md) | `netba build --target linux-amd64,linux-arm64 --jobs 2` | 支持 Rust、Go、JS、TS 和 NetbaUI，`--check --json` 预览，`--debug` 调试 |
 | [多语言本地发布](release.zh-CN.md) | `netba release [目录]` | 使用 `--target`、`--jobs` 和 `--only` 选择平台、并发和成员，`--check` 查看计划 |
 | [制品分发、安装与回滚](distribution.zh-CN.md) | `netba release push DIR`、`netba release pull NAME VERSION DIR` | 指定 `--github OWNER/REPO` 或 `--registry PATH_OR_URL` |
 | 管理本机版本 | `netba install --release DIR`、`netba update --release DIR` | `netba rollback NAME VERSION` 重新校验并切换登记 |
@@ -75,7 +76,7 @@ netba ui upgrade --check --json
 
 ## 统一入口和参数
 
-在项目根目录执行 `netba new` 或 `netba init`。已有项目可以直接执行 `netba build`。上表中的 UI 命令都可省略 `ui`。`studio` 共享 `init`、`dev`、`watch`、`build`、`check`、`test`、`clean`、`doctor`、`openapi`、`upgrade`、`content` 和 `publish`，但不支持 UI 专属命令及 `new`、`run`、`package`、`generate` 等别名。其他等价入口如下。
+在项目根目录执行 `netba new` 或 `netba init`。已有项目可以直接执行 `netba build`。顶层 `build` 会识别项目类型，混合项目可用 `netba ui build` 指定 UI 编译器。`studio` 共享 `init`、`dev`、`watch`、`build`、`check`、`test`、`clean`、`doctor`、`openapi`、`upgrade`、`content` 和 `publish`，但不支持 UI 专属命令及 `new`、`run`、`package`、`generate` 等别名。其他等价入口如下。
 
 | 命令 | 行为 |
 | --- | --- |

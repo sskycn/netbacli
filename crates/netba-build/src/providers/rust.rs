@@ -3,7 +3,12 @@ use crate::config::component;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata, Build)> {
+pub(super) fn prepare(
+    root: &Path,
+    cfg: &Config,
+    test: bool,
+    profile: Profile,
+) -> Result<(Metadata, Build)> {
     let manifest: toml::Table = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
     let defaults = Default::default();
     let settings = cfg.rust.as_ref().unwrap_or(&defaults);
@@ -33,7 +38,10 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
         name: name.map(String::from),
         version: version.map(String::from),
     };
-    let mut common = vec!["--release".to_owned()];
+    let mut common = vec![];
+    if profile == Profile::Release {
+        common.push("--release".to_owned());
+    }
     if settings
         .locked
         .unwrap_or_else(|| root.join("Cargo.lock").is_file())

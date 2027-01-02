@@ -25,6 +25,8 @@ fn takes_value(flag: &str) -> bool {
             "--ui-root"
                 | "--config"
                 | "--project"
+                | "--build-config"
+                | "--profile"
                 | "--release-config"
                 | "--jobs"
                 | "--target"

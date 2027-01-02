@@ -18,6 +18,7 @@ macro_rules! errln {
         let _ = writeln!(std::io::stderr().lock(), $($arg)*);
     }};
 }
+mod build;
 mod cli;
 mod deploy;
 mod distribution;
@@ -37,7 +38,9 @@ Usage: netba [ui | studio] <command> [options]
 
   new | init [DIR]       Create a project (--template minimal|shell|admin|workshop)
   dev | run | watch      Preview, or rebuild on edits without a listener
-  build | check | test   Build, verify or audit the project
+  build                  Build Rust, Go, JS, TS or NetbaUI projects
+    --target OS-ARCH,... --jobs N --only NAME,... --debug | --release
+  check | test           Verify or audit a NetbaUI project
   clean [--check]        Retire unchanged managed outputs, or preview the plan
   generate | openapi     Generate or sync pages from OpenAPI
   content | upgrade      Review content or generator changes
@@ -149,6 +152,9 @@ fn run(args: &[String], mut flags: cli::Globals) -> Result<ExitCode, String> {
             ui::run(Group::Studio, &session, flags)
         }
         Some("studio") => ui::run(Group::Studio, &args[1..], flags),
+        _ if cli::command_index(args).is_some_and(|i| args[i] == "build") => {
+            build::run(args, flags)
+        }
         _ if cli::command_index(args).is_some_and(|i| args[i] == "release") => {
             release::run(args, flags)
         }

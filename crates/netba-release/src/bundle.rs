@@ -53,7 +53,7 @@ pub struct Index {
 }
 
 pub fn regular(root: &Path, file: &str) -> Result<File> {
-    let path = crate::artifact::checked(root, Path::new(file))?;
+    let path = netba_build::checked(root, Path::new(file))?;
     if !path.is_file() {
         return Err(format!("Expected a regular release file: {file}").into());
     }

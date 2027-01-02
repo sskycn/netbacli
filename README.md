@@ -29,6 +29,17 @@ Serve the public static output with any ordinary web server. Keep private SSR se
 
 For visual editing, install the matching [Netba Studio](https://github.com/sskycn/netbastudio) host beside the executable or set `NETBA_STUDIO_BIN` to its absolute path. Run `netba studio` in a trusted project. Editor and application previews have separate origins.
 
+## Multi-language builds
+
+Run `netba build` in a Rust, Go, JS, TS or NetbaUI project. Native builds default to release mode for the host. Use `--debug` for development. See [build configuration, targets and workspaces](docs/build.md).
+
+```sh
+netba build --check --json
+netba build --test
+# In a Rust or Go project with a cross toolchain
+netba build --target linux-amd64,linux-arm64 --jobs 2
+```
+
 ## Local releases
 
 Run these commands in a trusted Rust, Go, JavaScript, TypeScript or NetbaUI project. Install the corresponding toolchain for external projects. See [multi-project releases, cross builds and Node services](docs/release.md) · [Distribution, installation and rollback](docs/distribution.md).

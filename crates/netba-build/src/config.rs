@@ -28,9 +28,35 @@ pub enum Archive {
     None,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    Debug,
+    #[default]
+    Release,
+}
+impl Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Settings {
+    pub jobs: Option<usize>,
+    pub targets: Option<Vec<String>>,
+    pub profile: Option<Profile>,
+    pub out_dir: Option<PathBuf>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Config {
+    pub build: Option<Settings>,
     pub schema_version: Option<u32>,
     pub path: Option<PathBuf>,
     pub jobs: Option<usize>,
@@ -63,6 +89,7 @@ pub(crate) struct Go {
     pub main: Option<String>,
     pub cgo: Option<bool>,
     pub trimpath: Option<bool>,
+    pub tags: Vec<String>,
     pub ldflags: Option<Vec<String>>,
 }
 
@@ -77,16 +104,38 @@ pub(crate) struct Node {
 }
 
 impl Config {
-    pub fn read(root: &Path, file: Option<&Path>) -> Result<Self> {
-        let path = root.join(file.unwrap_or(Path::new("netba.release.json")));
+    pub fn read(root: &Path, file: Option<&Path>, release: bool) -> Result<Self> {
+        // Read exactly one file. A dedicated release config retains precedence
+        // for release, while builds prefer the shared project description.
+        let default = if (release && root.join("netba.release.json").try_exists()?)
+            || !root.join("netba.json").try_exists()?
+        {
+            "netba.release.json"
+        } else {
+            "netba.json"
+        };
+        let path = root.join(file.unwrap_or(Path::new(default)));
         if file.is_none() && !path.try_exists()? {
             return Ok(Self::default());
         }
         let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let cfg: Self =
+        let mut cfg: Self =
             serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?;
         if cfg.schema_version.unwrap_or(1) != 1 {
             return Err("Expected schemaVersion 1".into());
+        }
+        if let Some(settings) = &mut cfg.build {
+            if let Some(targets) = settings.targets.take() {
+                if !cfg.targets.is_empty() {
+                    return Err("Choose targets or build.targets".into());
+                }
+                cfg.targets = targets;
+            }
+            if let Some(jobs) = settings.jobs
+                && cfg.jobs.replace(jobs).is_some()
+            {
+                return Err("Choose jobs or build.jobs".into());
+            }
         }
         Ok(cfg)
     }

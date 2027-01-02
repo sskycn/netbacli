@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata, Build)> {
+pub(super) fn prepare(
+    root: &Path,
+    cfg: &Config,
+    test: bool,
+    profile: Profile,
+) -> Result<(Metadata, Build)> {
     let module = fs::read_to_string(root.join("go.mod"))?;
     let path = module
         .lines()
@@ -16,7 +21,7 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
     let settings = cfg.go.as_ref().unwrap_or(&defaults);
     let main = if let Some(main) = &settings.main {
         if main != "." {
-            crate::artifact::relative(Path::new(main))?;
+            crate::files::relative(Path::new(main))?;
         }
         if main == "." || main.starts_with("./") {
             main.clone()
@@ -40,7 +45,11 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
         match entries.as_slice() {
             [] => ".".into(),
             [entry] => entry.clone(),
-            _ => return Err("Multiple Go commands. Set go.main in netba.release.json".into()),
+            _ => {
+                return Err(
+                    "Multiple Go commands. Set go.main in the project configuration".into(),
+                );
+            }
         }
     } else {
         ".".into()
@@ -54,16 +63,35 @@ pub(super) fn prepare(root: &Path, cfg: &Config, test: bool) -> Result<(Metadata
             .map(String::from)
     };
     let mut steps = vec![];
-    if test {
-        steps.push(Step::new("go", &["test", "./..."]));
-    }
     let mut build = Step::new("go", &["build", "-o", "<stage>/binary"]);
-    if settings.trimpath.unwrap_or(true) {
+    if !settings.tags.is_empty() {
+        for tag in &settings.tags {
+            crate::component(tag)?;
+        }
+        build
+            .args
+            .push(format!("-tags={}", settings.tags.join(",")));
+    }
+    if test {
+        let mut tests = Step::new("go", &["test"]);
+        if !settings.tags.is_empty() {
+            tests
+                .args
+                .push(format!("-tags={}", settings.tags.join(",")));
+        }
+        tests.args.push("./...".into());
+        steps.push(tests);
+    }
+    if profile == Profile::Debug {
+        build.args.push("-gcflags=all=-N -l".into());
+    }
+    if settings.trimpath.unwrap_or(profile == Profile::Release) {
         build.args.push("-trimpath".into());
     }
     let flags = match &settings.ldflags {
         Some(flags) => flags.join(" "),
-        None => "-s -w".into(),
+        None if profile == Profile::Release => "-s -w".into(),
+        None => String::new(),
     };
     if !flags.is_empty() {
         build.args.push(format!("-ldflags={flags}"));

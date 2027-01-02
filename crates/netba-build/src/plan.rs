@@ -1,8 +1,8 @@
 //! Expand configuration into an ordered list of independent build tasks.
 use crate::{
-    Archive, Kind, Options, Result, artifact,
+    Archive, Kind, Options, Profile, Result,
     config::{self, Config, component},
-    providers, target,
+    files, providers, target,
 };
 use serde::Serialize;
 use std::{
@@ -26,11 +26,17 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 
 #[derive(Serialize)]
 pub struct Plan {
-    pub(super) version: String,
-    pub(super) commit: Option<String>,
-    pub(super) output: PathBuf,
-    pub(super) jobs: usize,
-    pub(super) checksum: bool,
+    #[serde(skip)]
+    pub profile: Profile,
+    #[serde(skip)]
+    pub(crate) release: bool,
+    #[serde(skip)]
+    pub custom_output: bool,
+    pub version: String,
+    pub commit: Option<String>,
+    pub output: PathBuf,
+    pub jobs: usize,
+    pub checksum: bool,
     #[serde(flatten)]
     layout: Layout,
 }
@@ -49,7 +55,7 @@ enum Layout {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Task {
+pub struct Task {
     pub root: PathBuf,
     pub name: String,
     #[serde(rename = "type")]
@@ -77,13 +83,13 @@ impl Plan {
             Layout::Batch { kind, .. } => *kind,
         }
     }
-    pub(super) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         match &self.layout {
             Layout::Single(t) => &t.name,
             Layout::Batch { name, .. } => name,
         }
     }
-    pub(super) fn tasks(&self) -> &[Task] {
+    pub fn tasks(&self) -> &[Task] {
         match &self.layout {
             Layout::Single(t) => std::slice::from_ref(t),
             Layout::Batch { tasks, .. } => tasks,
@@ -159,22 +165,24 @@ fn members<'a>(
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(format!("Duplicate project {name}").into());
         }
-        if member.projects.is_some()
+        if member.build.is_some()
+            || member.projects.is_some()
             || member.jobs.is_some()
             || member.schema_version.is_some()
             || member.version.is_some()
             || member.checksum.is_some()
         {
             return Err(
-                "Set projects, jobs, schemaVersion, version and checksum on the root only".into(),
+                "Set build, projects, jobs, schemaVersion, version and checksum on the root only"
+                    .into(),
             );
         }
         let path = member.path.as_deref().ok_or("Missing project path")?;
-        artifact::relative(path)?;
+        files::relative(path)?;
         if !options.only.is_empty() && !options.only.iter().any(|s| s == name) {
             continue;
         }
-        let dir = artifact::checked(root, path)?.canonicalize()?;
+        let dir = files::checked(root, path)?.canonicalize()?;
         if !dir.is_dir() || !dir.starts_with(root) || !dirs.insert(dir.clone()) {
             return Err(format!("Invalid or duplicate project path: {}", path.display()).into());
         }
@@ -186,7 +194,13 @@ fn members<'a>(
     Ok(selected)
 }
 
-fn expand(root: &Path, cfg: &Config, options: &Options) -> Result<(Vec<Task>, Option<String>)> {
+fn expand(
+    root: &Path,
+    cfg: &Config,
+    options: &Options,
+    profile: Profile,
+    release: bool,
+) -> Result<(Vec<Task>, Option<String>)> {
     let workspace = cfg.projects.is_some();
     let mut tasks = vec![];
     let mut package_version = None;
@@ -209,6 +223,7 @@ fn expand(root: &Path, cfg: &Config, options: &Options) -> Result<(Vec<Task>, Op
             member,
             options.test && !ui,
             options.install && node,
+            profile,
         )?;
         let name = member
             .name
@@ -252,6 +267,7 @@ fn expand(root: &Path, cfg: &Config, options: &Options) -> Result<(Vec<Task>, Op
                 ui && !workspace,
             );
             if ui
+                && release
                 && (!member.include.is_empty()
                     || !workspace
                         && (archive != Archive::None || options.test || cfg.checksum.is_some()))
@@ -264,7 +280,11 @@ fn expand(root: &Path, cfg: &Config, options: &Options) -> Result<(Vec<Task>, Op
                 kind,
                 target: target.clone(),
                 archive,
-                include: member.include.clone(),
+                include: if release || server {
+                    member.include.clone()
+                } else {
+                    vec![]
+                },
                 build: build.clone(),
             });
         }
@@ -317,23 +337,71 @@ impl Task {
             _ => {}
         }
         for path in sources {
-            artifact::relative(path)?;
+            files::relative(path)?;
             let source = self.root.join(path);
             if output.starts_with(&source) || source.starts_with(output) {
-                return Err(format!("Release directory overlaps input {}", path.display()).into());
+                return Err(format!("Output directory overlaps input {}", path.display()).into());
             }
         }
         Ok(())
     }
 }
 
+// Resolve aliases of existing parents before checking a future managed
+// output against a script directory. Never follow a link at the leaf.
+fn managed_output(output: PathBuf) -> Result<PathBuf> {
+    let name = output.file_name().ok_or("Expected a build directory")?;
+    let parent = output.parent().ok_or("Missing build parent")?;
+    for ancestor in parent.ancestors() {
+        if ancestor.try_exists()? {
+            let suffix = parent.strip_prefix(ancestor)?;
+            if suffix
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            {
+                return Err("Cannot resolve build directory through a missing parent".into());
+            }
+            let path = ancestor.canonicalize()?.join(suffix).join(name);
+            if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                return Err("Build output cannot be a symlink".into());
+            }
+            return Ok(path);
+        }
+    }
+    Err("No existing ancestor of build directory".into())
+}
+
 pub fn plan(options: Options) -> Result<Plan> {
+    create(options, false)
+}
+pub fn release_plan(options: Options) -> Result<Plan> {
+    create(options, true)
+}
+
+fn create(mut options: Options, release: bool) -> Result<Plan> {
     let root = options
         .project
         .as_deref()
         .unwrap_or(Path::new("."))
         .canonicalize()?;
-    let cfg = Config::read(&root, options.config.as_deref())?;
+    let mut cfg = Config::read(&root, options.config.as_deref(), release)?;
+    let settings = cfg.build.take().unwrap_or_default();
+    let profile = if release {
+        Profile::Release
+    } else {
+        options.profile.or(settings.profile).unwrap_or_default()
+    };
+    let normalize = |list: &mut Vec<String>| {
+        for target in list {
+            *target = target::normalize(target);
+        }
+    };
+    normalize(&mut options.targets);
+    normalize(&mut cfg.targets);
+    for project in cfg.projects.iter_mut().flatten() {
+        normalize(&mut project.targets);
+    }
+
     let workspace = cfg.projects.is_some();
     if options.all && !options.targets.is_empty() {
         return Err("Choose --all or --target".into());
@@ -348,20 +416,35 @@ pub fn plan(options: Options) -> Result<Plan> {
     if !(1..=64).contains(&jobs) {
         return Err("Expected 1 to 64 jobs".into());
     }
-    let (mut tasks, package_version) = expand(&root, &cfg, &options)?;
+    let (mut tasks, package_version) = expand(&root, &cfg, &options, profile, release)?;
     let (version, commit) =
         resolve_version(&root, options.version.or(cfg.version), package_version)?;
-    let output = root.join(
-        options
-            .output
-            .unwrap_or_else(|| PathBuf::from("releases").join(format!("v{version}"))),
-    );
+    let custom_output = options.output.is_some() || settings.out_dir.is_some();
+    let output = root.join(options.output.unwrap_or_else(|| {
+        if release {
+            PathBuf::from("releases").join(format!("v{version}"))
+        } else if !workspace && tasks[0].kind == Kind::Netbaui {
+            settings.out_dir.unwrap_or_else(|| "dist".into())
+        } else {
+            settings.out_dir.unwrap_or_else(|| "build".into())
+        }
+    }));
     if output.file_name().is_none() {
         return Err("Expected new output directory".into());
     }
+    let output = if release || !workspace && tasks[0].kind == Kind::Netbaui {
+        output
+    } else {
+        managed_output(output)?
+    };
     let jobs = jobs.min(tasks.len());
     let mut seen = BTreeSet::new();
     for task in &mut tasks {
+        if !release
+            && (task.name.eq_ignore_ascii_case("build.json") || task.root.starts_with(&output))
+        {
+            return Err("Build output conflicts with the project or manifest".into());
+        }
         task.check_sources(&output)?;
         task.build
             .configure(&task.target, seen.insert(task.root.clone()), jobs)?;
@@ -389,6 +472,9 @@ pub fn plan(options: Options) -> Result<Plan> {
         }
     };
     Ok(Plan {
+        profile,
+        custom_output,
+        release,
         version,
         commit,
         output,

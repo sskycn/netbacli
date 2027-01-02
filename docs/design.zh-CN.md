@@ -2,17 +2,20 @@
 
 [English](design.md) · [迁移明细](migration.zh-CN.md) · [命令](commands.zh-CN.md)
 
-Workspace 按依赖边界划分为七个包。项目配置、构建、资源优化和开发预览共用一张增量依赖图，因此保留在同一 crate 内。诊断随着编译结果传递，避免不同宿主重新解析错误文本。
+Workspace 按依赖边界划分为八个包。项目配置、构建、资源优化和开发预览共用一张增量依赖图，因此保留在同一 crate 内。诊断随着编译结果传递，避免不同宿主重新解析错误文本。
 
 | 包 | 职责 | 仓库内依赖 |
 | --- | --- | --- |
-| netba-cli | netba 入口、参数、信号、输出、发布站点、部署和编辑器启动 | tools、compiler、manager、release |
-| netba-release | 项目识别、发布计划、原生工具调用、流式打包、摘要与原子安装 | lock |
+| netba-cli | netba 入口、参数、信号、输出、发布站点、部署和编辑器启动 | tools、compiler、manager、build、release |
+| netba-build | [多语言构建](build.zh-CN.md)、工具链、目标映射、并行调度、文件收集、受管输出 | lock |
+| netba-release | 版本化发布、流式打包、摘要、制品校验与安装 | build |
 | netba-tools | 共享命令、元数据、代码生成、OpenAPI、审阅、升级、发布、运行库校验 | compiler、lock |
 | netba-compiler | HTML 组件、SWC 转换、项目配置、构建图、缓存、资源、SSR 模板、监听与预览 | 可选 encoding、lock |
 | netbaui-encoding | 压缩与编码 | 无 |
 | netba-manager | 描述文件校验、本地注册、构造产品调用 | lock |
 | netba-lock | 跨进程共享锁、独占锁、锁文件身份检查 | 无 |
+
+构建和发布从同一份任务计划调用语言适配器。准备步骤每个项目执行一次，目标任务按并发预算运行。构建命令将文件写入按项目、目标、模式划分的目录，发布命令从相同的文件集合直接生成归档。NetbaUI 由 CLI 回调接入，通用引擎无需链接 UI 编译器。
 
 [制品分发、安装与回滚](distribution.zh-CN.md)由 CLI 选择目录、HTTP 或 GitHub 传输方式。netba-release 统一验证清单、归档和展开后的文件。netba-manager 在写锁内核对旧登记并提交新版本。应用与 UI 复用 SSH 传输和原子切换逻辑，分别使用独立的版本目录。部署参数由 CLI 解析，制品无法指定服务或命令。远端脚本在同一个目录锁内执行切换、可选的 systemd 重启和 HTTP 检查。失败恢复只尝试一次，复用版本校验与启动逻辑，无需额外 SSH 连接。
 

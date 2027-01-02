@@ -30,7 +30,7 @@ Use a dedicated public output tree for JS/TS. The script must remove stale files
 
 ## Configuration
 
-The optional `netba.release.json` lives at the project root. Replace it with `--release-config FILE`. Paths are relative to the selected root. UI `--config FILE` still selects a UI configuration and resolves explicit site output relative to it. Unknown fields and incompatible provider settings fail.
+Release prefers `netba.release.json` at the project root and falls back to the [shared build configuration](build.md) in `netba.json`. It loads one file and ignores `build.profile` and `build.outDir` for release builds. Replace it with `--release-config FILE`. Paths are relative to the selected root. UI `--config FILE` still selects a UI configuration and resolves explicit site output relative to it. Unknown fields and incompatible provider settings fail.
 
 ```json
 {

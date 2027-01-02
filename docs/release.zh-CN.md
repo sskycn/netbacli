@@ -30,7 +30,7 @@ JS/TS 的构建脚本应维护独立的公开输出目录并移除旧文件。Ne
 
 ## 配置
 
-默认读取项目根目录下可选的 `netba.release.json`。可用 `--release-config FILE` 替换它。相对路径以项目根目录为准。UI 的 `--config FILE` 仍指向 UI 配置，显式站点输出目录相对于该配置。未知字段和不匹配的语言配置会报错。
+优先读取项目根目录下的 `netba.release.json`，缺失时读取[共享构建配置](build.zh-CN.md) `netba.json`。两者不会合并。发布使用 release 模式，忽略 `build.profile` 和 `build.outDir`。可用 `--release-config FILE` 替换它。相对路径以项目根目录为准。UI 的 `--config FILE` 仍指向 UI 配置，显式站点输出目录相对于该配置。未知字段和不匹配的语言配置会报错。
 
 ```json
 {

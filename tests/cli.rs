@@ -1303,3 +1303,23 @@ fn workspace_ui_site_keeps_the_verified_manifest() {
     assert_eq!(report["type"], "workspace");
     kit.run(&["serve", "--out-dir", "out/site/web", "--check"]);
 }
+
+#[test]
+fn build_dispatch_preserves_standalone_ui_and_verifies_workspace_sites() {
+    let kit = Kit::new();
+    kit.run(&["init", "front"]);
+    let plan = kit.json(&["build", "--project", "front", "--check", "--json"], 0);
+    assert_eq!(plan["type"], "netbaui");
+    assert_eq!(plan["tasks"][0]["target"], "web");
+    assert!(!kit.file("front/dist").exists());
+    kit.run(&["build", "--project", "front", "--manifest", "--analyze"]);
+    kit.run(&["serve", "--out-dir", "front/dist", "--check"]);
+    fs::write(
+        kit.file("netba.json"),
+        r#"{"projects":[{"name":"ui","path":"front"}]}"#,
+    )
+    .unwrap();
+    let report = kit.json(&["build", "--test", "--json"], 0);
+    assert_eq!(report["artifacts"][0]["path"], "ui/web/release");
+    kit.run(&["serve", "--out-dir", "build/ui/web/release", "--check"]);
+}

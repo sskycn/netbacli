@@ -4,7 +4,7 @@ mod go;
 mod node;
 mod rust;
 
-use crate::{Kind, Result, config::Config};
+use crate::{Kind, Profile, Result, config::Config};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -15,7 +15,7 @@ use std::{
 };
 
 #[derive(Clone, Serialize)]
-pub(crate) struct Step {
+pub struct Step {
     program: String,
     args: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -53,7 +53,7 @@ impl Step {
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "source", rename_all = "camelCase")]
-pub(crate) enum Payload {
+pub enum Payload {
     Cargo {
         bins: Vec<String>,
     },
@@ -70,7 +70,7 @@ pub(crate) enum Payload {
 }
 
 #[derive(Clone, Serialize)]
-pub(crate) struct Build {
+pub struct Build {
     pub steps: Vec<Step>,
     #[serde(flatten)]
     pub payload: Payload,
@@ -88,14 +88,15 @@ pub(crate) fn prepare(
     cfg: &Config,
     test: bool,
     install: bool,
+    profile: Profile,
 ) -> Result<(Metadata, Build)> {
     if install && !matches!(kind, Kind::Js | Kind::Ts) {
         return Err("--install requires js or ts".into());
     }
     match kind {
-        Kind::Rust => rust::prepare(root, cfg, test),
-        Kind::Go => go::prepare(root, cfg, test),
-        Kind::Js | Kind::Ts => node::prepare(root, cfg, test, install),
+        Kind::Rust => rust::prepare(root, cfg, test, profile),
+        Kind::Go => go::prepare(root, cfg, test, profile),
+        Kind::Js | Kind::Ts => node::prepare(root, cfg, test, install, profile),
         Kind::Workspace => Err("Use projects to define a workspace".into()),
         Kind::Netbaui => Ok((
             Metadata::default(),

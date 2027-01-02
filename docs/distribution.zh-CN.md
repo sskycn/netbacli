@@ -71,4 +71,40 @@ netba rollback ops@host:/srv/api "$PREVIOUS_RELEASE_ID"
 
 示例中的 cross 是联合发布目录。单项目省略 `--only`，只有一个目标时可省略 `--target`。选择与服务器匹配的 Linux 目标或 web。Node 服务须在匹配的 Linux 环境中打包。部署前确认本地有 ssh 和 tar，主机密钥已经核实，可非交互登录。远端需有 POSIX sh、flock、GNU tar、findutils 和 coreutils。每个应用预建独占、初始为空的真实绝对目录，不与 UI 站点共用。远端无需安装 Netba。
 
-本地解包后重新生成传输包。远端加锁、核验文件和执行权限清单，在 `.netba-releases` 中保留各版本，原子切换 `current` 链接。目录及可执行文件权限为 0755，其他文件为 0644。应用或静态服务器应从 current 加载。回滚参数使用部署结果的 `previous` 或此前记录的 `release`，均为 64 位摘要，首次部署没有前一版本。回滚会重新校验目标。服务重启、健康检查和数据迁移由运维流程负责。连接和总时限分别用 `--connect-timeout`、`--timeout` 设置，默认 15 和 300 秒。SSH 超时后先检查远端 current 再决定是否重试。
+本地解包后重新生成传输包。远端加锁、核验文件和执行权限清单，在 `.netba-releases` 中保留各版本，原子切换 `current` 链接。目录及可执行文件权限为 0755，其他文件为 0644。应用或静态服务器应从 current 加载。回滚参数使用部署结果的 `previous` 或此前记录的 `release`，均为 64 位摘要，首次部署没有前一版本。回滚会重新校验目标。不传服务或健康检查参数时，仅切换文件。连接和总时限分别用 `--connect-timeout`、`--timeout` 设置，默认 15 和 300 秒。SSH 超时后先检查远端 current 再决定是否重试。
+
+## 自动重启、健康检查和失败回滚
+
+应用、静态站点部署及手动远程回滚共用这些选项。下面假设远端已有 `api.service`，从 `/srv/api/current/api` 启动，在 `127.0.0.1:8080/ready` 报告就绪。先执行离线预检。
+
+```sh
+netba deploy ops@host:/srv/api --release ./cross --only api --target linux-amd64 \
+  --service api --health-url http://127.0.0.1:8080/ready --check --json
+
+netba deploy ops@host:/srv/api --release ./cross --only api --target linux-amd64 \
+  --service api --health-url http://127.0.0.1:8080/ready \
+  --restart-timeout 20 --health-timeout 45 --health-interval 2 --json
+
+netba rollback ops@host:/srv/api "$PREVIOUS_RELEASE_ID" \
+  --service api --health-url http://127.0.0.1:8080/ready --json
+```
+
+| 参数 | 行为 |
+| --- | --- |
+| `--service UNIT` | 重启一个已加载的 systemd 服务，再用 `is-active` 确认运行状态。可省略 `.service` 后缀，支持 `api@prod` 这样的具体实例 |
+| `--service-scope system` | 默认使用系统管理器。用户单元改用 `--service-scope user` |
+| `--restart-timeout 30` | 每次 systemctl 调用的超时秒数，包括预检和恢复 |
+| `--health-url URL` | 在远端用 curl 发起 GET，仅接受 2xx。允许 HTTP 或 HTTPS 的 127.0.0.1、localhost、[::1]，不带凭据、查询或片段。禁用代理、跳转和 curl 配置 |
+| `--health-timeout 30` | 每个版本的整个就绪窗口，含等待间隔。首次立即检查，单次请求最长 3 秒 |
+| `--health-interval 1` | 未就绪时等待的秒数。所有时间均使用正整数秒 |
+
+只传 `--service` 会重启并检查运行状态。只传 `--health-url` 时不会操作进程，适合能直接读取 current 的静态站点。两者同时使用时，依次重启、检查 HTTP、确认服务仍在运行。让探针直接命中本机部署实例，避免缓存或其他实例误报成功。每次部署和手动回滚都需要显式传入所需选项。预检只显示 `activation` 计划，不验证远端环境。
+
+远端需提供 GNU timeout 及所选功能对应的 systemctl 和 curl。SSH 用户必须具有非交互操作该单元的权限，CLI 不调用 sudo，也不创建单元。用户级管理器需要能在 SSH 退出后继续运行。重启会中断现有进程，请将日志、数据和配置放在版本目录之外。
+
+**故障处理**
+
+1. 切换前检查所需工具、单元加载状态和文件完整性。检查失败不切换。远端目录锁覆盖切换、重启、探测和恢复。
+2. 重启、运行状态或 HTTP 检查失败时，重新校验前一版本，原子切回后按同一策略重启并再次检查。恢复最多一次。即使恢复成功，原命令仍以非零状态退出，`--json` 的 `error.message` 会记录原因和恢复结果。
+3. 首次激活失败会撤销 current，并在指定服务时尝试停止该单元。重复激活当前版本失败时保留原链接。旧版本校验失败或链接已被外部改动时拒绝覆盖。恢复后仍不健康时保留已恢复的链接并报告失败。失败制品保留供排查，数据库和业务数据不会随之回滚。
+4. 为 `--timeout` 留足传输、两次启动和两轮健康检查的时间。客户端超时、SSH 中断或主机故障可能导致结果未知，重试前在远端确认 `readlink current`、`systemctl is-active api.service` 和就绪端点。

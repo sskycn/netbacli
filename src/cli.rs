@@ -1,9 +1,9 @@
 //! Project arguments shared by UI and Studio. Parsing never starts a server or
 //! touches project files. OpenAPI retains its own versioned diagnostic report.
-use crate::openapi;
+use crate::{deploy, openapi};
 use netba_tools::{Command, ProjectOptions, ToolReport, Upgrade};
 use serde_json::Value;
-use std::{collections::HashSet, num::NonZeroU32, path::PathBuf};
+use std::{collections::HashSet, path::PathBuf};
 
 pub const HELP: &str = "Netba Studio · local development environment
   netbastudio dev [--config FILE] [--reload] [--no-studio] [--host HOST] [--port NUMBER] [--base /path/]
@@ -19,35 +19,34 @@ pub const HELP: &str = "Netba Studio · local development environment
   --help  --version";
 
 fn takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--ui-root"
-            | "--config"
-            | "--project"
-            | "--release-config"
-            | "--jobs"
-            | "--target"
-            | "--only"
-            | "--type"
-            | "--release-version"
-            | "--archive"
-            | "--output"
-            | "-o"
-            | "--src"
-            | "--pages"
-            | "--base"
-            | "--host"
-            | "--port"
-            | "--out-dir"
-            | "--asset-mode"
-            | "--html-mode"
-            | "--css-mode"
-            | "--js-mode"
-            | "--template"
-            | "--ssr"
-            | "--connect-timeout"
-            | "--timeout"
-    )
+    deploy::recognizes(flag)
+        || matches!(
+            flag,
+            "--ui-root"
+                | "--config"
+                | "--project"
+                | "--release-config"
+                | "--jobs"
+                | "--target"
+                | "--only"
+                | "--type"
+                | "--release-version"
+                | "--archive"
+                | "--output"
+                | "-o"
+                | "--src"
+                | "--pages"
+                | "--base"
+                | "--host"
+                | "--port"
+                | "--out-dir"
+                | "--asset-mode"
+                | "--html-mode"
+                | "--css-mode"
+                | "--js-mode"
+                | "--template"
+                | "--ssr"
+        )
 }
 
 pub fn command_index(args: &[String]) -> Option<usize> {
@@ -67,18 +66,12 @@ pub fn command_index(args: &[String]) -> Option<usize> {
 }
 
 #[derive(Default)]
-pub struct Timeouts {
-    pub connect: Option<NonZeroU32>,
-    pub total: Option<NonZeroU32>,
-}
-
-#[derive(Default)]
 pub struct Native {
     pub words: Vec<String>,
     pub ssr: Option<PathBuf>,
     pub check: bool,
     pub analyze: bool,
-    pub timeouts: Timeouts,
+    pub deployment: deploy::Options,
 }
 
 /// A host decides how to dispatch interactive requests.
@@ -240,17 +233,13 @@ pub fn parse(
             "--ssr" if matches!(native_command, Some("serve" | "preview" | "release")) => {
                 native.ssr = Some(value()?.into());
             }
-            "--connect-timeout" | "--timeout"
-                if matches!(native_command, Some("deploy" | "rollback")) =>
+            _ if matches!(native_command, Some("deploy" | "rollback"))
+                && deploy::recognizes(key) =>
             {
-                let seconds = value()?
-                    .parse::<NonZeroU32>()
-                    .map_err(|_| format!("NB5002 Expected positive seconds for {key}"))?;
-                if key == "--connect-timeout" {
-                    native.timeouts.connect = Some(seconds);
-                } else {
-                    native.timeouts.total = Some(seconds);
-                }
+                native
+                    .deployment
+                    .set(key, &value()?)
+                    .map_err(|e| format!("NB5002 {e}"))?;
             }
             "--template" => template = Some(value()?),
             "--config" => options.config = Some(value()?.into()),
@@ -312,10 +301,14 @@ pub fn parse(
     if let Some(name) = native_command {
         if mode != Some(name)
             || template.is_some()
-            || (check && !matches!(name, "serve" | "preview" | "deploy"))
+            || (check && !matches!(name, "serve" | "preview" | "deploy" | "rollback"))
         {
             return Err(format!("NB5002 Invalid {name} options"));
         }
+        native
+            .deployment
+            .validate()
+            .map_err(|e| format!("NB5002 {e}"))?;
         native.words = positional;
         native.check = check;
         return Ok(Invocation {

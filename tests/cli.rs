@@ -359,6 +359,8 @@ fn release_and_deploy_options_share_project_argument_rules() {
             "deploy",
             "web:/site",
             "--out-dir=-site",
+            "--health-url=http://localhost:8080/ready",
+            "--health-timeout=2",
             "--timeout=5",
             "--check",
             "--json",
@@ -366,6 +368,24 @@ fn release_and_deploy_options_share_project_argument_rules() {
         0,
     );
     assert_eq!(plan["activated"], false);
+    assert_eq!(plan["activation"]["autoRollback"], true);
+    assert_eq!(plan["activation"]["healthTimeout"], 2);
+    let rollback = kit.json(
+        &[
+            "rollback",
+            "web:/site",
+            &"a".repeat(64),
+            "--service",
+            "api@prod",
+            "--service-scope=user",
+            "--check",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(rollback["activation"]["service"], "api@prod.service");
+    assert_eq!(rollback["activation"]["serviceScope"], "user");
+    assert_eq!(rollback["activated"], false);
     for flags in [
         &["deploy", "web:/site", "--timeout=0"][..],
         &["deploy", "web:/site", "--connect-timeout", "-1"],

@@ -84,3 +84,76 @@ if sh "$script" "$root" "$second" rollback 2>error; then exit 1; fi
 grep -q 'Release contents differ' error
 test "$(cat service/current/worker)" = v1
 printf '%s\n' 'Linux application deploy, permissions and rollback checks passed'
+
+# Service manager double. Record the revision visible to every operation and
+# simulate missing units, start failures, inactive units and slow restarts.
+export STATE="$work"
+mkdir bin
+cat > bin/systemctl <<'MOCK'
+#!/bin/sh
+set -eu
+[ "$1" = --user ] && [ "$2" = --no-ask-password ] || exit 2
+for last in "$@"; do :; done
+[ "$last" = worker.service ] || exit 2
+version=$(cat current/worker 2>/dev/null || echo none)
+echo "$3 $version" >> "$STATE/ops"
+case "$3:${FAULT:-}:$version" in
+  show:missing:*) echo not-found ;;
+  show:*) echo loaded ;;
+  restart:broken:v3|restart:all:*) exit 1 ;;
+  restart:slow:v3) exec sleep 15 ;;
+  is-active:inactive:v3) exit 1 ;;
+  restart:*|is-active:*|stop:*) ;;
+  *) exit 2 ;;
+esac
+MOCK
+chmod +x bin/systemctl
+export PATH="$work/bin:$PATH"
+third=$(application v3)
+managed() {
+    sh "$script" "$root" "$third" "$1" worker.service user 1 - 2 1
+}
+reject() {
+    : > ops
+    if FAULT="$1" managed "$2" >out 2>error; then exit 1; fi
+    test ! -s out
+    test "$(cat service/current/worker)" = v1
+}
+reject missing application < v3.tar
+grep -q 'Service not loaded' error
+test "$(cat ops)" = "show v1"
+reject broken application < v3.tar
+test "$(cat ops)" = "show v1
+restart v3
+restart v1
+is-active v1"
+grep -q "Automatic rollback succeeded: $first" error
+reject inactive rollback
+grep -q 'Service is not active' error
+grep -q "Automatic rollback succeeded: $first" error
+reject slow rollback
+grep -q "Automatic rollback succeeded: $first" error
+reject all rollback
+grep -q 'Automatic rollback failed' error
+test "$(grep -c '^restart' ops)" = 2
+test "$(managed rollback)" = "$first"
+test "$(cat service/current/worker)" = v3
+# A failed first activation has no working predecessor to restore.
+root=$(pwd -P)/initial
+mkdir initial
+if FAULT=broken managed application < v3.tar 2>error; then exit 1; fi
+test ! -L initial/current
+grep -q 'No previous release' error
+test "$(tail -1 ops)" = "stop none"
+printf '%s\n' 'Service restart, timeout, status, first deployment and recovery checks passed'
+
+# Never reactivate a damaged predecessor, even when the candidate fails.
+root=$(pwd -P)/service
+if FAULT=broken managed rollback 2>error; then exit 1; fi
+grep -q 'No distinct previous release' error
+test "$(cat service/current/worker)" = v3
+printf damaged > service/current/worker
+if FAULT=all sh "$script" "$root" "$first" rollback worker.service user 1 - 2 1 2>error; then exit 1; fi
+grep -q 'Release contents differ' error
+grep -q 'Automatic rollback failed' error
+test "$(cat service/current/worker)" = v1

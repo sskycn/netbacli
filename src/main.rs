@@ -44,6 +44,7 @@ Usage: netba [ui | studio] <command> [options]
   release [DIR]          Release Rust, Go, JS, TS or NetbaUI projects
   release push|pull       Transfer archives through GitHub or a registry
   deploy HOST:/ROOT --release DIR   Activate verified application files over SSH
+    --service UNIT [--health-url URL]   Restart, check health and roll back on failure
   rollback HOST:/ROOT ID | rollback NAME VERSION   Restore a remote or local release
   package DIR | publish  Package a NetbaUI site or publish project outputs
   doctor | version       Check local assets and configuration, or show versions

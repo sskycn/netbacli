@@ -1,5 +1,6 @@
 //! Shared SSH transport and verified remote activation for UI and applications.
-use crate::cli::Timeouts;
+mod options;
+pub use options::{HELP, Options, recognizes};
 use serde_json::json;
 use std::{
     fs::{self, File},
@@ -9,12 +10,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-impl Timeouts {
-    pub(crate) fn deadline(&self) -> Instant {
-        Instant::now() + Duration::from_secs(self.total.map_or(300, |s| s.get() as u64))
-    }
-}
 
 pub(crate) fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
@@ -85,13 +80,7 @@ pub(crate) enum Payload {
     Rollback,
 }
 
-pub(crate) fn activate(
-    (host, root): (&str, &str),
-    id: &str,
-    payload: Payload,
-    timeouts: Timeouts,
-    deadline: Instant,
-) -> Result<String, String> {
+fn validate_id(id: &str) -> Result<(), String> {
     if id.len() != 64
         || !id
             .bytes()
@@ -99,16 +88,29 @@ pub(crate) fn activate(
     {
         return Err("NB5002 Expected a lowercase SHA-256 release ID".into());
     }
-    // Only validated path segments and a digest enter the remote command.
-    // File names and data travel over stdin.
+    Ok(())
+}
+
+pub(crate) fn activate(
+    (host, root): (&str, &str),
+    id: &str,
+    payload: Payload,
+    deployment: &Options,
+    deadline: Instant,
+) -> Result<String, String> {
+    validate_id(id)?;
     let (mode, archive) = match payload {
         Payload::Static(file) => ("install", Some(file)),
         Payload::Application(file) => ("application", Some(file)),
         Payload::Rollback => ("rollback", None),
     };
-    let script = include_str!("deploy.sh").replace('\'', "'\\''");
-    let cmd = format!("sh -c '{script}' netbaui {root} {id} {mode}");
-    let connect = timeouts.connect.map_or(15, |s| s.get());
+    // All remote arguments are constrained tokens or POSIX-quoted strings.
+    let script = options::quote(include_str!("deploy.sh"));
+    let cmd = format!(
+        "sh -c {script} netbaui {root} {id} {mode}{}",
+        deployment.arguments()
+    );
+    let connect = deployment.connect();
     let output = run_until(
         Command::new("ssh")
             .args([
@@ -140,22 +142,35 @@ pub(crate) fn activate(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-pub fn rollback(target: &str, id: &str, json: bool, timeouts: Timeouts) -> Result<(), String> {
-    let deadline = timeouts.deadline();
-    let previous = activate(
-        destination(target)?,
-        id,
-        Payload::Rollback,
-        timeouts,
-        deadline,
-    )?;
+pub fn rollback(
+    target: &str,
+    id: &str,
+    check: bool,
+    json: bool,
+    deployment: &Options,
+) -> Result<(), String> {
+    let remote = destination(target)?;
+    let previous = if check {
+        validate_id(id)?;
+        None
+    } else {
+        Some(activate(
+            remote,
+            id,
+            Payload::Rollback,
+            deployment,
+            deployment.deadline(),
+        )?)
+    };
     if json {
         outln!(
             "{}",
-            json!({"release":id,"previous":previous,"activated":true})
+            deployment.report(json!({"release":id,"previous":previous,"activated":!check}))
         );
-    } else {
+    } else if let Some(previous) = previous {
         outln!("Activated {id} on {target} (previous {previous})");
+    } else {
+        outln!("Would activate {id} on {target}");
     }
     Ok(())
 }
@@ -168,10 +183,10 @@ pub(crate) fn deploy_bundle(
     item: &netba_release::Artifact,
     file: File,
     check: bool,
-    timeouts: Timeouts,
+    deployment: &Options,
 ) -> netba_release::Result<serde_json::Value> {
     use netba_release::bundle::digest;
-    let deadline = timeouts.deadline();
+    let deadline = deployment.deadline();
     let remote = destination(target)?;
     let stage = tempfile::tempdir()?;
     let root = stage.path();
@@ -199,19 +214,22 @@ pub(crate) fn deploy_bundle(
             remote,
             &id,
             Payload::Application(archive),
-            timeouts,
+            deployment,
             deadline,
         )?)
     };
     Ok(
-        json!({"action":"deploy","release":id,"version":index.release.version,"artifact":item.file,"previous":previous,"activated":!check}),
+        deployment.report(json!({"action":"deploy","release":id,"version":index.release.version,"artifact":item.file,"previous":previous,"activated":!check})),
     )
 }
 
 pub(crate) fn pack(root: &Path, entries: &[&str], deadline: Instant) -> io::Result<File> {
+    let mut tar = Command::new("tar");
+    // Exclude macOS extended attributes from the Linux transport archive.
+    #[cfg(target_os = "macos")]
+    tar.arg("--no-xattrs");
     let output = run_until(
-        Command::new("tar")
-            .current_dir(root)
+        tar.current_dir(root)
             .env("COPYFILE_DISABLE", "1")
             .args(["-cf", "transfer.tar"])
             .args(entries)

@@ -67,10 +67,10 @@ pub fn run(
                 .keys()
                 .all(|k| matches!(k.as_str(), "outDir" | "base")) =>
         {
-            serve::deploy::upload(options, target, check, json, native.timeouts)?;
+            serve::deploy::upload(options, target, check, json, &native.deployment)?;
         }
         ["rollback", target, id] if options.config.is_none() && settings.is_empty() => {
-            crate::deploy::rollback(target, id, json, native.timeouts)?;
+            crate::deploy::rollback(target, id, check, json, &native.deployment)?;
         }
         _ => return Err(format!("NB5002 Unsupported {name} arguments\n{UI_HELP}")),
     }

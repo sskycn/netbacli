@@ -21,6 +21,8 @@ netba install|update --release DIR [--only MEMBER] [--bin FILE | --node ABSOLUTE
 netba install|update NAME --release-version VERSION --registry PATH_OR_URL | --github OWNER/REPO
 netba deploy HOST:/ROOT --release DIR [--only MEMBER] [--target linux-amd64]
 netba rollback HOST:/ROOT RELEASE_ID
+  --service UNIT [--health-url URL]   Restart and verify with automatic rollback
+  See netba deploy --help for service scope, probe intervals and timeouts.
 netba rollback NAME VERSION
   --sha256 HEX   Pin the expected release.json SHA-256
   --tag TAG      GitHub tag (default vVERSION)
@@ -59,6 +61,7 @@ pub fn matches(args: &[String]) -> bool {
 struct Args {
     options: BTreeMap<String, String>,
     words: Vec<String>,
+    deployment: deploy::Options,
 }
 impl Args {
     fn has(&self, k: &str) -> bool {
@@ -96,7 +99,7 @@ impl Args {
                     matches!(action, "install" | "update")
                 }
                 "--sha256" => action != "rollback",
-                "--connect-timeout" | "--timeout" => action == "deploy",
+                _ if deploy::recognizes(key) => action == "deploy",
                 _ => false,
             };
             if !allowed || args.has(key) {
@@ -110,6 +113,9 @@ impl Args {
             } else {
                 cli::option_value(key, inline, &mut rest, false)?
             };
+            if deploy::recognizes(key) {
+                args.deployment.set(key, &value)?;
+            }
             args.options.insert(key.into(), value);
         }
         if let Some(pin) = args.get("--sha256")
@@ -120,14 +126,8 @@ impl Args {
         {
             return Err("Expected lowercase SHA-256 for release.json".into());
         }
+        args.deployment.validate()?;
         Ok(args)
-    }
-    fn timeouts(&self) -> Result<cli::Timeouts> {
-        let seconds = |key| self.get(key).map(str::parse).transpose();
-        Ok(cli::Timeouts {
-            connect: seconds("--connect-timeout")?,
-            total: seconds("--timeout")?,
-        })
     }
 }
 
@@ -178,7 +178,7 @@ fn perform(action: &str, args: &Args) -> Result<Value> {
                 item,
                 regular(dir, &item.file)?,
                 check,
-                args.timeouts()?,
+                &args.deployment,
             )
         }
         ("install" | "update", _) => {
@@ -232,7 +232,14 @@ fn perform(action: &str, args: &Args) -> Result<Value> {
 pub fn run(args: &[String], flags: Globals) -> std::result::Result<ExitCode, String> {
     if flags.help || flags.version {
         let (key, value) = if flags.help {
-            ("help", HELP)
+            (
+                "help",
+                if args[0] == "deploy" {
+                    deploy::HELP
+                } else {
+                    HELP
+                },
+            )
         } else {
             ("version", env!("CARGO_PKG_VERSION"))
         };

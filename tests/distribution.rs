@@ -299,22 +299,30 @@ fn rejects_invalid_stores_and_manifests_before_transfer() {
 }
 
 #[cfg(unix)]
+fn linux_fixture(p: &Path, version: &str) -> std::path::PathBuf {
+    let mut index = build(p, version, "zip");
+    // Stand in for an archive built on a Linux Node worker.
+    let item = &mut index["artifacts"][0];
+    let original = p.join(version).join(item["file"].as_str().unwrap());
+    let path = p
+        .join(version)
+        .join(format!("app-{version}-linux-amd64.zip"));
+    if original != path {
+        fs::rename(original, &path).unwrap();
+    }
+    item["target"] = json!("linux-amd64");
+    item["file"] = json!(path.file_name().unwrap().to_str().unwrap());
+    fs::write(p.join(version).join("release.json"), index.to_string()).unwrap();
+    path
+}
+
+#[cfg(unix)]
 #[test]
 fn ssh_receives_only_verified_files_and_matching_release_id() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
-    let mut index = build(p, "1.0.0", "zip");
-    // Stand in for an archive built on a Linux Node worker.
-    let item = &mut index["artifacts"][0];
-    let original = p.join("1.0.0").join(item["file"].as_str().unwrap());
-    let path = p.join("1.0.0/app-1.0.0-linux-amd64.zip");
-    if original != path {
-        fs::rename(original, &path).unwrap();
-    }
-    item["target"] = json!("linux-amd64");
-    item["file"] = json!("app-1.0.0-linux-amd64.zip");
-    fs::write(p.join("1.0.0/release.json"), index.to_string()).unwrap();
+    let path = linux_fixture(p, "1.0.0");
     let ssh = p.join("ssh");
     fs::write(
         &ssh,
@@ -346,6 +354,36 @@ esac
     };
     let deploy = ["deploy", "test:/srv/app", "--release", "1.0.0"];
     let check = call(&[&deploy[..], &["--check"]].concat(), true);
+    let policy = [
+        "--service=api.service",
+        "--restart-timeout=8",
+        "--health-url=http://[::1]:8080/ready",
+        "--health-interval=2",
+    ];
+    let planned = call(&[&deploy[..], &policy, &["--check"]].concat(), true);
+    assert_eq!(planned["release"], check["release"]);
+    assert_eq!(planned["activation"]["service"], "api.service");
+    assert_eq!(planned["activation"]["healthInterval"], 2);
+    assert_eq!(planned["activation"]["restartTimeout"], 8);
+    for bad in [
+        &["--service=api;exit"][..],
+        &["--service=-foo"],
+        &["--service=*.service"],
+        &["--service=api@"],
+        &["--health-url=https://example.com"],
+        &["--health-url=http://name:pass@localhost"],
+        &["--health-url=http://localhost/?token=test"],
+        &["--health-url=file:///tmp"],
+        &["--health-interval=0"],
+        &["--health-timeout=1"],
+        &["--restart-timeout=1"],
+        &["--service-scope=user"],
+        &["--service=api", "--service-scope=other"],
+        &["--service=api", "--service=api"],
+    ] {
+        let error = call(&[&deploy[..], bad].concat(), false);
+        assert_eq!(error["error"]["code"], "NB5002", "{bad:?}");
+    }
     assert!(!p.join("ssh.log").exists());
     let result = call(&deploy, true);
     let id = result["release"].as_str().unwrap();
@@ -370,4 +408,101 @@ esac
     fs::write(path, "broken").unwrap();
     call(&deploy, false);
     assert_eq!(fs::read(p.join("ssh.log")).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux deployment tools")]
+fn real_http_readiness_holds_lock_and_rechecks_after_rollback() {
+    use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+    use tiny_http::{Response, Server};
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().canonicalize().unwrap();
+    let root = p.join("service");
+    fs::create_dir(&root).unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        linux_fixture(&p, version);
+    }
+    // Execute the exact SSH command in this temporary directory.
+    let ssh = p.join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+set -eu
+for cmd in "$@"; do :; done
+exec /bin/sh -c "$cmd"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let destination = format!("test.invalid:{}", root.display());
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ready", server.server_addr());
+    let command = |verb: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_netba"));
+        cmd.current_dir(&p)
+            .env(
+                "PATH",
+                format!("{}:{}", p.display(), std::env::var("PATH").unwrap()),
+            )
+            .args([verb, &destination, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let start = |version: &str, timeout: &str, interval: &str| {
+        command("deploy")
+            .args([
+                "--release",
+                version,
+                "--health-url",
+                &url,
+                "--health-timeout",
+                timeout,
+                "--health-interval",
+                interval,
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let request = || {
+        let request = server
+            .recv_timeout(Duration::from_secs(12))
+            .unwrap()
+            .expect("missing health probe");
+        assert_eq!(request.url(), "/ready");
+        request
+    };
+    let first = start("1.0.0", "5", "1");
+    request().respond(Response::empty(503)).unwrap();
+    request().respond(Response::empty(204)).unwrap();
+    let result = first.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let id = report["release"].as_str().unwrap();
+    let current = || fs::read_link(root.join("current")).unwrap();
+    let old = current();
+    let second = start("2.0.0", "2", "3");
+    let probe = request();
+    assert_ne!(current(), old);
+    let concurrent = command("rollback").arg(id).output().unwrap();
+    assert!(!concurrent.status.success());
+    assert!(String::from_utf8_lossy(&concurrent.stderr).contains("Another deployment is active"));
+    probe.respond(Response::empty(302)).unwrap();
+    // The retry delay exceeds this probe window. The next request must
+    // belong to the restored release, which has its own readiness deadline.
+    let recovery = request();
+    assert_eq!(current(), old);
+    recovery.respond(Response::empty(200)).unwrap();
+    let failure = second.wait_with_output().unwrap();
+    assert!(!failure.status.success());
+    let error: Value = serde_json::from_slice(&failure.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "NB8003");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Automatic rollback succeeded: {id}"))
+    );
+    assert_eq!(current(), old);
 }

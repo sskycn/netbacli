@@ -35,6 +35,7 @@ Compiler and release commands
   package | release DIRECTORY [--ssr FILE]  Create a verified release
   deploy HOST:/ROOT [--check]     Deploy static files
   rollback HOST:/ROOT RELEASE_ID  Activate a prior static release
+    --service UNIT --health-url URL  Optional restart and health checks with rollback
     --connect-timeout SECONDS     SSH connection limit (default 15)
     --timeout SECONDS             Total deploy or rollback limit (default 300)
   dist [--manifest] | embed       Library and Cargo build tools
@@ -114,6 +115,7 @@ pub fn run(group: Group, args: &[String], globals: cli::Globals) -> Result<ExitC
                 1,
             ),
             Some("serve" | "preview") if !studio => serve::HELP.to_owned(),
+            Some("deploy" | "rollback") if !studio => crate::deploy::HELP.to_owned(),
             _ => help(group),
         };
         if json {

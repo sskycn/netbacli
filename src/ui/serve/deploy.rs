@@ -1,8 +1,8 @@
 //! Ship only verified public assets. The manifest can contain private SSR
 //! plans, so never copy the entire release directory.
 use super::release::{Site, Variant, hex_digest};
-use crate::cli::Timeouts;
-use crate::deploy::{Payload, activate, destination, pack, remaining};
+
+use crate::deploy::{Options, Payload, activate, destination, pack, remaining};
 use netbaui_compiler::ProjectOptions;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -18,9 +18,9 @@ pub fn upload(
     target: &str,
     check: bool,
     json: bool,
-    timeouts: Timeouts,
+    deployment: &Options,
 ) -> Result<(), String> {
-    let deadline = timeouts.deadline();
+    let deadline = deployment.deadline();
     let remote = destination(target)?;
     let site = Site::load(options, None, true, Some(deadline))?;
     let mut files = BTreeMap::new();
@@ -59,14 +59,14 @@ pub fn upload(
             remote,
             &id,
             Payload::Static(archive),
-            timeouts,
+            deployment,
             deadline,
         )?)
     };
     if json {
         outln!(
             "{}",
-            json!({"release":id,"previous":previous,"activated":!check,"files":files.keys().collect::<Vec<_>>()})
+            deployment.report(json!({"release":id,"previous":previous,"activated":!check,"files":files.keys().collect::<Vec<_>>()}))
         );
     } else {
         outln!(
